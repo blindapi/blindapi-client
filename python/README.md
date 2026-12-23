@@ -311,7 +311,7 @@ async with async_playwright() as playwright:
 ## What stays on your device
 
 - The secret key. It is made on your device, kept in a folder only you can read, and is in no request, no error message and no log.
-- Your saved details. They are not sent to the service, not even encrypted; Scribe types them into the site you're on. What a site itself shows on its page is part of the page.
+- Your saved details. They are not sent to the service, not even encrypted, except that 0.1.0a4 can leave a piece of one at the cut-off end of a long error of your browser's; the piece is sent encrypted, like the page. Fixed in the next version. Scribe types them into the site you're on. What a site itself shows on its page is part of the page.
 - The pages you visit and the texts you check, except encrypted under your key.
 - Every decrypted reply, and whether a reply could be used at all.
 
