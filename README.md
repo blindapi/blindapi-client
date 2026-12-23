@@ -76,7 +76,7 @@ These builds are made with the feature `test-only`, which lets in small made-up 
 
 **Which commit a package comes from.** For Python, `blindapi --version` prints it, and the package's page on PyPI links to it. For npm, it is `gitHead` in `package.json` and is named in `wasm/SOURCE.md`. A release's commit has a tag here.
 
-**What you can compare without building.** The Python files in a wheel, everything in the source distribution, and the TypeScript in the npm package's `src` are files of this repository. In the source distribution, `pyproject.toml` and `Cargo.toml` are arranged for packaging.
+**What you can compare without building.** The Python files in a wheel, everything in the source distribution, and the TypeScript in the npm package's `src` are files of this repository. In the source distribution, `pyproject.toml`, `Cargo.lock` and the `Cargo.toml` files are arranged for packaging, and `README.md` is `python/README.md`.
 
 **What you have to build.** The compiled Rust in the wheels, and the WebAssembly and JavaScript in the npm package:
 
@@ -88,7 +88,16 @@ shasum -a 256 ../built/*.whl ../built/*.tar.gz ../built/*.tgz
 
 `ci/build-release.sh ../built npm` builds the npm package alone. The versions of the compiler and the packaging tools are fixed in the repository, and every date is the commit's, so that the same commit gives the same files.
 
-What we compared for this release is written here once its packages are built from the tag.
+**What we compared.** We built all six files of 0.1.0a4 and 0.1.0-alpha.2 twice from the tag `v0.1.0a4`, in two clones in different folders on one Apple silicon Mac (macOS 26.6.2, Xcode 27.2, Node 24.18.0, npm 11.16.0). The two builds are the same, byte for byte. Nobody has built them on a second machine yet. If yours differ, please tell us, with the versions you used. These are the SHA-256 of our builds:
+
+| File | SHA-256 |
+|---|---|
+| `blindapi-0.1.0a4-…-macosx_11_0_arm64.whl` | `af8dd8f23ac68006dd2b999c8018df67a44d6a979ee4243a6b8abfd612b2e326` |
+| `blindapi-0.1.0a4-…-macosx_10_12_x86_64.whl` | `e98ad6f8b10b256b398a0b5bd8d259caab32241ffd6eb7fe08545e60fd8ef168` |
+| `blindapi-0.1.0a4-…-manylinux_2_17_aarch64.whl` | `4269b6478bbee04468965a21295ba28d95ba41279d9094baaee675c896aa39e6` |
+| `blindapi-0.1.0a4-…-manylinux_2_17_x86_64.whl` | `6e7a4ecd456a99a4e9057cc64f79438212be22242e0e6a9cc86cb3dc1353b12d` |
+| `blindapi-0.1.0a4.tar.gz` | `53927bf7423ead41008ea857f980abb142cc4ad2be0b482944efe7e4db23ac18` |
+| `blindapi-0.1.0-alpha.2.tgz` | `27b11b625523ad76fe9f0dbe6839764c6cccd4f359a8b06c2355cbd3aa3ac44c` |
 
 ## Check it with your coding agent
 
@@ -112,7 +121,7 @@ The two things an agent most often gets wrong here: it takes a build for tests f
 
 ## About this repository
 
-- **It holds one commit a release.** We develop in a private repository and copy each release here with a script. The packages are built from the tagged commit here, not from the private one.
+- **It holds one commit a release, and a small one after it** that writes down what we compared. We develop in a private repository and copy each release here with a script. The packages are built from the tagged commit here, not from the private one.
 - **It is changed on the way here:** comments that speak of the service or of documents that aren't here are rewritten, tests that need the service are left out, a few names in the tests are changed, and the test data uses made-up models. The code of the library is the same.
 - **"The protocol"** in a comment is the set of calls and formats the client and the service share. The code here is complete without a description of it.
 - **"The service"** is whatever answers the client. The code treats it as a party that may lie.
