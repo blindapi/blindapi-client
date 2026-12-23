@@ -51,7 +51,7 @@ export async function setUp(): Promise<BlindAPI> {
 }
 
 export function savedDetails(password: string): Vault {
-  // The details a task may type. They stay on this device.
+  // The details a task may type.
   const vault = new Vault(
     {
       'name.full': 'Maya Okafor',

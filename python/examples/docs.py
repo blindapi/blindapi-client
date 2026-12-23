@@ -68,7 +68,7 @@ def set_up() -> BlindAPI:
 
 
 def saved_details(password: str) -> Vault:
-    # The details a task may type. They stay on this device.
+    # The details a task may type.
     vault = Vault(
         {
             "name.full": "Maya Okafor",
