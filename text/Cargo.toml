@@ -1,0 +1,17 @@
+[package]
+name = "blindapi-text"
+description = "BlindAPI client, text half: from a text to the windows that get encrypted, and from their tag scores to spans"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+# A source package holds what the build needs; the tests and their fixtures are in the repository.
+exclude = ["tests/"]
+
+[dependencies]
+# The client model file (tokenizer, embedding, the reply's last step) is read in one place.
+blindapi-page = { path = "../page" }
+serde_json = "1"
+
+[dev-dependencies]
+sha2 = "0.10"

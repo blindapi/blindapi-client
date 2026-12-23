@@ -1,0 +1,8 @@
+# The browser build uses WebAssembly's 128-bit vectors (every Chromium since 91 has them):
+# the compiler then does four butterflies of a transform at a time, which alone takes two
+# fifths off a transform.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]
+
+[target.wasm32-wasip1]
+rustflags = ["-C", "target-feature=+simd128"]

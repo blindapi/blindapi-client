@@ -1,0 +1,73 @@
+{
+  "name": "blindapi",
+  "version": "0.1.0-alpha.2",
+  "description": "BlindAPI client: private inference on encrypted data, with the keys made and kept on your device",
+  "private": true,
+  "publishConfig": {
+    "access": "public",
+    "tag": "alpha"
+  },
+  "license": "SEE LICENSE IN LICENSE",
+  "homepage": "https://blindapi.ai",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/blindapi/blindapi-client.git",
+    "directory": "typescript"
+  },
+  "keywords": [
+    "fhe",
+    "homomorphic encryption",
+    "privacy",
+    "form filling",
+    "playwright"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": {
+      "browser": {
+        "types": "./dist/browser.d.ts",
+        "default": "./dist/browser.js"
+      },
+      "default": {
+        "types": "./dist/node.d.ts",
+        "default": "./dist/node.js"
+      }
+    },
+    "./playwright": {
+      "types": "./dist/playwright.d.ts",
+      "default": "./dist/playwright.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "wasm",
+    "README.md",
+    "LICENSE",
+    "THIRD-PARTY-NOTICES"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "tsc -p tsconfig.check.json",
+    "pretest": "node scripts/build.mjs --test-only",
+    "test": "node --test --test-concurrency=1 test/*.test.ts",
+    "prepack": "node scripts/build.mjs"
+  },
+  "peerDependencies": {
+    "playwright-core": ">=1.56"
+  },
+  "peerDependenciesMeta": {
+    "playwright-core": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "playwright": "1.66.1",
+    "typescript": "^5.9.0"
+  }
+}

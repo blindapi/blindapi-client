@@ -1,0 +1,42 @@
+[package]
+name = "blindapi"
+description = "BlindAPI client: keys, sessions and steps on a page, joined into the library a developer uses"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+# A source package holds what the build needs; the tests and their fixtures are in the repository.
+exclude = ["tests/"]
+
+[features]
+default = ["native"]
+# Everything that touches the network, the file system or a terminal: the HTTP client, the
+# folder a device keeps its things in, and the command-line program. Without it the crate is
+# the core alone (requests and answers as bytes), which is what a WebAssembly build takes.
+native = ["dep:ureq", "dep:rpassword"]
+# For tests, never for a user: a device then also takes the made-up chains a test names
+# (`blindapi_crypto::chain::allow_made_up`) and the one the end-to-end tests share. A build
+# without it takes only the chains the library carries.
+test-only = ["blindapi-crypto/test-only"]
+
+[dependencies]
+blindapi-crypto = { path = "../crypto" }
+blindapi-page = { path = "../page" }
+blindapi-text = { path = "../text" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+sha2 = "0.10"
+zeroize = "1"
+ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
+rpassword = { version = "7", optional = true }
+
+[dev-dependencies]
+# The crate's own tests run on made-up chains.
+blindapi = { path = ".", features = ["test-only"] }
+regex = "1"
+
+[[bin]]
+name = "blindapi"
+path = "src/bin/blindapi.rs"
+required-features = ["native"]

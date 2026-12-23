@@ -1,0 +1,43 @@
+[package]
+name = "blindapi-crypto"
+description = "BlindAPI client, encryption half: keys, ciphertexts and their file formats"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+# A source package holds what the build needs; the tests and their fixtures are in the repository.
+exclude = ["tests/"]
+
+[features]
+# For tests, never for a user: made-up chains on any ring (`Chain::parse_made_up`,
+# `chain::allow_made_up`) and, in the program, keys from a root the caller names
+# (`keygen --root`). A build without it makes keys only for the chains it carries, on the
+# analysed ring, from the system's randomness.
+test-only = []
+
+[dependencies]
+# All four are plain Rust and build for WebAssembly (getrandom needs its browser feature there).
+getrandom = "0.2"
+sha2 = "0.10"
+sha3 = "0.10"
+zeroize = "1"
+
+# In a browser the system's randomness is `crypto.getRandomValues`, and nothing else.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+# The crate's own tests run on made-up chains.
+blindapi-crypto = { path = ".", features = ["test-only"] }
+# For the tests that read recorded values.
+serde_json = "1"
+
+[[bin]]
+name = "blindapi-crypto"
+path = "src/main.rs"
+
+# The same program on any made-up chain, for tests.
+[[bin]]
+name = "blindapi-crypto-test"
+path = "src/bin/blindapi-crypto-test.rs"
+required-features = ["test-only"]

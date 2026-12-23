@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crypto", "page", "text", "sdk", "wasm", "python"]
+# `python` is an extension module, which only links when its own build tool (maturin) builds
+# it; a plain `cargo build` or `cargo test` here leaves it out.
+default-members = ["crypto", "page", "text", "sdk", "wasm"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license-file = "LICENSE"
+publish = false
+
+# Tests run at the ring size of real keys, so the arithmetic and the
+# hashing are optimised even in a development build.
+[profile.dev.package.blindapi-crypto]
+opt-level = 3
+
+# The head a device fits to its owner's examples is a search over a few thousand numbers.
+[profile.dev.package.blindapi-page]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.sha3]
+opt-level = 3
+
+[profile.dev.package.keccak]
+opt-level = 3

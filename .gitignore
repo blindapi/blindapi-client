@@ -1,0 +1,28 @@
+/target
+*.key
+secret.bin
+.DS_Store
+/wasm/pkg/
+/wasm/pkg-test-only/
+secret-*.bin
+
+# The Python and TypeScript libraries
+.venv/
+__pycache__/
+*.so
+*.pyd
+/python/dist/
+node_modules/
+/typescript/dist/
+/typescript/wasm/
+*.tgz
+.pytest_cache/
+.ruff_cache/
+/typescript/test/.tmp/
+
+# The licence and the notices, copied into each package from the repo root when it is built
+/python/LICENSE
+/python/THIRD-PARTY-NOTICES
+/python/COMMIT
+/typescript/LICENSE
+/typescript/THIRD-PARTY-NOTICES

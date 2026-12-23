@@ -1,0 +1,21 @@
+BlindAPI Client Software License
+
+Copyright (c) 2026 BlindAPI. All rights reserved.
+
+This software, in the form you received it (the "Software"), is the client library of the BlindAPI service (https://blindapi.ai). It is licensed, not sold.
+
+1. What you may do. You may install and run the Software, and make the copies that installing and running it need, only in order to use the BlindAPI service. You may include unmodified copies of the Software in an application of yours that uses the BlindAPI service, and pass them on as part of that application together with this file.
+
+To check what the Software does, anyone may also, whether or not they use the service: read and copy it; analyse it in source or compiled form with any tool, AI agents and the services that run them included; build it from source, run and test it, compare it with the packages BlindAPI publishes, and change copies of it as far as checking needs; and publish what they find, with the excerpts that show it.
+
+2. What you may not do. Except as section 1 allows, and except where the law that applies to you gives you a right that cannot be waived, you may not: use the Software with any service other than BlindAPI; change the Software or make works derived from it; reverse engineer, decompile or disassemble it; pass it on by itself, sell it, rent it or sublicense it; or remove this file or any notice in the Software.
+
+3. Components from others. The Software contains components made by others. Each is under its own licence, reproduced in the file THIRD-PARTY-NOTICES that comes with the Software, and nothing here limits the rights that licence gives you in that component.
+
+4. Ownership. BlindAPI keeps every right in the Software that this licence does not give you. This licence covers the Software only: your use of the BlindAPI service is under whatever you have agreed with BlindAPI for the service.
+
+5. Ending. This licence ends by itself if you do not keep to it. When it ends you must stop using the Software and delete your copies of it.
+
+6. No warranty. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+
+7. Limit of liability. TO THE EXTENT THE LAW ALLOWS, BLINDAPI IS NOT LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM THE SOFTWARE OR FROM ITS USE, WHETHER IN CONTRACT, TORT OR OTHERWISE.

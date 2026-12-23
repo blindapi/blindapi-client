@@ -1,0 +1,81 @@
+[project]
+name = "blindapi"
+description = "BlindAPI client: private inference on encrypted data, with the keys made and kept on your device"
+readme = "README.md"
+requires-python = ">=3.9"
+# The package's own version, apart from the Rust crates'. A version number can never be used again on PyPI, even for a file that was removed.
+version = "0.1.0a4"
+# The licence is our own text (LICENSE). Both files are copied in from the repository's root
+# when a package is built, so that it carries them.
+license = "LicenseRef-BlindAPI-Client"
+license-files = ["LICENSE", "THIRD-PARTY-NOTICES"]
+authors = [{ name = "BlindAPI" }]
+keywords = ["fhe", "homomorphic encryption", "privacy", "form filling", "playwright"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: Other/Proprietary License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Security :: Cryptography",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://blindapi.ai"
+Documentation = "https://blindapi.ai/docs"
+# The very source a package is built from. ci/build-release.sh adds the commit in its own copy.
+Source = "https://github.com/blindapi/blindapi-client/tree/v0.1.0a4"
+
+[project.scripts]
+# The command a terminal gets: the Rust library's own program, inside the extension.
+blindapi = "blindapi._cli:main"
+
+[project.optional-dependencies]
+# For blindapi.playwright, the adapter that runs a task on a Playwright page.
+playwright = ["playwright>=1.56"]
+
+[dependency-groups]
+# The tests run on Python 3.10 on: the pytest that still takes 3.9 has a known flaw in how
+# it makes temporary folders.
+dev = ["pytest>=9.0.3; python_version >= '3.10'", "playwright>=1.56"]
+
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[tool.maturin]
+module-name = "blindapi._native"
+strip = true
+include = [{ path = "COMMIT", format = "sdist" }]
+# A source distribution holds what the build needs; the rest is in the repository.
+exclude = ["**/__pycache__/**", { path = "tests/**/*", format = "sdist" }, { path = "examples/**/*", format = "sdist" }, { path = "scripts/**/*", format = "sdist" }]
+
+[tool.maturin.sbom]
+# The dependency list maturin writes names this repo's own crates by where they were built.
+rust = false
+
+[tool.uv]
+# The environment `uv sync` makes here is for the tests: its extension is built with the
+# `test-only` feature, which lets in the made-up chain the end-to-end tests run on. A wheel
+# comes from scripts/build-wheel.sh, which calls maturin itself and so never has it.
+config-settings = { build-args = "--features test-only" }
+# The extension is built again when the Rust under it changes, not only this file.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "src/**/*.rs" },
+    { file = "../Cargo.lock" },
+    { file = "../crypto/src/**/*.rs" },
+    { file = "../e2e/params.txt" },
+    { file = "../e2e/first-params.txt" },
+    { file = "../text/src/**/*.rs" },
+    { file = "../page/src/**/*" },
+    { file = "../sdk/src/**/*.rs" },
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

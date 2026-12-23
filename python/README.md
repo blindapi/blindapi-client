@@ -1,0 +1,330 @@
+# blindapi
+
+The Python client for [BlindAPI](https://blindapi.ai): models that run in the cloud on data only your device can read. Your device makes the keys, encrypts every page and text before it is sent, and opens every reply. The service computes on what it cannot see.
+
+- **Scribe** is a browser agent that fills in forms. The cloud never sees the page or the details it types.
+- **Tacet** finds personal and health information in a text. The cloud never sees the text.
+- **Heron** finds the named entities in a text: people, organizations, places and more. The cloud never sees the text.
+- **Cascade** sorts a text into labels of your own. The cloud never sees the text, and your labels stay on your device.
+
+Access to the service is by request. An account works once it has been switched on for the service; until then its requests are refused.
+
+## Install
+
+This is a pre-release, so `pip` needs `--pre`. Playwright is for filling in forms in a browser; the models that read text do not need it.
+
+```sh
+pip install --pre blindapi "playwright>=1.56"
+playwright install chromium
+```
+
+## Sign in
+
+A device signs in from a browser. The client shows an address and a short code; you open the address on this computer or any other, sign in to your account there, check that the page shows the same code, and allow the sign-in. No password is typed into your program or your terminal.
+
+```python
+client = BlindAPI("https://api.example")
+# The service gives an address and a code, which this shows. Open the address in a
+# browser, sign in there and allow the sign-in. No password is typed here.
+signed = client.sign_in()
+print("signed in as", signed.account)
+```
+
+The address and the code are the one thing the client writes by itself, on standard error, whether or not you turned logging on; they are never in the log. A program with its own way of showing them passes `on_offer`, which is given `offer.address_with_code` (or `offer.address`) and `offer.code`. The sign-in is kept in `~/.blindapi`, a folder only you can read, so the next `BlindAPI()` finds this device signed in; `client.sign_out()` ends it. From a terminal, `blindapi sign-in --backend https://api.example` does the same.
+
+## Your first request
+
+```python
+import logging
+import sys
+
+from blindapi import BlindAPI
+
+# Show what the client is doing as it works. Without this line the library logs nothing.
+logging.basicConfig(level=logging.INFO)
+
+# Read private text from a file or from standard input, never with input(): what is typed
+# at Python's prompt is kept in its history file.
+text = sys.stdin.read()
+
+with BlindAPI("https://api.example") as client:
+    if not client.signed_in:
+        # Once per device: this shows an address and a code to allow in a browser.
+        client.sign_in()
+    # The first request sets this device up, once. The log says what it is doing meanwhile.
+    # The text is encrypted on this device before it is sent, and the replies are opened here.
+    found = client.tacet.find(text)
+# Leaving the block ended the session. An open session keeps a machine running.
+
+for span in found.spans:
+    print(span.label, text[span.start : span.end])
+```
+
+**Turn the logs on while you try it.** The client logs through Python's `logging` under the `blindapi` logger and prints nothing by itself, so the two lines at the top are what show you what it is doing: that the first request is a one-time set-up for this device, that a machine is being started for your session, when the session is ready and how to end it. `logging.DEBUG` adds every request with its status and time. To turn this library down while the rest of your program logs, set its own level, and to turn it off, take the `basicConfig` line out:
+
+```python
+# Only this library's warnings, whatever the rest of the program logs.
+logging.getLogger("blindapi").setLevel(logging.WARNING)
+```
+
+No level logs your keys, your token, the text you send or anything that comes back.
+
+**End your session when you are done.** A request opens a session, and an open session keeps a machine running for you until it has been idle for some minutes. Leaving the `with` block ends it; outside one, `client.close()` or `client.sessions.end()` does. A session your program opened is also ended when the program exits. If this device's keys are still being sent then, the session ends first and the program stays until they are there; Ctrl-C ends it at once, and the next run carries on where it stopped.
+
+Nothing has to be set up by hand. The first request to a model sets this device up for it: the device makes its secret key, keeps it in `~/.blindapi`, and sends the service the keys it computes with, once. That first request takes a while, and the log says so in a line: it is a one-time set-up for this device and this kind of model, and requests after it take seconds. A session can take a while to be ready too, and its first line says what the wait is. A program that shows progress its own way is told the same things through two callbacks (`progress.describe()` and `session.describe()` are the lines; `session.cold_start` is the wait's explanation if you follow a session yourself):
+
+```python
+# A program that shows progress its own way hears each stage, logging or not.
+client = BlindAPI(
+    "https://api.example",
+    on_set_up=lambda progress: print(progress.describe()),
+    on_session=lambda session: print(session.describe()),
+)
+```
+
+The secret key never leaves this device. A device has one for each kind of work (filling in forms, finding things in a text, sorting texts), made the first time you use a model of that kind; models that do the same kind of work share it. A key is used for a limited number of requests, and the client makes the next one by itself, in the background, well before they run out; the log says so. Where the service takes a device's keys in two uploads, the device is ready after the smaller first one and the rest follows by itself while you work (`client.device.rest` is that upload, `client.device.keys()` says what the service holds).
+
+You can also set a device up ahead of time:
+
+```python
+# This device keeps its secret key in ~/.blindapi. The key never leaves it.
+client = BlindAPI("https://api.example")
+# Once per device, and safe to run again: it carries on where it stopped. Each stage
+# is in the log.
+client.device.set_up(models=["scribe"])
+```
+
+## From a terminal
+
+Installing the package also installs a `blindapi` command, which does the same things from a shell. `blindapi --help` lists them.
+
+```sh
+blindapi sign-in --backend https://api.example
+blindapi find --file letter.txt
+blindapi end
+```
+
+`find` prints what Tacet found in a text, a line each, reading the text from a file or from standard input. The first use of a model sets this device up for it and says so. `end` ends the session, which keeps a machine running while it is open.
+
+## Fill in a form
+
+A task is one thing you want done, in your own words. The saved details it may type stay on your device, and a saved login is only ever typed on its own site.
+
+```python
+import logging
+import os
+
+from playwright.sync_api import sync_playwright
+
+from blindapi import BlindAPI, Vault
+from blindapi.playwright import PlaywrightBrowser
+
+# Show what the client is doing as it works. Without this line the library logs nothing.
+logging.basicConfig(level=logging.INFO)
+
+# This device is signed in already: `blindapi sign-in` in a terminal, or client.sign_in().
+client = BlindAPI("https://api.example")
+vault = Vault(
+    {
+        "login.parcelly.email": "maya.okafor@example.com",
+        "login.parcelly.password": os.environ["PARCELLY_PASSWORD"],
+    },
+    sites={"parcelly": ["parcelly.example"]},
+)
+
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch()
+    page = browser.new_page()
+    page.goto("https://parcelly.example/signin")
+    result = client.scribe.run(
+        PlaywrightBrowser(page), "Sign in to my Parcelly account.", vault
+    )
+    browser.close()
+
+print(result.stop.reason)
+for refused in result.held_back:
+    print("held back:", refused.action, "-", refused.why)
+```
+
+Everything Scribe proposes is checked on your device before it touches the page. What the checks refuse is in `result.held_back`, with the reason, and is never typed.
+
+Scribe checks where a form goes before it presses a button, once with the rest of the page and again just before the press. That is a check of the page's markup. A page's own script can do what it likes with a value as soon as it is typed. And a form that names no method, on a page with no script to send it, puts what is in it, a password too, into the address of its own site; Scribe cannot tell it from a form that a script sends, and lets it be sent. So give a task details only for sites you trust with them.
+
+A payment card is used only where your program allows it: `allow=["card"]`. The wording of a task never gives that leave by itself.
+
+The page is read before a session is asked for, so a page that is closed fails at once and starts no machine. If you closed the browser, start Playwright anew (`sync_playwright().start()`) before you launch another: launching on a driver that has stopped hangs.
+
+### Step by step
+
+`run` is a loop you can write yourself, with Playwright or with any other browser driver.
+
+```python
+browser = PlaywrightBrowser(page)
+while True:
+    # The page is encrypted here before it is sent, and the reply is opened here.
+    # Each control is looked at in the live page before anything is typed into it.
+    step = task.step(browser.snapshot(), look=browser.probe)
+    if not isinstance(step, Act):
+        break
+    failed = []
+    for call in step.calls:
+        # The button that sends the form is looked at once more, just before it is pressed.
+        if call.look_again and task.press_refused(call, browser.probe):
+            continue
+        try:
+            browser.call(call.tool, call.arguments)
+        except BrowserError as error:
+            failed.append(f"{call.action}: {error}")
+    task.browser_errors(failed)
+```
+
+A step gives back the calls to make, or says the task is over:
+
+```python
+if isinstance(step, Act):
+    # Calls to make in the browser. Each one was checked on this device first.
+    for call in step.calls:
+        print(call.tool, call.action)
+    # What the device refused to do, and why.
+    for refused in step.held_back:
+        print("held back:", refused.action, "-", refused.why)
+else:
+    # The task is over: "done" when it is complete.
+    print(step.reason)
+```
+
+## Find personal information in a text
+
+```python
+# The text is encrypted here before it is sent, and the replies are opened here.
+found = client.tacet.find(
+    text,
+    on_progress=lambda progress: print(f"{progress.answered}/{progress.parts}"),
+)
+for span in found.spans:
+    print(span.label, text[span.start : span.end])
+```
+
+A result always says whether the whole text was read. A stretch that could not be read is listed in `found.unchecked` and marked in the redacted text, and is never passed off as free of personal information.
+
+```python
+# Check that the whole text was read before trusting what was found in it.
+if not found.complete:
+    for stretch in found.unchecked:
+        print("not checked:", stretch.start, stretch.end)
+# Every finding is replaced by its kind, and anything unread by [unchecked].
+print(found.redacted)
+```
+
+`found.clean` is true only when the whole text was read and nothing was found in it.
+
+A text whose reply could not be used keeps the answer it got: ask again and you get the same one, and nothing is sent. The text goes again by itself after this device's key has been changed. That holds for every model that takes a text. If you decide that one text is worth sending again now, `find_again_by_hand` (for labels, `classify_again_by_hand`) does it. It is for a person, one text at a time, and not for a program that runs by itself, because the service can tell from it that its earlier reply could not be used.
+
+## Find the entities in a text
+
+```python
+# The text is encrypted here before it is sent, and the replies are opened here.
+found = client.heron.find(text)
+# Each span is an entity; its label is one of blindapi.heron.ENTITY_TYPES.
+for entity in found.spans:
+    print(entity.label, text[entity.start : entity.end])
+# A stretch that could not be read may hold entities: it is listed, never left out.
+for stretch in found.unchecked:
+    print("not checked:", stretch.start, stretch.end)
+```
+
+An entity is a `person`, an `organization`, a `location`, a `building`, an `event`, a `product`, a work of `art`, or an `other` named thing. The result is the `Found` that Tacet returns, with the same promise: `found.complete` says whether the whole text was read, and a stretch that was not is never passed off as holding no entity.
+
+## Sort a text into your own labels
+
+Teach Cascade your labels once: a sentence that describes each one and, if you have them, a few examples. They are kept on this device under the name you give them.
+
+```python
+# Your own labels: a sentence that describes each and, if you have them, examples.
+taught = client.cascade.teach(
+    "support",
+    [
+        Label(
+            "billing",
+            "Questions about invoices, charges, refunds and payment methods.",
+            ["I was charged twice for my subscription this month."],
+        ),
+        Label(
+            "shipping",
+            "Questions about delivery times, tracking numbers and lost parcels.",
+            ["My parcel has been stuck in transit for a week."],
+        ),
+        Label(
+            "account",
+            "Questions about signing in, passwords and profile settings.",
+            ["I forgot my password and the reset email never arrives."],
+        ),
+    ],
+)
+# The labels are kept on this device as "support". Check that they were.
+print(taught.kept, dict(zip(taught.labels, taught.taught)))
+```
+
+Then sort any text into them.
+
+```python
+# The text is encrypted here before it is sent, and the reply is opened here.
+sorted_as = client.cascade.classify("support", text, most=3)
+if sorted_as is None:
+    # The reply could not be used. Asking again gives the same answer.
+    print("no label")
+else:
+    # A label, and the next ones in order. No score comes back, by design.
+    print(sorted_as.label, sorted_as.next)
+```
+
+What comes back is a label in your own words and, when you ask for more than one, the next labels in order, three at the most. No score, confidence or embedding is returned.
+
+## The fast models
+
+Tacet, Heron and Cascade each come as two models: the accurate one, and a fast one beside it with the same calls.
+
+```python
+# The fast one of the two models for this job, with the same calls. A session is with one
+# model: end the open one before turning to another.
+found = client.tacet.fast.find(text)
+print(found.redacted)
+```
+
+`client.heron.fast` and `client.cascade.fast` are the other two. Tacet, Heron and their fast ones share this device's keys, so turning to one costs no new set-up. The two Cascades read a text differently, so teach your labels to the one you sort with. In a terminal, `blindapi find --model tacet-fast` does the same.
+
+## asyncio
+
+`AsyncBlindAPI` is the same client with awaitable calls, and `AsyncPlaywrightBrowser` is the adapter for Playwright's async API.
+
+```python
+async with async_playwright() as playwright:
+    browser = await playwright.chromium.launch()
+    page = await browser.new_page()
+    await page.goto("https://parcelly.example/signin")
+    result = await client.scribe.run(
+        AsyncPlaywrightBrowser(page), "Sign in to my Parcelly account.", vault
+    )
+    await browser.close()
+```
+
+## What stays on your device
+
+- The secret key. It is made on your device, kept in a folder only you can read, and is in no request, no error message and no log.
+- Your saved details. They are not sent to the service, not even encrypted; Scribe types them into the site you're on. What a site itself shows on its page is part of the page.
+- The pages you visit and the texts you check, except encrypted under your key.
+- Every decrypted reply, and whether a reply could be used at all.
+
+Several programs on one computer may use the same `~/.blindapi` at once: the device keeps count of what each key has sent, and the count is changed under the operating system's file lock, so every program's requests are counted. Keep the folder on one computer. On storage that several computers mount, share it only if that storage is known to honour file locks across all of them.
+
+## Errors
+
+Every error of the service or of a request is a `BlindAPIError`; a wrong argument raises Python's own `ValueError`. `RefusedError` carries the service's `code`, which is what a program reads (`not_granted` for an account that has not been switched on yet); `NotSignedInError`, `NotSetUpError`, `UnreachableError` and `ServerError` say what to do next by their names. `CapacityError`, a kind of `ServerError`, means the service had no machine for your session and stopped looking: what was uploaded is still there, so try again after a while. `KeyRetiredError` means this device stopped using one of its secret keys in the middle of a request: the next request makes a new one first, by itself, and is then answered. What a device can refuse by itself, such as a text too long or labels it was never taught, is refused before it is sent and before a session is opened (the first use of a model sets the device up first).
+
+## The source
+
+Everything this package does on your device can be read. Its source, Python and Rust, is at [github.com/blindapi/blindapi-client/tree/v0.1.0a4](https://github.com/blindapi/blindapi-client/tree/v0.1.0a4), the tag the package was built from, and in the source distribution on PyPI. `blindapi --version` names the commit. What you may do with the source is in `LICENSE`.
+
+## Changes
+
+What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a4/CHANGELOG.md).

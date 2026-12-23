@@ -1,0 +1,19 @@
+[package]
+name = "blindapi-page"
+description = "BlindAPI client, page half: from a page to the model's input, and from its labels to checked actions"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+# A source package holds what the build needs; the tests and their fixtures are in the repository.
+exclude = ["tests/"]
+
+[dependencies]
+# Hugging Face's tokenizer library, with its WebAssembly feature: a regex library in Rust
+# instead of the C one.
+tokenizers = { version = "0.23", default-features = false, features = ["unstable_wasm"] }
+regex = "1"
+serde_json = "1"
+
+[dev-dependencies]
+sha2 = "0.10"

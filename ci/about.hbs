@@ -1,0 +1,17 @@
+THIRD-PARTY NOTICES
+
+The BlindAPI client contains the components made by others listed below. Each is under the
+licence shown with it, whose text follows. A package holds those of them that its platform
+needs.
+{{#each licenses}}
+
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

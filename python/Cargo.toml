@@ -1,0 +1,28 @@
+[package]
+name = "blindapi-python"
+description = "BlindAPI client for Python: the Rust library behind a thin extension module"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+# The source package has these at its root, where the Python project puts them.
+exclude = ["/COMMIT", "/LICENSE", "/THIRD-PARTY-NOTICES"]
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[features]
+# For tests, never for a user: the library then takes the made-up chain the end-to-end tests
+# share. The environment `uv sync` makes has it; a wheel from `scripts/build-wheel.sh` does not.
+test-only = ["blindapi/test-only"]
+
+[dependencies]
+blindapi = { path = "../sdk" }
+# One wheel for every Python from 3.9 on: the stable ABI.
+pyo3 = { version = "0.30", features = ["abi3-py39"] }
+serde_json = "1"
+# The library's log records (the `log` facade) handed to Python's `logging`.
+log = "0.4"
+pyo3-log = "0.13"
+zeroize = "1"

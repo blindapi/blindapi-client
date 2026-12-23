@@ -1,0 +1,31 @@
+[package]
+name = "blindapi-wasm"
+description = "BlindAPI client for the browser: the encryption and page halves behind a thin JavaScript interface"
+edition.workspace = true
+version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# For tests, never for a user: the module then takes made-up chains (`allowMadeUpChain`, and
+# the one the end-to-end tests share). `build.sh --test-only` builds it, into a folder of
+# its own, and the npm package is never packed from that folder.
+test-only = ["blindapi/test-only"]
+
+# The library's core alone: no HTTP client, no folder, no terminal. The page that loads this
+# does its own fetching and storing.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+blindapi = { path = "../sdk", default-features = false }
+getrandom = "0.2"
+js-sys = "0.3"
+# The library's log records (the `log` facade), handed to the page's logger.
+log = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+wasm-bindgen = "0.2"
+# A JavaScript promise as a Rust future and back: the page's requests and storage are promises.
+wasm-bindgen-futures = "0.4"
+zeroize = "1"
