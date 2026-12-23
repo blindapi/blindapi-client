@@ -11,7 +11,6 @@
 **What is safer**
 
 - The library reads only the model files it carries by their hash. A model that is not among them needs a newer version of the library, which says so.
-- No value of the vault is ever in the text that is encrypted and sent.
 - Scribe checks where a form goes before it presses a button, and looks again just before the press. This is a check of the page's own markup: a page's script can do what it likes with what is typed into it.
 - The wait for a session has an end, whatever the service answers: an hour at the most.
 - Links are followed over HTTPS only, unless the service itself is on your own machine.

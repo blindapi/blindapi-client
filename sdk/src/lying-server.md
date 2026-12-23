@@ -10,7 +10,7 @@ It says how a text becomes tokens and rows, so a file of the server's choosing c
 
 Two rules hold beside the table, whoever made a file:
 
-- No value of the vault is in what is sent (`page/src/prompt.rs`). The prompt is made from the task, the page and the names of keys, and no text with a value in it exists. A file that asks for one is refused. Words a browser's error repeats have the key's name in the place of the value. What a page itself shows is part of the page, and is sealed with it as the page has it.
+- The prompt is made from the task, the page and the names of the vault's entries (`page/src/prompt.rs`). A file that asks for their values is refused. What a page itself shows is part of the page, and what a caller writes into the task is part of the task: both are sealed as they are.
 - A file is read only if every token of its tokenizer has a row and every number in it is one a ciphertext can hold (`page/src/model.rs`, `page/src/encoder.rs`). A text cannot be one the device finds out about too late.
 
 `page/tests/lying_file.rs` holds files to both of these. `tests/model_files.rs` has a server that lies about the file at a set-up, under an open session, at a key's renewal and about the file a device already has, for every model.

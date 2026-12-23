@@ -108,7 +108,7 @@ blindapi end
 
 ## Fill in a form
 
-A task is one thing you want done, in your own words. The saved details it may type stay on your device, and a saved login is only ever typed on its own site.
+A task is one thing you want done, in your own words. The service answers with the name of a saved detail, your device looks it up and types it, and a saved login is only ever typed on its own site.
 
 ```python
 import logging
@@ -311,9 +311,10 @@ async with async_playwright() as playwright:
 ## What stays on your device
 
 - The secret key. It is made on your device, kept in a folder only you can read, and is in no request, no error message and no log.
-- Your saved details. They are not sent to the service, not even encrypted, except that 0.1.0a4 can leave a piece of one at the cut-off end of a long error of your browser's; the piece is sent encrypted, like the page. Fixed in the next version. Scribe types them into the site you're on. What a site itself shows on its page is part of the page.
 - The pages you visit and the texts you check, except encrypted under your key.
 - Every decrypted reply, and whether a reply could be used at all.
+
+Your saved details are used here: the service answers with the name of one, and your device looks it up and types it into the site you're on. What a site itself shows on its page is part of the page.
 
 Several programs on one computer may use the same `~/.blindapi` at once: the device keeps count of what each key has sent, and the count is changed under the operating system's file lock, so every program's requests are counted. Keep the folder on one computer. On storage that several computers mount, share it only if that storage is known to honour file locks across all of them.
 
