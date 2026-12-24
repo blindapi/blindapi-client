@@ -221,6 +221,9 @@ pub struct Core<T: AsyncTransport, S: AsyncStore> {
     /// set-up only passes them on ([`logs::said`]). With `why_told`, the set-up has said why already.
     pub(crate) quiet: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) why_told: bool,
+    /// While a task in a shape is at work: which keys a session is with may not be asked of the service
+    /// ([`crate::shape`]).
+    pub(crate) shaped: bool,
 }
 
 /// A request on its way, for the log and for whoever watches: what it is called, what it is
@@ -277,6 +280,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             asked_for: false,
             quiet: Default::default(),
             why_told: false,
+            shaped: false,
         })
     }
 
@@ -1031,13 +1035,20 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         // Last, before anything is counted or sealed: the session it goes to is with the bundle of the
         // key now in use, whichever session the caller has and however it came by it, and the one the
         // library opened in its place as its last answer named it ([`crate::gone`]).
+        let effective = self.effective(session);
+        let loaded = self.loaded.as_ref().expect("just loaded");
+        let (class, key) = (loaded.kept.class()?, loaded.key.clone());
+        self.session_is_ours(class, &key, &effective).await
+    }
+
+    /// The session that stands for `session` now, as its last answer named its keys: its own, or the one
+    /// the library opened in its place when a key change ended it.
+    pub(crate) fn effective(&self, session: &Session) -> Session {
         let mut effective = session.clone();
         if let Some(moved) = self.moved.as_ref().filter(|moved| moved.from == session.id) {
             (effective.id, effective.bundle) = (moved.to.clone(), moved.bundle.clone());
         }
-        let loaded = self.loaded.as_ref().expect("just loaded");
-        let (class, key) = (loaded.kept.class()?, loaded.key.clone());
-        self.session_is_ours(class, &key, &effective).await
+        effective
     }
 
     /// The id of the session that stands for `session` now: its own, or that of the one the
@@ -1167,8 +1178,11 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 });
             }
             if since(began).is_some_and(|waited| waited >= SESSION_SECONDS) || no_news >= SESSION_NO_NEWS || answers >= SESSION_ANSWERS {
-                // (Whether or not the service takes this, nothing more is asked of it.)
-                let _ = self.api.end_session(self.session_now(&session)).ask(&self.transport).await;
+                // (Whether or not the service takes this, nothing more is asked of it.) Only one this request
+                // made: one that was open already may be another caller's, who is waiting for it too.
+                if created {
+                    let _ = self.api.end_session(&made).ask(&self.transport).await;
+                }
                 return Err(Error::Server(TOO_LONG.into()));
             }
             // No longer than until something is to be said again.
@@ -1209,12 +1223,23 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         }
         // Before a machine is started: a device set up for a model that can do nothing
         // here (set up by an earlier version, or by a file that has since changed).
-        let kept = self.store.get(&self.kept_as(store::RELEASE)).await.map_err(Error::Store)?;
-        let kept = kept.and_then(|text| serde_json::from_slice::<Kept>(&text).ok());
-        let class = kept.and_then(|kept| kept.class().ok());
-        if class == Some(Class::Embeddings) {
-            let kept = self.kept_release().await?;
-            of_use(Class::Embeddings, &ModelFile::of(&kept.name, self.kept(&self.kept_as(store::CLIENT_MODEL)).await?)?)?;
+        // A device never set up opens one as the service lets it (and its first request says what is missing).
+        // One that is set up has its release's files, readable, or it is the error before a machine starts.
+        let kept = match self.store.get(&self.kept_as(store::RELEASE)).await.map_err(Error::Store)? {
+            Some(_) => Some(self.kept_release().await?),
+            None => None,
+        };
+        let class = match &kept {
+            Some(kept) => Some(kept.class()?),
+            None => None,
+        };
+        if let Some(kept) = &kept {
+            let model = self.kept_as(store::CLIENT_MODEL);
+            if class == Some(Class::Embeddings) {
+                of_use(Class::Embeddings, &ModelFile::of(&kept.name, self.kept(&model).await?)?)?;
+            } else if self.store.size(&model).await.map_err(Error::Store)?.is_none() {
+                return Err(Error::NotSetUp(format!("{model} is not there; run the set-up")));
+            }
         }
         // The keys this device computes with are named, and before a page is sealed, the session
         // has to be with them ([`crate::gone`]).
@@ -1336,14 +1361,27 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         }
         // Counted under the key before it goes: a key has a budget of pages, and a retired
         // key sends nothing ([`crate::tally`]).
-        tally::page(&mut self.store, &loaded.counted_as).await?;
+        let now = self.today();
+        let opening = tally::page(&mut self.store, &loaded.counted_as, now).await?;
+        let counted_as = loaded.counted_as.clone();
         let what = format!("page {number}");
-        let reply = self.asks(session, sealed, Asking { what: &what, doing: Doing::Page, done: 0, out: 1, of: 1 }).await?;
+        let reply = match self.asks(session, sealed, Asking { what: &what, doing: Doing::Page, done: 0, out: 1, of: 1 }).await {
+            Ok(reply) => reply,
+            Err(failed) => {
+                // No reply to open: nothing failed. (Where even this can't be noted, the request counts as
+                // failed once it is old, [`tally::STALE`].)
+                let _ = tally::settled(&mut self.store, &counted_as, &opening, 0, None).await;
+                return Err(failed);
+            }
+        };
+        let loaded = self.loaded.as_ref().expect("loaded by the caller");
+        let keys = loaded.tagger()?;
         // From here on nothing is sent, whatever the reply turns out to be.
         let answer = keys.open(seen, sent, &reply);
         // A reply that did not pass the device's checks is counted under the key. The task
-        // ends as it always did for such a reply, whether or not this one retired the key.
-        tally::failures(&mut self.store, &loaded.counted_as, u32::from(answer.is_none())).await?;
+        // ends as it always did for such a reply, whether or not this one retired the key. (One
+        // that never gets here counts against the key all the same: [`tally::Tally::opening`].)
+        tally::failures(&mut self.store, &loaded.counted_as, &opening, u32::from(answer.is_none())).await?;
         Ok(answer)
     }
 

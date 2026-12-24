@@ -13,9 +13,9 @@ import type { Beside, ClientOptions } from './client.js';
 import { StoreError, UnusableError } from './errors.js';
 import { Live } from './live.js';
 import type { Session, Sessions } from './sessions.js';
-import { notKept } from './store.js';
-import type { Room, Store } from './store.js';
-import type { Wasm } from './native.js';
+import { MemoryStore, madeHere, notKept } from './store.js';
+import type { OwnStore, Room, Store } from './store.js';
+import type { Sealing, Wasm } from './native.js';
 import { load } from './read-module.js';
 
 export * from './index.js';
@@ -26,12 +26,20 @@ export * from './index.js';
  * folder the Python library and the `blindapi` program keep: one serves all three.
  */
 export class FolderStore implements Store {
-  readonly path: string;
+  // Everything it does inside goes through its own private parts, never through what is on
+  // the object: what a program puts there afterwards is never what reads or writes its keys.
+  readonly #path: string;
   #made = false;
 
   /** `folder` is `$BLINDAPI_HOME`, or `~/.blindapi`, unless given. */
   constructor(folder?: string) {
-    this.path = path.resolve(folder ?? process.env.BLINDAPI_HOME ?? path.join(homedir(), '.blindapi'));
+    this.#path = path.resolve(folder ?? process.env.BLINDAPI_HOME ?? path.join(homedir(), '.blindapi'));
+    if (new.target === FolderStore) madeHere.add(this);
+  }
+
+  /** The folder. */
+  get path(): string {
+    return this.#path;
   }
 
   async #file(name: string): Promise<string> {
@@ -39,13 +47,13 @@ export class FolderStore implements Store {
       throw new StoreError(`${JSON.stringify(name)} is not a name this folder keeps things under`);
     }
     await this.#folder();
-    return path.join(this.path, name);
+    return path.join(this.#path, name);
   }
 
   async #folder(): Promise<void> {
     if (this.#made) return;
-    await mkdir(this.path, { recursive: true, mode: 0o700 });
-    await chmod(this.path, 0o700);
+    await mkdir(this.#path, { recursive: true, mode: 0o700 });
+    await chmod(this.#path, 0o700);
     this.#made = true;
   }
 
@@ -64,6 +72,10 @@ export class FolderStore implements Store {
   }
 
   async get(name: string): Promise<Uint8Array | undefined> {
+    return this.#get(name);
+  }
+
+  async #get(name: string): Promise<Uint8Array | undefined> {
     try {
       return new Uint8Array(await readFile(await this.#file(name)));
     } catch (failure) {
@@ -73,9 +85,13 @@ export class FolderStore implements Store {
   }
 
   async put(name: string, bytes: Uint8Array): Promise<void> {
+    return this.#put(name, bytes);
+  }
+
+  async #put(name: string, bytes: Uint8Array): Promise<void> {
     const file = await this.#file(name);
     // Whole or not at all: written beside it, then moved into its place.
-    const beside = path.join(this.path, `.${name}.new`);
+    const beside = path.join(this.#path, `.${name}.new`);
     await this.#write(beside, bytes, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC);
     await rename(beside, file).catch(async (failure: unknown) => {
       await rm(beside, { force: true });
@@ -95,8 +111,8 @@ export class FolderStore implements Store {
   async room(): Promise<Room | undefined> {
     await this.#folder();
     const setting = 'Or set $BLINDAPI_HOME (or `home` in the client\'s options) to a folder on a disk with more room.';
-    return statfs(this.path).then(
-      ({ bavail, bsize }) => ({ free: bavail * bsize, place: this.path, setting }),
+    return statfs(this.#path).then(
+      ({ bavail, bsize }) => ({ free: bavail * bsize, place: this.#path, setting }),
       () => undefined,
     );
   }
@@ -117,10 +133,10 @@ export class FolderStore implements Store {
     for (;;) {
       const lock = await this.#lock(name);
       try {
-        const next = change(await this.get(name));
+        const next = change(await this.#get(name));
         if (next === undefined) return;
         if (!(await lock.isHeld())) continue;
-        await this.put(name, next);
+        await this.#put(name, next);
         return;
       } finally {
         await lock.letGo();
@@ -130,7 +146,7 @@ export class FolderStore implements Store {
 
   /** Take the lock of `name`, waiting for whoever holds it. */
   async #lock(name: string): Promise<{ isHeld(): Promise<boolean>; letGo(): Promise<void> }> {
-    const lock = path.join(this.path, `.${name}.node-lock`);
+    const lock = path.join(this.#path, `.${name}.node-lock`);
     const mine = `${process.pid} ${randomBytes(8).toString('hex')}`;
     const waitedSince = Date.now();
     for (;;) {
@@ -197,8 +213,17 @@ export interface BlindAPIOptions extends Omit<ClientOptions, 'store'> {
   apiKey?: string;
   /** The folder this device keeps its secret key in: `$BLINDAPI_HOME`, or `~/.blindapi`. */
   home?: string;
-  /** Where the device keeps its things, instead of a folder. */
-  store?: Store;
+  /** A store of the program's own (a database, Redis, a bucket) in place of the folder, for a
+   * machine whose disk is not kept: everything in it is sealed with `storeKey` (see
+   * `OwnStore`). A `MemoryStore` keeps nothing between runs, and a `FolderStore` is a folder;
+   * a `MemoryStore` is sealed as well where a `storeKey` is given (a folder takes none), and a
+   * class made from either, or one with a method of its own put in, is a store of the
+   * program's own. */
+  store?: OwnStore | MemoryStore | FolderStore;
+  /** The key everything in a store of the program's own is sealed with: 32 random bytes, in
+   * hexadecimal or base64. Without it, `$BLINDAPI_STORE_KEY`. Keep it where the program's
+   * other secrets are, never in the store. */
+  storeKey?: string;
   /** Leave a session this client opened as it is when the program ends. Without this the
    * client ends it then, so that its machine does not run on for the idle minutes. */
   leaveSessionAtExit?: boolean;
@@ -392,18 +417,85 @@ function sayIfCutShort(upload: Promise<unknown>, cutShort: () => void): void {
   process.on('exit', () => new Set(unfinished.values()).forEach((say) => say()));
 }
 
+/** What finding out about the program's store came to, or false where that threw: what a
+ * store's getter throws is its own, and may hold anything, so none of it is passed on. */
+function looked(what: () => boolean): boolean {
+  try {
+    return what();
+  } catch {
+    return false;
+  }
+}
+
+/** The package's store class `store` is as the package made it (recorded when it was made, so no
+ * wrapper or class made from it passes, and nothing of the program's runs to find out), with
+ * nothing of its own put in since, or `undefined`. */
+function ours(store: object): typeof MemoryStore | typeof FolderStore | undefined {
+  if (!madeHere.has(store)) return undefined;
+  const methods = ['get', 'put', 'putNew', 'remove', 'update', 'room', 'compareAndSet'];
+  if (methods.some((method) => Object.hasOwn(store, method))) return undefined;
+  return store instanceof FolderStore ? FolderStore : MemoryStore;
+}
+
+/** One of the package's stores through the package's own methods, whatever is done to the
+ * object later. */
+function bound(store: MemoryStore | FolderStore, kind: typeof MemoryStore | typeof FolderStore): Store {
+  const own = kind.prototype as unknown as Store;
+  return {
+    get: own.get.bind(store),
+    put: own.put.bind(store),
+    putNew: own.putNew.bind(store),
+    remove: own.remove.bind(store),
+    update: own.update.bind(store),
+    ...(own.room && { room: own.room.bind(store) }),
+  };
+}
+
+/** Where a client keeps its things: the folder, a store of the package's, or the program's
+ * own store, which the library seals (`OwnStore`). */
+function place(store: BlindAPIOptions['store'], home: string | undefined, storeKey: string | undefined): Store | Sealing {
+  // (Given and empty is a mistake, never a reason to take the environment's.)
+  if (storeKey !== undefined && !storeKey.trim()) throw new UnusableError('storeKey is empty: pass the store key, or leave it out');
+  if (store === undefined) {
+    if (storeKey !== undefined) throw new UnusableError('a storeKey is for a store of your own: pass the store too');
+    const folder = new FolderStore(home);
+    return bound(folder, FolderStore);
+  }
+  // The package's own stores as they are, and only those, keep things unsealed; a store key
+  // given is never left unused, and a class made from one, or one with a method of its own put
+  // in, is a store of the program's.
+  const kind = ours(store);
+  if (kind === FolderStore && storeKey !== undefined) throw new UnusableError('a FolderStore is a folder, which keeps things as they are: a storeKey is for a store of your own');
+  if (kind !== undefined && storeKey === undefined) return bound(store as MemoryStore | FolderStore, kind);
+  // (A store whose very kind can't be asked is no store; nor one without the four.)
+  const asked = looked(() => (Object.getPrototypeOf(store), true));
+  if (!asked || !['get', 'put', 'remove', 'compareAndSet'].every((method) => looked(() => typeof (store as unknown as Record<string, unknown>)[method] === 'function'))) {
+    throw new TypeError("a store has to have get, put, remove and compareAndSet. compareAndSet keeps a thing only if what is there is what was read, in one step: a key's count depends on it");
+  }
+  const fromEnvironment = storeKey === undefined ? process.env.BLINDAPI_STORE_KEY : undefined;
+  if (fromEnvironment !== undefined && !fromEnvironment.trim()) throw new UnusableError('BLINDAPI_STORE_KEY is set but empty: put the store key in it, or unset it');
+  const key = storeKey ?? fromEnvironment;
+  if (!key) {
+    throw new UnusableError(
+      'a store needs a store key (storeKey, or BLINDAPI_STORE_KEY), the key everything in it is sealed with: 32 random bytes in hexadecimal (node -e "console.log(crypto.randomBytes(32).toString(\'hex\'))")',
+    );
+  }
+  return { own: store as OwnStore, key };
+}
+
 /**
  * A BlindAPI account, on this device.
  *
  * Then a namespace a model, such as `client.tacet`: its first request sets this device up for it.
  */
 export class BlindAPI extends Client {
-  constructor({ apiKey, ...options }: BlindAPIOptions) {
+  constructor({ apiKey, storeKey, ...options }: BlindAPIOptions) {
     // (An empty one, as from a secret that was not set, is a mistake, never a reason to sign
     // with whatever the environment has.)
     if (apiKey !== undefined && !apiKey.trim()) throw new UnusableError('apiKey is empty: pass a key, or leave it out');
     if (options.token !== undefined && !options.token.trim()) throw new UnusableError('token is empty: pass a token, or leave it out');
     if (apiKey !== undefined && options.token !== undefined) throw new UnusableError('pass apiKey or token, not both');
+    if (options.store && options.home !== undefined) throw new UnusableError('pass home or store, not both');
     // (Set and empty is a mistake as well, where it would be used; unset is not.)
     const fromEnvironment = apiKey === undefined && options.token === undefined ? process.env.BLINDAPI_API_KEY : undefined;
     if (fromEnvironment !== undefined && !fromEnvironment.trim()) throw new UnusableError('BLINDAPI_API_KEY is set but empty: put a key in it, or unset it');
@@ -417,7 +509,7 @@ export class BlindAPI extends Client {
     // Whether this client shows how far things are: a program stays for its keys only then.
     const showing = shows(options);
     let shown = false;
-    super({ ...options, token, store: options.store ?? new FolderStore(options.home) }, load, {
+    super({ ...options, token, store: place(options.store, options.home, storeKey) }, load, {
       deviceName: hostname() || 'a Node program',
       asKey: key !== undefined,
       // A prompt for the person, on standard error, and never a log line: a sign-in is not

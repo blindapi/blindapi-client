@@ -560,7 +560,7 @@ def test_the_package_exports_what_it_means_to_and_no_more():
     modules = sorted(module.name for module in pkgutil.iter_modules(blindapi.__path__))
     assert modules == [
         "__main__", "_aio", "_cli", "_client", "_display", "_model", "_native", "_text", "amber", "cascade", "errors",
-        "heron", "playwright", "scribe", "tacet", "types",
+        "heron", "playwright", "scribe", "store", "tacet", "types",
     ]  # fmt: skip
     # `python -m blindapi` is the command and runs when it is imported: not looked into here.
     modules.remove("__main__")

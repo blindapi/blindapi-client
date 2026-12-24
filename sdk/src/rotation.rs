@@ -43,7 +43,8 @@
 //!    back.
 //! 2. **The next key** is drawn from the system's randomness, never made from the old one.
 //!    For a move to a later chain, the step the class goes to is written down before that.
-//! 3. **Its bundle is registered** to stand by,
+//! 3. **Its bundle is registered** to stand by, the next key's count is begun (for a key
+//!    drawn in step 2, never for one a note held already: its count was begun with that note),
 //!    and the note is written, whole: which key it renews (`old`) and which it puts in its
 //!    place (`next`), by their names ([`tally::key_id`]); that key; the root the bundle's
 //!    seeds grow from, drawn for this one bundle; and the bundle. Nothing of the key or the
@@ -62,8 +63,8 @@
 //!    harmless. Between the two notes the device does not know which bundle the server
 //!    has: a request that finds only the first asks the server that before it seals
 //!    anything (`settle_switch`).
-//! 6. **The device's switch** (`finish_switch`): the next key's count is begun, if it is not
-//!    there; the old key's is marked as replaced; the next key takes the place of the old
+//! 6. **The device's switch** (`finish_switch`): the old key's count is marked as replaced (the
+//!    next key's was begun with the note that holds it, step 3); the next key takes the place of the old
 //!    one in one step of the store, and only of that one; the old bundle's notes and roots
 //!    and the old key's table of released vectors are removed, and at last the renewal's
 //!    note is emptied, if it is still this renewal's. After a
@@ -283,6 +284,12 @@ impl Stage {
 pub(crate) const STAGE: &str = "rotation.json";
 
 /// The bundle of the next key in a renewal's note, if there is one.
+/// The count name of the next key a renewal's note was making, on the parameters it names.
+pub(crate) fn next_count(class: Class, note: &[u8]) -> Option<String> {
+    let stage = serde_json::from_slice::<Option<Stage>>(note).ok().flatten()?;
+    (!stage.next.is_empty()).then(|| store::count_name(class, &stage.parameters, &stage.next))
+}
+
 pub(crate) fn next_bundle(note: &[u8]) -> Option<String> {
     serde_json::from_slice::<Option<Stage>>(note).ok().flatten().map(|stage| stage.upload.bundle.clone())
 }
@@ -463,6 +470,8 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         // The next key and its bundle: the ones the note has, where what the server holds of
         // the bundle says what is left to send, or the same key's bundle begun again where the
         // server has it no more; or a new key.
+        // (Drawn now: it is in no note yet, and its count is this call's to begin.)
+        let drawn = secret.is_none();
         let secret = secret.unwrap_or_else(|| Secret::fresh(chain.n));
         let held = match &stage {
             Some(stage) => match self.api.bundle(&stage.upload.bundle).ask(&self.transport).await {
@@ -488,12 +497,18 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                     tell(Renewal::Switched);
                     return Ok(Renewed::Done);
                 }
-                let stage = match (self.register_next(&kept, class, chain, &secret, &old, tally.keys_before + 1, onward, free).await, &stays) {
+                let stage = match (self.register_next(&kept, class, chain, &secret, &old, tally.keys_before + 1, onward, free, drawn).await, &stays) {
                     (Err(Error::Refused(refusal)), Some(what)) if refusal.is("no_such_chain") => return Err(stays_with_its_encoder(what)),
                     (registered, _) => registered?,
                 };
-                // Over the note that was found, and no other.
-                self.change_stage(class, found.as_deref(), |_| Some(stage.clone())).await?;
+                // Over the note that was found, and no other. Where it can't be written, a key drawn now
+                // is nobody's, and so is the count begun for it.
+                if let Err(failed) = self.change_stage(class, found.as_deref(), |_| Some(stage.clone())).await {
+                    if drawn {
+                        let _ = tally::unbegin(&mut self.store, &store::count_name(class, chain.secret_id(), &stage.next)).await;
+                    }
+                    return Err(failed);
+                }
                 (stage, Vec::new())
             }
         };
@@ -615,7 +630,8 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let from = stage.onward.as_ref().map_or(stage.parameters.as_str(), |onward| onward.from.as_str()).to_string();
         // The counts before the key: whoever finds the next key finds its count, and from
         // here on nobody seals a page under the old one.
-        tally::begin(&mut self.store, &store::count_name(class, &stage.parameters, &stage.next), stage.keys_before).await?;
+        // (Its count was begun before the note that this renewal can be carried on from was written: one
+        // that is gone now was deleted or put back, and is never begun here.)
         tally::mark_earlier(&mut self.store, class, &stage.parameters, &stage.next).await?;
         let (counted_as, _) = tally::of_key(&mut self.store, class, &from, &stage.old).await?;
         tally::replaced(&mut self.store, &counted_as).await?;
@@ -700,10 +716,18 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     async fn forget_renewal(&mut self, class: Class, stage: Option<&Stage>) -> Result<(), Error> {
         let Some(stage) = stage else { return Ok(()) };
         match self.change_stage(class, Some(&stage.upload.bundle), |_| None).await {
-            Ok(()) => match &stage.onward {
-                Some(onward) => self.forget_files(onward).await,
-                None => Ok(()),
-            },
+            Ok(()) => {
+                // The count begun for its next key, where that key was never put in place and nothing was
+                // counted under it: nobody's.
+                let current = self.store.get(&store::secret_name(class, &stage.parameters)).await.map_err(Error::Store)?.map(Zeroizing::new);
+                if current.is_none_or(|key| tally::key_id(&key) != stage.next) {
+                    tally::unbegin(&mut self.store, &store::count_name(class, &stage.parameters, &stage.next)).await?;
+                }
+                match &stage.onward {
+                    Some(onward) => self.forget_files(onward).await,
+                    None => Ok(()),
+                }
+            }
             Err(Error::Store(why)) => Err(Error::Store(why)),
             Err(_) => Ok(()),
         }
@@ -757,6 +781,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         keys_before: u32,
         onward: Option<Onward>,
         free: bool,
+        drawn: bool,
     ) -> Result<Stage, Error> {
         if !chain.raw.is_empty() {
             return Err(Error::Unusable("the release's chain asks for keys this library doesn't make".into()));
@@ -779,6 +804,14 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             registered => registered?,
         };
         let (part_size, parts) = cut(size, registered.part_size, registered.parts)?;
+        // The next key's count, where the key was drawn now: before the note that anybody can carry this
+        // renewal on from, so whoever finishes it finds the count there, and begins none. A key taken
+        // from a note has had its count since that note was written; begun again here, it could start
+        // at nothing after another program had finished the renewal and counted under it. Where it is
+        // not there, the key is taken as used up ([`tally::from_before`]).
+        if drawn {
+            tally::begin(&mut self.store, &store::count_name(class, chain.secret_id(), &id_of(secret)), keys_before).await?;
+        }
         let key = Zeroizing::new(secret.to_bytes());
         Ok(Stage {
             parameters: chain.secret_id().to_string(),

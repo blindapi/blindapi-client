@@ -28,6 +28,7 @@ from blindapi.amber import Amber
 from blindapi.cascade import Cascade
 from blindapi.heron import Heron
 from blindapi.scribe import Scribe
+from blindapi.store import Store
 from blindapi.tacet import Tacet
 from blindapi.types import KeysHeld, SetupProgress, SignedIn, Usage
 
@@ -287,7 +288,7 @@ class Device:
     def __init__(
         self,
         models: dict[str, _native.Device],
-        home: Path,
+        home: Optional[Path],
         on_set_up: Optional[Callable[[SetupProgress], None]] = None,
         ends_session: bool = True,
         display: Optional[Display] = None,
@@ -548,7 +549,7 @@ class Device:
         return None if held is None else KeysHeld(*held)
 
     def __repr__(self) -> str:
-        return f"Device(home={str(self.home)!r})"
+        return f"Device(home={str(self.home)!r})" if self.home is not None else "Device(store)"
 
 
 class Sessions:
@@ -583,13 +584,15 @@ class Sessions:
             _ended_with_program[session.id] = self
 
     def _end_what_was_opened(self) -> None:
-        """End the session this client opened, if it is still the account's open one."""
-        opened, self._opened = self._opened, None
+        """End the session this client opened, if it is still the account's open one. It is
+        forgotten only once that is done, so that a try that failed can be made again."""
+        opened = self._opened
         if opened is None:
             return
         current = self._native.current_session()
         if current is not None and current.id == self._opened_by.session_now(opened):
             self._native.end(current)
+        self._opened = None
 
     def current(self) -> Optional[Session]:
         """The account's open session, if it has one. Starts nothing."""
@@ -697,6 +700,7 @@ class BlindAPI:
         api_key: Optional[str] = None,
         token: Optional[str] = None,
         home: Union[str, os.PathLike, _Home] = DEFAULT_HOME,
+        store: Optional[Store] = None,
         transport: Optional[Transport] = None,
         keys_at_once: bool = False,
         on_set_up: Optional[Callable[[SetupProgress], None]] = None,
@@ -705,15 +709,30 @@ class BlindAPI:
         progress: Optional[bool] = None,
     ):
         self._display = Display(progress)
-        if isinstance(home, _Home):
+        store_key = None
+        if home is None and store is None:
+            # (Said as nothing, say an unset variable: the folder it stands for, never the
+            # program's working directory.)
+            home = DEFAULT_HOME
+        if store is not None:
+            if not isinstance(home, _Home) and home is not None:
+                raise ValueError("pass home or store, not both")
+            store_key = os.environ.get("BLINDAPI_STORE_KEY")
+            if not store_key:
+                raise ValueError(
+                    "a store needs BLINDAPI_STORE_KEY, the key everything in it is sealed with: 32 random "
+                    "bytes in hexadecimal (python3 -c \"import secrets; print(secrets.token_hex(32))\")"
+                )
+            home = None
+        elif isinstance(home, _Home):
             home = os.environ.get("BLINDAPI_HOME") or Path.home() / ".blindapi"
-        home = Path(home).expanduser()
+        home = Path(home).expanduser() if home is not None else None
         base_url = base_url or os.environ.get("BLINDAPI_BASE_URL")
         token = _credential(api_key, token)
         # The sign-in this folder keeps (``client.sign_in()``, or the ``blindapi`` command's
         # ``sign-in``) is used where no token was given, for the service it was made with. A
         # token or key given here never goes to that service unless it is named.
-        kept = _native.kept_account(home)
+        kept = _native.kept_account(home) if home is not None else None
         if token is None and kept is not None and (base_url is None or base_url.rstrip("/") == kept[0].rstrip("/")):
             base_url, token = base_url or kept[0], kept[1]
         if not base_url:
@@ -725,7 +744,9 @@ class BlindAPI:
         # A device a model, all on the one folder: the secret key and the keys the service
         # holds are shared, and what a model needs on the device is kept by its name.
         self._models = {
-            model: _native.Device(self.base_url, home, model, transport, keys_at_once, self._display.native)
+            model: _native.Device(
+                self.base_url, home or Path(), model, transport, keys_at_once, self._display.native, store, store_key
+            )
             for model in _MODELS
         }
         # What is the account's and no model's goes through any of them.
@@ -773,7 +794,10 @@ class BlindAPI:
         """End the session a request of this client opened, if it is still open. An open
         session keeps a machine running until it has been idle for some minutes; this ends
         it now. The device stays set up and the account signed in: the client can be used
-        again, and its next request opens a new session."""
+        again, and its next request opens a new session. A client that has signed out has
+        nothing left to end: ``sign_out`` ended its session first."""
+        if not self.signed_in:
+            return
         self.sessions._end_what_was_opened()
 
     def __enter__(self) -> "BlindAPI":
@@ -823,7 +847,8 @@ class BlindAPI:
         ``name`` is what the page calls this device (this computer's name, unless said).
         With ``keep`` (the default) the sign-in is kept in the client's ``home`` folder,
         which only its owner can read, so that the next ``BlindAPI()`` and the
-        ``blindapi`` command find the device signed in. Returns ``SignedIn``: the account
+        ``blindapi`` command find the device signed in; a client with a store of its own
+        keeps none (give it ``api_key`` or ``token``). Returns ``SignedIn``: the account
         and until when, as the service states them. A sign-in nobody allowed in time, or
         that was refused on the page, raises ``RefusedError`` (``sign_in_expired``,
         ``sign_in_refused``).
@@ -856,19 +881,32 @@ class BlindAPI:
         hears, every few seconds, how many seconds the code still works for."""
         account, expires_at = self._native.finish_sign_in(offer, on_wait)
         self._sign(self._native.token())
-        if keep:
+        # A client with a store of its own keeps no sign-in: it is given an API key or a token.
+        if keep and self.device.home is not None:
             self._native.keep_account()
         return SignedIn(account, expires_at)
 
     def sign_out(self) -> None:
         """End this sign-in on the service's side and forget it in the ``home`` folder.
         The secret key stays on the device. A client signed with an API key only stops using
-        it: the key stays valid for other programs, and is revoked in the app."""
-        if not (self.token or "").startswith(_native.API_KEY_PREFIX):
-            self._native.sign_out()
-            self._native.forget_account()
-        for device in self._models.values():
-            device.unsign()
+        it: the key stays valid for other programs, and is revoked in the app. The session this
+        client opened is ended first, while the client can still end it; where that fails, the
+        sign-out goes on all the same and the failure is raised after it."""
+        signed_by_device = not (self.token or "").startswith(_native.API_KEY_PREFIX)
+        steps = [self.sessions._end_what_was_opened]
+        if signed_by_device:
+            steps += [self._native.sign_out, self._native.forget_account]
+        steps += [device.unsign for device in self._models.values()]
+        # Each step is taken whatever the ones before raised, and the first failure is raised at
+        # the end: the client is unsigned in any case.
+        first: Optional[Exception] = None
+        for step in steps:
+            try:
+                step()
+            except Exception as failed:  # noqa: BLE001 - the steps after it are still to be taken
+                first = first or failed
+        if first is not None:
+            raise first
 
     def usage(self) -> Usage:
         """What the account's pages have used: counts, sizes and seconds of computing."""

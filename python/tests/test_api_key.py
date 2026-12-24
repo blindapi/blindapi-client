@@ -4,6 +4,8 @@ shows nowhere."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from test_wrappers import TOKEN, Canned
 
@@ -103,9 +105,11 @@ def test_a_key_never_goes_to_the_service_a_folder_was_signed_in_to(tmp_path, mon
     client = BlindAPI("http://127.0.0.1:9", api_key=KEY, home=tmp_path, transport=named)
     client.usage()
     assert {url.split("/api/")[0] for _, url, _ in named.asked} == {"http://127.0.0.1:9"} and saved.asked == []
-    # Signing out asks nothing and leaves the folder's own sign-in, byte for byte.
+    # Signing out asks nothing (no session was opened) and leaves the folder's own sign-in, byte
+    # for byte; closing afterwards has nothing to end and raises nothing.
     asked = len(named.asked)
     client.sign_out()
+    client.close()
     assert len(named.asked) == asked and (tmp_path / "account.json").read_bytes() == kept
 
 
@@ -124,3 +128,32 @@ def test_a_variable_that_is_set_and_empty_is_an_error(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match=f"{name} is set but empty"):
             BlindAPI("http://127.0.0.1:8", home=tmp_path, transport=Canned(body=USAGE))
         monkeypatch.delenv(name)
+
+
+def test_signing_out_goes_on_when_the_session_cannot_be_ended(tmp_path):
+    def unreachable(method, url, headers, body, timeout_seconds):
+        raise OSError("the service is out of reach")
+
+    client = BlindAPI("http://127.0.0.1:9", api_key=KEY, home=tmp_path, transport=unreachable)
+    # As if a request had opened a session, which the service now can't be asked about.
+    client.sessions._opened, client.sessions._opened_by = SimpleNamespace(id="a-made-up-session-id"), client._native
+    with pytest.raises(Exception):
+        client.sign_out()
+    assert not client.signed_in
+    # The session is still known, for a try once the service answers again.
+    assert client.sessions._opened is not None
+
+
+def test_signing_out_unsigns_the_client_whatever_fails_on_the_way(tmp_path):
+    def unreachable(method, url, headers, body, timeout_seconds):
+        raise OSError("the session's lookup failed" if "sessions" in url else "the sign-out failed")
+
+    client = BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path, transport=unreachable)
+    client._native.keep_account()
+    # Neither the session's end nor the service's sign-out can be asked for.
+    client.sessions._opened, client.sessions._opened_by = SimpleNamespace(id="a-made-up-session-id"), client._native
+    with pytest.raises(Exception) as raised:
+        client.sign_out()
+    assert not client.signed_in and not (tmp_path / "account.json").exists()
+    # The first failure is the one raised: the session's, before the service's sign-out.
+    assert "session's lookup" in str(raised.value)

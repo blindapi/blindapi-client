@@ -917,3 +917,290 @@ fn a_folder_of_an_earlier_version_sends_its_keys_once_before_a_page() {
     two.program().session(|_| {}).unwrap();
     assert!(!fake.since(mark).iter().any(|call| call.contains("/complete/")));
 }
+
+/// The rest of a release's keys, and whether the account's bundle is this device's, go by the note of the key
+/// in use and nothing less: not one of an earlier version, which names no key, and not one of a key since
+/// put in its place. Nothing of a rest is sent for such a note. (Both said `mine`, the rest waited, and its
+/// parts went up to the old bundle.)
+#[test]
+fn a_rest_and_whose_keys_these_are_go_by_the_note_of_the_key_in_use() {
+    for earlier in [false, true] {
+        let whole = support::chain(4, 1, 2, "full 5 25 125\nmodel 0\n");
+        let first = support::chain(4, 1, 2, "full 5\nmodel 0\n");
+        let two = Two::on(Bench::in_two_parts(whole, &first));
+        let mut store = two.store.clone();
+        if earlier {
+            let name = support::kept(store::UPLOAD);
+            let mut note: serde_json::Value = serde_json::from_slice(&store.get(&name).unwrap().unwrap()).unwrap();
+            note.as_object_mut().unwrap().remove("key").unwrap();
+            store.put(&name, &serde_json::to_vec(&note).unwrap()).unwrap();
+        } else {
+            let mut other = two.key();
+            other[0] = if other[0] == 0 { 1 } else { 0 };
+            store.put(&secret_name(&two.bench.params), &other).unwrap();
+        }
+        let mut device = two.program();
+        assert!(!device.keys_held().unwrap().unwrap().mine, "earlier: {earlier}");
+        assert!(!device.rest_waiting().unwrap(), "earlier: {earlier}");
+        let mark = two.bench.fake.log().len();
+        assert!(matches!(device.send_rest(|_| {}), Err(Error::NotSetUp(_))), "earlier: {earlier}");
+        assert!(!two.bench.fake.since(mark).iter().any(|call| call.contains("blobs/PUT")), "earlier: {earlier}: nothing of a rest goes");
+    }
+}
+
+/// A folder whose release's files are not all there opens no session: that is the error, and never taken for
+/// a device without a key. (A session was opened, and waited for, that no page could use.)
+#[test]
+fn a_folder_without_all_its_release_files_opens_no_session() {
+    let whole = support::chain(4, 1, 2, "full 5 25 125\nmodel 0\n");
+    let first = support::chain(4, 1, 2, "full 5\nmodel 0\n");
+    let two = Two::on(Bench::in_two_parts(whole, &first));
+    let mut store = two.store.clone();
+    let name = support::kept(store::UPLOAD);
+    let mut note: serde_json::Value = serde_json::from_slice(&store.get(&name).unwrap().unwrap()).unwrap();
+    note.as_object_mut().unwrap().remove("key").unwrap();
+    store.put(&name, &serde_json::to_vec(&note).unwrap()).unwrap();
+    assert!(store.get(store::FIRST_PARAMS).unwrap().is_some());
+    store.remove(store::FIRST_PARAMS).unwrap();
+    let device = two.program();
+    let mark = two.bench.fake.log().len();
+    let refused = device.open_session();
+    assert!(matches!(&refused, Err(Error::NotSetUp(_))), "{refused:?}");
+    assert!(!two.bench.fake.since(mark).iter().any(|call| call.contains("sessions")), "no session is asked for");
+}
+
+/// A wait that gives up, because the session stays as it was, ends the session only where the request made it:
+/// one that was open already may be another caller's, who is waiting for it too.
+#[test]
+fn a_wait_that_gives_up_ends_only_a_session_it_made() {
+    struct Frozen<'a> {
+        fake: &'a Fake,
+        first: std::cell::RefCell<Option<blindapi::transport::Response>>,
+        ends: std::cell::Cell<u32>,
+    }
+    impl blindapi::transport::Transport for Frozen<'_> {
+        fn send(&self, request: blindapi::transport::Request) -> Result<blindapi::transport::Response, String> {
+            if request.url.ends_with("/end/") {
+                self.ends.set(self.ends.get() + 1);
+            }
+            if request.url.contains("/sessions/") && request.url.contains("?wait=") {
+                if let Some(first) = self.first.borrow().clone() {
+                    return Ok(first);
+                }
+                let answer = self.fake.send(request)?;
+                *self.first.borrow_mut() = Some(answer.clone());
+                return Ok(answer);
+            }
+            self.fake.send(request)
+        }
+    }
+    for open_already in [false, true] {
+        let two = Two::new();
+        if open_already {
+            two.program().open_session().unwrap();
+        }
+        let frozen = Frozen { fake: &two.bench.fake, first: Default::default(), ends: Default::default() };
+        let mut device = Device::new(fake::BASE, &frozen, two.store.clone()).unwrap();
+        device.sign(blindapi::Token::new(fake::TOKEN));
+        assert!(matches!(device.session(|_| {}), Err(Error::Server(_))));
+        assert_eq!(frozen.ends.get(), u32::from(!open_already), "open already: {open_already}");
+        assert_eq!(two.program().current_session().unwrap().is_some(), open_already, "open already: {open_already}");
+    }
+}
+
+/// A switch stopped after its next key was put in place, which another program then used, and whose count
+/// is gone after that: whoever finishes the switch begins no count for it anew. The key is retired, as any
+/// key without its count is. (The finisher began a fresh count, and the key went on from nothing.)
+#[test]
+fn a_switch_finished_late_begins_no_count_for_a_key_in_use() {
+    for writes in 0.. {
+        let two = Two::new();
+        two.set_count(Tally { pages: renew_from(Class::Actions), ..Tally::default() });
+        let old = two.key();
+        two.store.writes_left.set(Some(writes));
+        let (ended, _) = renew(&mut two.program(), true, |_| {});
+        two.store.writes_left.set(None);
+        assert!(ended.is_err(), "no write stopped it in the place this test needs");
+        let Some(note) = two.note() else { continue };
+        // From the first moment its note is there, the next key's count is there too; and gone, nobody begins
+        // it again. (A finisher that read the old key and was held up began it after another finisher had used
+        // the key.)
+        assert!(two.store.get(&support::count_name_in(&two.store, Class::Actions, &two.bench.params).replace(&key_id(&old), &key_id(&next_in(&note).unwrap()))).unwrap().is_some(), "a note without its key's count at writes {writes}");
+        if note["switched"] != true || two.key() == old {
+            continue;
+        }
+        // The next key is in place and the switch's note still there: its count gone.
+        let next_count = count_name(&two.store, &two.bench.params);
+        two.store.clone().remove(&next_count).unwrap();
+        let _ = two.program().renew(true, |_| {});
+        // Not begun anew: not there, or retired; and no page goes under that key.
+        let kept = two.store.get(&next_count).unwrap();
+        assert!(kept.as_deref().is_none_or(|kept| Tally::read(Some(kept)).retired.is_some()), "a count begun anew at writes {writes}: {:?}", kept.map(|kept| Tally::read(Some(&kept))));
+        let next = next_in(&note).unwrap();
+        let mut device = two.program();
+        let session = device.session(|_| {}).unwrap();
+        assert_eq!(two.page(&mut device, &session, false).unwrap(), None);
+        assert!(two.key() != next, "the key without its count was renewed before a page");
+        return;
+    }
+}
+
+/// A device set up for a release whose client model is gone, or whose note of the release can't be read,
+/// opens no session: that is the error, before a machine starts. (It opened one, waited for it, and failed
+/// at the first page.)
+#[test]
+fn a_device_without_its_model_or_a_readable_release_opens_no_session() {
+    for how in ["no client model", "a note of the release that can't be read"] {
+        let two = Two::new();
+        let mut store = two.store.clone();
+        match how {
+            "no client model" => {
+                let model = store.names().into_iter().find(|name| name.contains(store::CLIENT_MODEL)).unwrap();
+                store.remove(&model).unwrap();
+            }
+            _ => {
+                let release = store.names().into_iter().find(|name| name.contains(store::RELEASE)).unwrap();
+                store.put(&release, b"not a note").unwrap();
+            }
+        }
+        let device = two.program();
+        let mark = two.bench.fake.log().len();
+        let refused = device.open_session();
+        assert!(matches!(&refused, Err(Error::NotSetUp(_))), "{how}: {refused:?}");
+        assert!(!two.bench.fake.since(mark).iter().any(|call| call.contains("sessions")), "{how}: no session is asked for");
+    }
+}
+
+/// Whose the account's keys are is told from what this device can read: a store that fails while it is read
+/// is the error, never taken for another device's keys. (A failed read said `mine = false`.)
+#[test]
+fn whose_keys_these_are_is_never_a_failed_read() {
+    use support::faulty::Faulty;
+    let two = Two::new();
+    let faulty = Faulty::new(&two.store);
+    let mut device = Device::new(fake::BASE, &two.bench.fake, faulty.clone()).unwrap();
+    device.sign(blindapi::Token::new(fake::TOKEN));
+    assert!(device.keys_held().unwrap().unwrap().mine);
+    faulty.fail("get", &support::kept(store::UPLOAD), 0);
+    assert!(matches!(device.keys_held(), Err(Error::Store(_))));
+}
+
+/// The rest of a release's keys is made from the secret key that was checked against the note of its bundle,
+/// read once: one that another program puts in its place meanwhile is never paired with this bundle. (The rest
+/// read the key again, after the check.)
+#[test]
+fn a_rest_is_made_from_the_key_it_was_checked_against() {
+    use support::faulty::Faulty;
+    let whole = support::chain(4, 1, 2, "full 5 25 125\nmodel 0\n");
+    let first = support::chain(4, 1, 2, "full 5\nmodel 0\n");
+    let two = Two::on(Bench::in_two_parts(whole, &first));
+    let faulty = Faulty::new(&two.store);
+    let mut device = Device::new(fake::BASE, &two.bench.fake, faulty.clone()).unwrap();
+    device.sign(blindapi::Token::new(fake::TOKEN));
+    // Where the rest reads the key: its last read before the first part goes.
+    let name = secret_name(&two.bench.params);
+    let probe = Faulty::new(&two.store);
+    let mut looking = Device::new(fake::BASE, &two.bench.fake, probe.clone()).unwrap();
+    looking.sign(blindapi::Token::new(fake::TOKEN));
+    two.bench.fake.state.borrow_mut().knobs.lose_part = Some(1);
+    let _ = looking.send_rest(|_| {});
+    two.bench.fake.state.borrow_mut().knobs.lose_part = None;
+    let reads = probe.read.borrow().iter().filter(|read| **read == name).count();
+    assert!(reads >= 1);
+    // Another program's key in its place after each read of it but the last: the rest is made from the key
+    // it read last, which was the one it checked, or it sends nothing.
+    for after in 0..reads {
+        let two = Two::on(Bench::in_two_parts(support::chain(4, 1, 2, "full 5 25 125\nmodel 0\n"), &support::chain(4, 1, 2, "full 5\nmodel 0\n")));
+        let faulty = Faulty::new(&two.store);
+        let mut device = Device::new(fake::BASE, &two.bench.fake, faulty.clone()).unwrap();
+        device.sign(blindapi::Token::new(fake::TOKEN));
+        let (store, at) = (two.store.clone(), name.clone());
+        let mut other = two.key();
+        other[0] = if other[0] == 0 { 1 } else { 0 };
+        let swapped = other.clone();
+        let target = at.clone();
+        faulty.before("get", &at, after + 1, move || store.clone().put(&target, &swapped).unwrap());
+        let mark = two.bench.fake.log().len();
+        let sent = device.send_rest(|_| {});
+        let parts = two.bench.fake.since(mark).iter().filter(|call| call.contains("blobs/PUT")).count();
+        // Swapped before the rest's parts are made: none go, or the key read for them was the swapped one
+        // and checked as such (then it is that key's own note, which it isn't here).
+        if faulty.came() {
+            assert!(parts == 0 || two.key() != other, "after read {after}: parts went for the key put in meanwhile: {sent:?}");
+        }
+    }
+}
+
+/// A program that carries on a renewal from its note, where the server had lost the bundle and
+/// it is registered again, begins no count for the note's key: another program may have finished
+/// the same renewal meanwhile and counted under that key, and a count begun then would start
+/// at nothing. Where the key has no count, it is taken as used up, and renewed.
+#[test]
+fn a_renewal_carried_on_from_its_note_begins_no_count_for_its_key() {
+    struct Meanwhile<'a> {
+        fake: &'a Fake,
+        then: std::cell::RefCell<Option<Box<dyn FnOnce() + 'a>>>,
+    }
+    impl blindapi::transport::Transport for &Meanwhile<'_> {
+        fn send(&self, request: blindapi::transport::Request) -> Result<blindapi::transport::Response, String> {
+            if matches!(request.method, blindapi::transport::Method::Post) && request.url.ends_with("/bundles/") {
+                if let Some(then) = self.then.borrow_mut().take() {
+                    then();
+                }
+            }
+            self.fake.send(request)
+        }
+    }
+    let two = Two::new();
+    two.set_count(Tally { pages: renew_from(Class::Actions), ..Tally::default() });
+    two.bench.fake.state.borrow_mut().knobs.lose_part = Some(2);
+    assert!(renew(&mut two.program(), true, |_| {}).0.is_err());
+    two.bench.fake.state.borrow_mut().knobs.lose_part = None;
+    let next = two.next_key().unwrap();
+    let name = store::count_name(Class::Actions, blindapi::crypto::Chain::parse(&two.bench.params).unwrap().secret_id(), &key_id(&next));
+    assert!(two.store.get(&name).unwrap().is_some(), "begun with the note");
+    two.bench.fake.forget_uploading();
+    // While this program registers the bundle again: another carries the same renewal to its end, a
+    // page goes under the next key, and its count is lost.
+    let meanwhile = Meanwhile {
+        fake: &two.bench.fake,
+        then: std::cell::RefCell::new(Some(Box::new(|| {
+            assert_eq!(renew(&mut two.program(), true, |_| {}).0, Ok(Renewed::Done));
+            assert_eq!(two.key(), next);
+            let mut other = two.program();
+            let session = other.session(|_| {}).unwrap();
+            assert_eq!(two.page(&mut other, &session, false), Ok(None));
+            assert_eq!(two.count().pages, 1);
+            two.store.clone().remove(&name).unwrap();
+        }))),
+    };
+    let mut device = Device::new(fake::BASE, &meanwhile, two.store.clone()).unwrap();
+    device.sign(blindapi::Token::new(fake::TOKEN));
+    let _ = device.renew(true, |_| {});
+    assert!(meanwhile.then.borrow().is_none(), "the other program had its turn");
+    assert_eq!(two.store.get(&name).unwrap(), None, "no count begun again for the note's key");
+    // The next page does not go under that key with nothing counted.
+    let mut device = two.program();
+    let session = device.session(|_| {}).unwrap();
+    let _ = two.page(&mut device, &session, false);
+    assert_ne!(two.key(), next, "a key with no count is used up, and renewed");
+}
+
+/// Where the renewal's first note can't be written, the key drawn for it is nobody's, and the count
+/// begun for that key goes too: the next renewal leaves one count more than there was, its own.
+#[test]
+fn a_note_that_could_not_be_written_leaves_no_count_behind() {
+    let two = Two::new();
+    two.set_count(Tally { pages: renew_from(Class::Actions), ..Tally::default() });
+    let counts = || two.store.names().iter().filter(|name| name.starts_with("count-")).count();
+    let before = counts();
+    let faulty = support::faulty::Faulty::new(&two.store);
+    faulty.fail("update", NOTE, 0);
+    let mut device = Device::new(fake::BASE, &two.bench.fake, faulty.clone()).unwrap();
+    device.sign(blindapi::Token::new(fake::TOKEN));
+    assert!(matches!(device.renew(true, |_| {}), Err(Error::Store(_))));
+    assert!(faulty.came() && two.note().is_none());
+    assert_eq!(counts(), before);
+    assert_eq!(renew(&mut two.program(), true, |_| {}).0, Ok(Renewed::Done));
+    assert_eq!(counts(), before + 1);
+}

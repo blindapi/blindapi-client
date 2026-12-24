@@ -60,9 +60,9 @@ impl Store for Shared {
     }
 }
 
-/// The writes that a renewal begins with, before its own: that keys are about to go, and how many
-/// bytes (`sdk/src/gone.rs`).
-pub const GOING: usize = 2;
+/// The writes that a renewal begins with, before its note: that keys are about to go, and how many
+/// bytes (`sdk/src/gone.rs`), and the next key's count.
+pub const GOING: usize = 3;
 
 /// A program's own handle on the shared store, with something that happens just before one
 /// of its steps on a thing whose name begins so.

@@ -178,6 +178,19 @@ pub struct Tally {
     /// key they were of: that key ([`key_id`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Requests under it whose replies are not yet opened and counted: noted with the pages, in
+    /// the same step, and taken off with the failures, in the same step ([`settled`]). Each counts
+    /// against the key as every reply of it that may not open (`of`): held to the limit with the
+    /// failures while it is unsettled, so that nothing more is sent that could pass it, and taken
+    /// for that many failed replies once it is old ([`STALE`]), where the program never got back
+    /// to it (it stopped, or its store failed).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opening: Vec<Opening>,
+    /// The names of the last of those that were taken for failed whole as they grew old: one that comes
+    /// back afterwards is counted already. (One that is in neither list was taken off by a writer of an
+    /// earlier version, which keeps neither, and counts as a failed reply.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aged: Vec<String>,
     /// What gave no usable reply under it, and is not sent under it again.
     #[serde(default, skip_serializing_if = "Unanswered::is_empty")]
     pub unanswered: Unanswered,
@@ -186,6 +199,28 @@ pub struct Tally {
 fn is_none(padding: &u64) -> bool {
     *padding == 0
 }
+
+/// A request whose replies are on their way ([`Tally::opening`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opening {
+    /// Its own random name.
+    pub id: String,
+    /// How many of its replies could fail.
+    pub of: u32,
+    /// When it was counted, in seconds since 1970.
+    pub at: u64,
+}
+
+/// Seconds after which a request whose replies were never counted counts as all of them failed:
+/// longer than any request takes.
+pub const STALE: u64 = 3600;
+
+/// How many names of requests taken for failed whole are kept ([`Tally::aged`]).
+const AGED_KEPT: usize = 64;
+
+/// What a key that is busy with replies it has not opened yet says: the next request waits for
+/// those, and nothing more goes under it meanwhile.
+pub(crate) const BUSY: &str = "replies under this device's key are still being opened; send this again in a moment";
 
 /// The name of a secret key, for its count and wherever two keys are told apart: the first 16 bytes, as hex digits, of the SHA-256
 /// of a fixed line and the key as it is kept. It tells one key from the next and says
@@ -250,6 +285,29 @@ impl Tally {
         self.retired
     }
 
+    /// Requests whose replies were never counted, and are older than [`STALE`] at `now`: counted as all
+    /// of their replies failed. (With no time at all none is ever old.)
+    pub fn age(&mut self, now: Option<u64>) {
+        let Some(now) = now else { return };
+        let (old, new): (Vec<Opening>, Vec<Opening>) = std::mem::take(&mut self.opening).into_iter().partition(|one| now.saturating_sub(one.at) >= STALE);
+        self.opening = new;
+        old.iter().for_each(|one| {
+            self.failures(one.of);
+            self.aged.push(one.id.clone());
+        });
+        let extra = self.aged.len().saturating_sub(AGED_KEPT);
+        self.aged.drain(..extra);
+    }
+
+    /// Whether one more request waits: the replies that failed, and every reply of a request not counted
+    /// yet as one that may fail, are short of [`FAILED_REPLIES`], or nothing more goes until they are
+    /// counted. (So requests go one after another where a few of their replies could end the key, and side
+    /// by side only where they couldn't.)
+    pub fn busy(&self) -> bool {
+        let unresolved: u64 = self.opening.iter().map(|one| u64::from(one.of)).sum();
+        self.retired.is_none() && u64::from(self.failed) + unresolved >= u64::from(FAILED_REPLIES)
+    }
+
     /// The count for the key drawn after this one's was retired.
     pub fn next(&self) -> Tally {
         Tally {
@@ -275,8 +333,8 @@ pub(crate) async fn kept<S: AsyncStore>(store: &S, name: &str) -> Result<Tally, 
 /// Count a page under the key whose count is kept as `name`, before the page is sent. The
 /// count is written first: a page that went and a program that then stopped is a page
 /// counted. With the key retired nothing is counted and nothing may be sent.
-pub async fn page<S: AsyncStore>(store: &mut S, name: &str) -> Result<(), Error> {
-    pages(store, name, 1).await
+pub async fn page<S: AsyncStore>(store: &mut S, name: &str, now: Option<u64>) -> Result<String, Error> {
+    pages(store, name, 1, now).await
 }
 
 /// Why nothing was sent under a key that a renewal has replaced: not the key's end but the
@@ -287,18 +345,41 @@ pub(crate) fn renewed_meanwhile() -> Error {
 }
 
 /// [`pages`] under a key of `class`, within that class's budget.
-pub async fn pages_of<S: AsyncStore>(store: &mut S, name: &str, count: usize, class: Class) -> Result<(), Error> {
+///
+/// It is noted as a request whose replies are on their way, with `now`'s time where there is one
+/// ([`Tally::opening`]), and its name comes back for [`settled`].
+pub async fn pages_of<S: AsyncStore>(store: &mut S, name: &str, count: usize, class: Class, now: Option<u64>) -> Result<String, Error> {
+    replies_of(store, name, count, u32::try_from(count).unwrap_or(u32::MAX), class, now).await
+}
+
+/// The same, where the request's replies that could fail are `of`, and not one a page: a page of a
+/// text that carries two of its windows, say.
+pub async fn replies_of<S: AsyncStore>(store: &mut S, name: &str, count: usize, of: u32, class: Class, now: Option<u64>) -> Result<String, Error> {
+    let id = hex_of(&Seeds::System.draw("the name of a request on its way")[..8]);
     let mut counted = Ok(());
     let mut add = |kept: Option<&[u8]>| {
         let mut tally = found(kept);
-        counted = (0..count).try_for_each(|_| tally.page_of(class));
+        tally.age(now);
+        counted = match tally.busy() {
+            true => Err(None),
+            false => (0..count).try_for_each(|_| tally.page_of(class)).map_err(Some),
+        };
+        if counted.is_ok() {
+            tally.opening.push(Opening { id: id.clone(), of, at: now.unwrap_or(0) });
+        }
         tally.to_bytes()
     };
     store.update(name, &mut add).await.map_err(Error::Store)?;
     counted.map_err(|retired| match retired {
-        Retired::Replaced => renewed_meanwhile(),
-        retired => Error::KeyRetired(retired.words()),
-    })
+        None => Error::Server(BUSY.into()),
+        Some(Retired::Replaced) => renewed_meanwhile(),
+        Some(retired) => Error::KeyRetired(retired.words()),
+    })?;
+    Ok(id)
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Count `count` pages that go in one request, before it is sent: the texts of an encoder's
@@ -311,29 +392,39 @@ pub async fn pages_of<S: AsyncStore>(store: &mut S, name: &str, count: usize, cl
 /// neither's count is lost to the other's.
 ///
 /// [`Store::update`]: crate::store::Store::update
-pub async fn pages<S: AsyncStore>(store: &mut S, name: &str, count: usize) -> Result<(), Error> {
-    pages_of(store, name, count, Class::Actions).await
+pub async fn pages<S: AsyncStore>(store: &mut S, name: &str, count: usize, now: Option<u64>) -> Result<String, Error> {
+    pages_of(store, name, count, Class::Actions, now).await
 }
 
 /// Count `failed` replies that did not pass the device's checks under that key, in one step
 /// of the store as pages are. Whether that retired it is found at the next page, not said
 /// here: whoever is told of a reply that did not open is told the same whether or not it
 /// was the last one.
-pub async fn failures<S: AsyncStore>(store: &mut S, name: &str, failed: u32) -> Result<(), Error> {
-    failures_of(store, name, failed, None).await
+pub async fn failures<S: AsyncStore>(store: &mut S, name: &str, opening: &str, failed: u32) -> Result<(), Error> {
+    settled(store, name, opening, failed, None).await
 }
 
 /// The same of a text that is not to be sent under this key again ([`crate::unanswered`]):
 /// noted in the step that counts them, so that there is never the one without the other.
-pub(crate) async fn failures_of<S: AsyncStore>(store: &mut S, name: &str, failed: u32, asked: Option<&Asked<'_>>) -> Result<(), Error> {
-    if failed == 0 {
-        return Ok(());
-    }
+///
+/// The request `opening` ([`pages_of`]) is taken off what is on its way in the same step. One that
+/// was taken for failed whole meanwhile ([`STALE`]) has its failures counted already, and more.
+pub(crate) async fn settled<S: AsyncStore>(store: &mut S, name: &str, opening: &str, failed: u32, asked: Option<&Asked<'_>>) -> Result<(), Error> {
     let salt = Seeds::System.draw("the salt of what gave no usable reply");
     let mut add = |kept: Option<&[u8]>| {
         let mut tally = found(kept);
-        tally.failures(failed);
-        if let Some(asked) = asked {
+        let before = tally.opening.len();
+        tally.opening.retain(|one| one.id != opening);
+        if tally.opening.len() < before {
+            tally.failures(failed);
+        } else if let Some(at) = tally.aged.iter().position(|one| one == opening) {
+            // Counted as failed whole already.
+            tally.aged.remove(at);
+        } else {
+            // Taken off by a writer that keeps no such list: nothing says it was counted.
+            tally.failures(failed.max(1));
+        }
+        if let (Some(asked), true) = (asked, failed > 0) {
             tally.unanswered.note(asked, &salt);
         }
         tally.to_bytes()
@@ -387,6 +478,17 @@ pub async fn replaced<S: AsyncStore>(store: &mut S, name: &str) -> Result<(), Er
     store.update(name, &mut over).await.map_err(Error::Store)
 }
 
+/// The count begun for a next key that is put in place by nobody now: gone where nothing was counted
+/// under it, and retired where something was.
+pub(crate) async fn unbegin<S: AsyncStore>(store: &mut S, name: &str) -> Result<(), Error> {
+    let Some(kept) = store.get(name).await.map_err(Error::Store)? else { return Ok(()) };
+    let counted = Tally::read(Some(&kept));
+    match counted == (Tally { keys_before: counted.keys_before, ..Tally::default() }) {
+        true => store.remove(name).await.map_err(Error::Store),
+        false => replaced(store, name).await,
+    }
+}
+
 /// The key counted as `name` is used for nothing more, for the reason `why`. Its numbers stay,
 /// and why it was retired before, if it was.
 pub(crate) async fn retire<S: AsyncStore>(store: &mut S, name: &str, why: Retired) -> Result<(), Error> {
@@ -398,14 +500,19 @@ pub(crate) async fn retire<S: AsyncStore>(store: &mut S, name: &str, why: Retire
     store.update(name, &mut over).await.map_err(Error::Store)
 }
 
-/// What the count from before each key had its own says of `key`: its numbers where they are
-/// this key's, and a key that is retired where they are another's.
-fn from_before(earlier: Option<&[u8]>, key: &str) -> Tally {
-    let earlier = Tally::read(earlier);
-    match (&earlier.key, earlier.retired) {
-        (Some(whose), _) if whose != key => Tally { retired: Some(Retired::CountUnreadable), ..Tally::default() },
-        (_, Some(Retired::CountedByKey)) => Tally { key: None, retired: None, ..earlier },
-        _ => Tally { key: None, ..earlier },
+/// What the count from before each key had its own says of `key`, whose own count is not there: its
+/// numbers where that count has numbers of no single key yet (a device of those versions), and a key
+/// that is retired otherwise. A key's count is begun before the key is kept, so a key without one,
+/// with nothing before it either or with the numbers before it gone to a key's own count already, had
+/// its count deleted or put back: nothing says how far it had got. (A device stopped while it moved
+/// the numbers is taken so as well.)
+fn from_before(earlier: Option<&[u8]>, _key: &str) -> Tally {
+    let unknown = Tally { retired: Some(Retired::CountUnreadable), ..Tally::default() };
+    let Some(earlier) = earlier else { return unknown };
+    let earlier = Tally::read(Some(earlier));
+    match earlier.key {
+        Some(_) => unknown,
+        None => earlier,
     }
 }
 
@@ -541,32 +648,32 @@ mod tests {
         let read = |store: &Memory, name: &str| Tally::read(Store::get(store, name).unwrap().as_deref());
         for _ in 0..2 {
             finished(begin(&mut store, &old, 0)).unwrap();
-            finished(pages(&mut store, &old, 3)).unwrap();
+            let opening = finished(pages(&mut store, &old, 3, None)).unwrap();
+            finished(failures(&mut store, &old, &opening, 0)).unwrap();
         }
         assert_eq!(read(&store, &old), Tally { pages: 6, ..Tally::default() });
         // Its place is another's: nothing more goes under it, its failures stay its own, and
         // the other's count begins at nothing.
         finished(replaced(&mut store, &old)).unwrap();
         finished(begin(&mut store, &new, 1)).unwrap();
-        let refused = finished(page(&mut store, &old));
-        assert!(matches!(&refused, Err(Error::Server(why)) if why.contains("send it again")), "{refused:?}");
-        finished(failures(&mut store, &old, 3)).unwrap();
-        assert_eq!(read(&store, &old), Tally { pages: 6, failed: 3, retired: Some(Retired::Replaced), ..Tally::default() });
+        let opening = finished(pages(&mut store, &old, 3, None)).unwrap_err();
+        assert!(matches!(&opening, Error::Server(why) if why.contains("send it again")), "{opening:?}");
+        assert_eq!(read(&store, &old), Tally { pages: 6, retired: Some(Retired::Replaced), ..Tally::default() });
         assert_eq!(read(&store, &new), Tally { keys_before: 1, ..Tally::default() });
         // Begun late, by a program that was held up: nothing is set back.
         finished(begin(&mut store, &old, 0)).unwrap();
         assert_eq!(read(&store, &old).retired, Some(Retired::Replaced));
         // A key that was retired for good says so and not that it was replaced.
-        finished(failures(&mut store, &new, 3)).unwrap();
+        let opening = finished(pages(&mut store, &new, 3, None)).unwrap();
+        finished(failures(&mut store, &new, &opening, 3)).unwrap();
         finished(replaced(&mut store, &new)).unwrap();
-        assert!(matches!(finished(page(&mut store, &new)), Err(Error::KeyRetired(_))));
+        assert!(matches!(finished(page(&mut store, &new, None)), Err(Error::KeyRetired(_))));
         // A key without a count.
-        assert!(matches!(finished(page(&mut store, "count-spans-p-nobody.json")), Err(Error::KeyRetired(why)) if why.contains("could not be read")));
+        assert!(matches!(finished(page(&mut store, "count-spans-p-nobody.json", None)), Err(Error::KeyRetired(why)) if why.contains("could not be read")));
     }
 
-    /// A device from before each key had its own count: the numbers go to the key they are of,
-    /// once, whenever it is stopped, and the file they were in is retired for the programs
-    /// that go by it.
+    /// A device from before each key had its own count: the numbers go to the key they are of, and the
+    /// file they were in is retired for the programs that go by it.
     #[test]
     fn a_count_from_before_goes_to_its_key_and_is_retired_where_it_was() {
         use crate::blocking::finished;
@@ -578,25 +685,116 @@ mod tests {
         Store::put(&mut store, &earlier, br#"{"pages": 9999, "failed": 2}"#).unwrap();
         assert_eq!(finished(seen(&store, Class::Spans, "p", &key)).unwrap().pages, 9_999);
         assert_eq!(store.names().len(), 1, "showing it writes nothing");
-        // Stopped between the mark and the key's own count.
         let (own, tally) = take(&mut store, &key);
         assert_eq!(tally, Tally { pages: 9_999, failed: 2, ..Tally::default() });
-        Store::remove(&mut store, &own).unwrap();
-        assert_eq!(take(&mut store, &key).1, tally);
-        finished(page(&mut store, &own)).unwrap();
+        finished(page(&mut store, &own, None)).unwrap();
         assert_eq!(take(&mut store, &key).1.pages, PAGE_BUDGET);
         // What a program of those versions finds: a count it obeys, whatever it reads of it.
         let marked: serde_json::Value = serde_json::from_slice(&Store::get(&store, &earlier).unwrap().unwrap()).unwrap();
         assert!(marked["retired"].is_string(), "{marked}");
         // The next key's numbers are not in it.
         assert_eq!(take(&mut store, &other).1.retired, Some(Retired::CountUnreadable));
-        // One that was retired under those versions is retired now, and a key from before
-        // anything was counted begins at nothing.
+        // One that was retired under those versions is retired now.
         let mut store = Memory::new();
         Store::put(&mut store, &earlier, br#"{"pages": 9, "failed": 3, "retired": "failed_replies", "keys_before": 2}"#).unwrap();
         assert_eq!(take(&mut store, &key).1, Tally { pages: 9, failed: 3, retired: Some(Retired::FailedReplies), keys_before: 2, ..Tally::default() });
+    }
+
+    /// A key whose own count is not there had it deleted or put back, or was stopped while its numbers
+    /// moved: nothing says how far it had got, and it is retired, never counted anew from nothing. That
+    /// holds with the count before it gone as well, and with a mark of an earlier version of this one.
+    #[test]
+    fn a_key_without_its_count_is_retired_however_it_lost_it() {
+        use crate::blocking::finished;
+        use crate::store::{Memory, Store};
+        let key = key_id(b"one key");
+        let own = count_name(Class::Spans, "p", &key);
+        let earlier = tally_name(Class::Spans, "p");
+        let take = |store: &mut Memory| finished(of_key(store, Class::Spans, "p", &key)).unwrap().1;
+        let made = |store: &mut Memory| {
+            finished(begin(store, &own, 0)).unwrap();
+            finished(mark_earlier(store, Class::Spans, "p", &key)).unwrap();
+            let opening = finished(page(store, &own, None)).unwrap();
+            finished(failures(store, &own, &opening, 0)).unwrap();
+        };
+        // Its own count gone, the mark before it there.
         let mut store = Memory::new();
-        assert_eq!(take(&mut store, &key).1, Tally::default());
-        assert!(Store::get(&store, &earlier).unwrap().is_some(), "marked for a program of those versions that comes later");
+        made(&mut store);
+        Store::remove(&mut store, &own).unwrap();
+        assert_eq!((take(&mut store).retired, take(&mut store).pages), (Some(Retired::CountUnreadable), 0));
+        // Both gone.
+        let mut store = Memory::new();
+        made(&mut store);
+        Store::remove(&mut store, &own).unwrap();
+        Store::remove(&mut store, &earlier).unwrap();
+        assert_eq!(take(&mut store).retired, Some(Retired::CountUnreadable));
+        // The mark of an earlier version (no more than the key's name), and its own count gone before
+        // this version read it.
+        let mut store = Memory::new();
+        Store::put(&mut store, &earlier, format!(r#"{{"pages": 0, "failed": 0, "retired": "counted_by_key", "key": "{key}"}}"#).as_bytes()).unwrap();
+        assert_eq!(take(&mut store).retired, Some(Retired::CountUnreadable));
+        // Stopped between the mark and its own count, as the numbers moved.
+        let mut store = Memory::new();
+        Store::put(&mut store, &earlier, br#"{"pages": 7}"#).unwrap();
+        finished(mark_earlier(&mut store, Class::Spans, "p", &key)).unwrap();
+        assert_eq!(take(&mut store).retired, Some(Retired::CountUnreadable));
+    }
+
+    /// A request whose replies were never opened and counted (its program stopped, or its store failed just
+    /// then) counts against the key: each of its replies as one that may fail while it is new, so that nothing
+    /// goes where three could have failed, whether or not one has failed before; and all of them as failed once
+    /// it is old. (Three rejected replies whose counts were lost let a fourth request go; and so did one request
+    /// of nine windows after a failure, counted as one.)
+    #[test]
+    fn replies_never_counted_count_against_the_key() {
+        use crate::blocking::finished;
+        use crate::store::{Memory, Store};
+        let name = count_name(Class::Spans, "p", &key_id(b"one key"));
+        let read = |store: &Memory| Tally::read(Store::get(store, &name).unwrap().as_deref());
+        let fresh = || {
+            let mut store = Memory::new();
+            finished(begin(&mut store, &name, 0)).unwrap();
+            store
+        };
+        let busy = |result: Result<String, Error>| matches!(&result, Err(Error::Server(why)) if why == BUSY);
+        // Three requests whose counts were lost, none failed before: no fourth.
+        let mut store = fresh();
+        for _ in 0..3 {
+            finished(page(&mut store, &name, Some(1000))).unwrap();
+        }
+        assert!(busy(finished(page(&mut store, &name, Some(1001)))));
+        // One failure before, and one request of nine replies not counted: none after it.
+        let mut store = fresh();
+        let opening = finished(page(&mut store, &name, Some(1000))).unwrap();
+        finished(failures(&mut store, &name, &opening, 1)).unwrap();
+        finished(pages(&mut store, &name, 9, Some(1000))).unwrap();
+        assert!(busy(finished(page(&mut store, &name, Some(1001)))));
+        // Requests that are counted as they come back go one after another, as always.
+        let mut store = fresh();
+        for _ in 0..10 {
+            let opening = finished(page(&mut store, &name, Some(1000))).unwrap();
+            finished(failures(&mut store, &name, &opening, 0)).unwrap();
+        }
+        assert_eq!((read(&store).pages, read(&store).failed, read(&store).opening.len()), (10, 0, 0));
+        // A page of a text that carries two windows: both failed once it is old.
+        let mut store = fresh();
+        finished(replies_of(&mut store, &name, 1, 2, Class::Actions, Some(1000))).unwrap();
+        let _ = finished(page(&mut store, &name, Some(1000 + STALE)));
+        assert_eq!(read(&store).failed, 2);
+        // Old: all of its replies failed, and one that comes back after that adds nothing more.
+        let mut store = fresh();
+        let opening = finished(page(&mut store, &name, Some(1000))).unwrap();
+        finished(page(&mut store, &name, Some(1000 + STALE))).map(drop).unwrap_or_default();
+        finished(failures(&mut store, &name, &opening, 1)).unwrap();
+        assert_eq!(read(&store).failed, 1);
+        // Taken off by a writer of an earlier version, which keeps no such list: a failed reply, whatever
+        // the reply was.
+        let mut store = fresh();
+        let opening = finished(page(&mut store, &name, Some(1000))).unwrap();
+        let mut earlier: serde_json::Value = serde_json::from_slice(&Store::get(&store, &name).unwrap().unwrap()).unwrap();
+        earlier.as_object_mut().unwrap().remove("opening");
+        Store::put(&mut store, &name, &serde_json::to_vec(&earlier).unwrap()).unwrap();
+        finished(failures(&mut store, &name, &opening, 0)).unwrap();
+        assert_eq!(read(&store).failed, 1);
     }
 }

@@ -11,7 +11,7 @@ import { Heron } from './heron.js';
 import { Log } from './log.js';
 import type { LogLevel, Logger } from './log.js';
 import { Devices } from './native.js';
-import type { LendWorkers, LoadWasm, Shown, Shows } from './native.js';
+import type { LendWorkers, LoadWasm, Sealing, Shown, Shows } from './native.js';
 import { Scribe } from './scribe.js';
 import { Sessions } from './sessions.js';
 import type { Session, Surroundings } from './sessions.js';
@@ -107,8 +107,9 @@ export interface ClientOptions {
   /** What signs the account's calls, for a program that keeps it itself. Without it the
    * sign-in the store keeps is used (`signIn`). Keep a token as you would a password. */
   token?: string;
-  /** Where this device keeps its secret key and the rest. */
-  store: Store;
+  /** Where this device keeps its secret key and the rest: a store of the package's, or one of
+   * the program's own with the key the library seals everything in it with. */
+  store: Store | Sealing;
   /** Sends every request instead of the global `fetch`. */
   fetch?: typeof globalThis.fetch;
   /** Send the device's keys in one upload even where the service takes them in two (a
@@ -253,6 +254,14 @@ export class Client {
    * the way out of its block.
    */
   async close(): Promise<void> {
+    // (A client that opened nothing has nothing to end, and asks nothing.)
+    if (!this.sessions.opened) return;
+    // Signed out with a session it could not end then: it can't now either, with nothing to sign
+    // the call; that is said, and the session ends by itself after some idle minutes.
+    if ((await this.#devices.account()) === undefined) {
+      this.#devices.log.say('warn', 'blindapi.session', 'the session this client opened was not ended before it signed out, and nothing signs the call now: it ends by itself after a few idle minutes');
+      return void (this.sessions.opened = undefined);
+    }
     await this.sessions.endWhatWasOpened();
   }
 
@@ -352,8 +361,8 @@ export class Client {
     return { account, expiresAt };
   }
 
-  /** End this sign-in on the service's side and forget it in the store. The secret key
-   * stays on the device. A client signed with an API key only stops using it: the key stays
+  /** End this sign-in on the service's side and forget it in the store, after the session the
+   * client opened, which `close()` then has no more to end. The secret key stays on the device. A client signed with an API key only stops using it: the key stays
    * valid for other programs (it is revoked in the app), and the store is left as it is. */
   async signOut(): Promise<void> {
     // Nobody signed in, or signed out already: nothing to end, and nothing kept is touched.
@@ -362,12 +371,19 @@ export class Client {
     // A credential that is not taken here leaves everything as it is, the kept sign-in too.
     const refused = await this.#devices.refused(token);
     if (refused) throw new UnusableError(refused);
-    if (await this.#devices.signedWithKey()) return this.#devices.sign(undefined);
-    try {
-      await this.#devices.run(ACCOUNT, (device) => device.signOut(), 'account');
-    } finally {
-      await this.#devices.forgetAccount();
+    // Each step runs whatever the one before came to, and the first that failed is thrown after:
+    // the session this client opened ends first, while the client can still end it (one that
+    // can't ends by itself after some idle minutes), then the sign-in on the service's side,
+    // then what is kept of it here, and the client is signed out in any case.
+    const failures: unknown[] = [];
+    const step = (work: () => Promise<unknown>) => work().then(undefined, (failure: unknown) => void failures.push(failure));
+    await step(() => this.sessions.endWhatWasOpened());
+    if (await this.#devices.signedWithKey()) this.#devices.sign(undefined);
+    else {
+      await step(() => this.#devices.run(ACCOUNT, (device) => device.signOut(), 'account'));
+      await step(() => this.#devices.forgetAccount());
     }
+    if (failures.length) throw failures[0];
   }
 
   /** What the account's pages have used: counts, sizes and seconds of computing. */

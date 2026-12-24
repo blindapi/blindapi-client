@@ -249,8 +249,11 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// would seal pages under as it is: not of parameters the class has gone on from (a folder put back),
     /// not retired, and with no renewal of its under way. (Those are settled before a page, and the
     /// request looks again then.)
+    ///
+    /// Called where the device is set up for a release: files of it that are missing or unreadable are the
+    /// error, and never taken for a key that isn't there.
     pub(crate) async fn has_a_key(&self, class: Class) -> Result<bool, Error> {
-        let Ok((_, _, chain, _)) = self.set_up_as().await else { return Ok(false) };
+        let (_, _, chain, _) = self.set_up_as().await?;
         if self.has_left_id(class, chain.id()).await? || self.stage(class).await?.is_some() {
             return Ok(false);
         }
@@ -259,9 +262,9 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     }
 
     /// [`Core::own_bundle`] of the key the store holds for the release this device is set up for. None
-    /// where there is none.
+    /// where there is none; the error where the release's files are missing or can't be read.
     pub(crate) async fn in_use_bundle(&self, class: Class) -> Result<Option<String>, Error> {
-        let Ok((_, _, chain, _)) = self.set_up_as().await else { return Ok(None) };
+        let (_, _, chain, _) = self.set_up_as().await?;
         match self.secret(class, &chain).await? {
             Some(secret) => self.own_bundle(class, &crate::device::id_of(&secret)).await,
             None => Ok(None),
@@ -275,6 +278,10 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let Some(own) = own else { return Ok(false) };
         if let Some(bundle) = &session.bundle {
             return Ok(bundle == own);
+        }
+        // (A task in a shape asks nothing that would show which pages are real.)
+        if self.shaped {
+            return Err(crate::shape::unbound());
         }
         Ok(self.current_bundle(class).await?.as_deref() == Some(own))
     }
@@ -305,7 +312,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     }
 
     /// The time for the note: what the caller said it is, a clock's that says it, or this machine's.
-    fn today(&self) -> Option<u64> {
+    pub(crate) fn today(&self) -> Option<u64> {
         let said = self.by_itself.or_else(|| self.time().filter(|time| *time > 1e9).map(|time| time as u64));
         #[cfg(not(target_arch = "wasm32"))]
         let said = said.or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|since| since.as_secs()));

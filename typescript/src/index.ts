@@ -33,4 +33,4 @@ export { Cascade } from './cascade.js';
 export type { Label, Sorted, Taught } from './cascade.js';
 export { Found, TextModel } from './text.js';
 export type { Span, TextProgress, Unchecked } from './text.js';
-export type { Room, Store } from './store.js';
+export type { OwnStore, Room, Store } from './store.js';

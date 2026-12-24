@@ -5,15 +5,16 @@
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { inspect } from 'node:util';
 
-import { ApiKeyError, BlindAPI, NotSignedInError, UnusableError } from 'blindapi';
+import { ApiKeyError, BlindAPI, BlindAPIError, MemoryStore, NotSignedInError, UnusableError } from 'blindapi';
 import type { BlindAPIOptions } from 'blindapi';
 
 import * as docs from '../examples/docs.ts';
+import { FakeService } from './fake-service.ts';
+import { CLIENT, E2E, scratch } from './support.ts';
 
 // Made up: no service gave these out.
 // Keys have the documented form: the prefix and 49 letters and digits.
@@ -34,7 +35,7 @@ function canned(status = 200, body: unknown = USAGE): { signed: string[]; fetch:
 }
 
 function folder(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'blindapi-key-'));
+  return scratch('key');
 }
 
 /** The environment as the test sets it, put back afterwards. */
@@ -172,4 +173,58 @@ test("signing out a key twice touches nothing, and a sign-in after it is a devic
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, 'account.json'), 'utf8')), { backend: BASE, token: TOKEN });
   await client.signIn({ onOffer: () => undefined });
   assert.equal(client.token, 'blindapi_madeUpSignedInToken');
+});
+
+test('signing out ends the session the client opened first, and close() after it ends nothing and throws nothing', async () => {
+  const service = new FakeService(fs.readFileSync(path.join(E2E, 'params.txt'), 'utf8'), undefined, fs.readFileSync(path.join(CLIENT, 'page/tests/fixtures/client-model.bin')));
+  const asked: string[] = [];
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    const route = new URL(String(input)).pathname.replace('/api/blindapi/', '');
+    asked.push(`${init?.method ?? 'GET'} ${route}`);
+    if (route === 'device/sign-out/') return new Response('{}');
+    return service.fetch(input, init);
+  };
+  for (const given of [{ token: TOKEN }, { apiKey: KEY }]) {
+    asked.length = 0;
+    const client = new BlindAPI({ baseUrl: service.base, store: new MemoryStore(), fetch, ...given });
+    await client.device.setUp({ models: ['scribe'] });
+    const session = await client.scribe.session();
+    await client.signOut();
+    const ended = asked.indexOf(`POST sessions/${session.id}/end/`);
+    assert.ok(ended >= 0, `${JSON.stringify(given)}: ${asked.join(', ')}`);
+    // A device's sign-out comes after its session's end; a key asks nothing more.
+    assert.deepEqual(asked.slice(ended + 1).filter((call) => call.includes('sign-out')), 'token' in given ? ['POST device/sign-out/'] : []);
+    const before = asked.length;
+    await client.close();
+    assert.equal(asked.length, before, 'close() asked nothing more');
+  }
+});
+
+test('a session that cannot be ended does not keep a sign-out from going through, and closing a client that did nothing asks nothing', async () => {
+  const service = new FakeService(fs.readFileSync(path.join(E2E, 'params.txt'), 'utf8'), undefined, fs.readFileSync(path.join(CLIENT, 'page/tests/fixtures/client-model.bin')));
+  const asked: string[] = [];
+  const lines: string[] = [];
+  const keep = (...said: unknown[]) => void lines.push(said.map(String).join(' '));
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    const route = new URL(String(input)).pathname.replace('/api/blindapi/', '');
+    asked.push(`${init?.method ?? 'GET'} ${route}`);
+    if (route === 'device/sign-out/') return new Response('{}');
+    if (route.endsWith('/end/')) return new Response(JSON.stringify({ code: 'server_error', detail: 'made up' }), { status: 500 });
+    return service.fetch(input, init);
+  };
+  const client = new BlindAPI({ baseUrl: service.base, token: TOKEN, store: new MemoryStore(), fetch, logger: { debug: keep, info: keep, warn: keep, error: keep } });
+  await client.device.setUp({ models: ['scribe'] });
+  await client.scribe.session();
+  // Signed out all the same, and then told what kept the session from ending.
+  await assert.rejects(client.signOut(), BlindAPIError);
+  assert.ok(asked.includes('POST device/sign-out/') && !client.signedIn, asked.join(', '));
+  // Closed afterwards, with nothing left to sign a call: it says the session was not ended.
+  await client.close();
+  assert.ok(lines.some((line) => /was not ended before it signed out/.test(line)), lines.join('\n'));
+  // A client that never did anything: closing it reads nothing, makes no folder, asks nothing.
+  const home = path.join(folder(), 'never-made');
+  const idle = new BlindAPI({ baseUrl: service.base, token: TOKEN, home, fetch });
+  const count = asked.length;
+  await idle.close();
+  assert.deepEqual([asked.length, fs.existsSync(home)], [count, false]);
 });

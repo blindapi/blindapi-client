@@ -10,8 +10,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { BlindAPI, KeyRetiredError, MemoryStore, NotSetUpError, Vault } from 'blindapi';
-import type { SetupProgress, Step } from 'blindapi';
+import { BlindAPI, KeyRetiredError, MemoryStore, NotSetUpError, UnusableError, Vault } from 'blindapi';
+import type { OwnStore, SetupProgress, Step } from 'blindapi';
 
 import { FakeService } from './fake-service.ts';
 import { CLIENT, E2E, PACKAGE, countOfKey, fixturePages, fixtureTexts, referenceReply } from './support.ts';
@@ -167,51 +167,55 @@ test('a text\'s parts that do not open are counted, and the third retires the ke
 });
 
 
-test('a count changes in one step of the store, and keeps what another program counted meanwhile', async () => {
-  // Two programs (or two tabs) under one key share a store. The library changes a count
-  // through the store's own step (`update`), and writes only if the count is still what it
-  // read: here another program counts five pages between this one's read and its step, and
-  // the count ends with both.
+test('a store of the program that changes a count its own way is refused without a key, and one that cannot change in one step is refused', async () => {
+  // Two programs under one key share a store. In Node only the package's own stores keep things
+  // as they are and change a count with their own step (update); a store made from one is the
+  // program's, sealed, and changes a count by compareAndSet, which the library tries again
+  // where another program came between (sdk/src/own.rs holds that). The browser's own step is
+  // held in browser.test.ts: two tabs under one key each count what they send.
   class Shared extends MemoryStore {
-    readonly steps: string[] = [];
-    #others = 1;
-
     override async update(name: string, change: (kept: Uint8Array | undefined) => Uint8Array | undefined): Promise<void> {
-      this.steps.push(name);
-      if (this.#others > 0 && /^count-.*-[0-9a-f]{32}\.json$/.test(name) && (await this.get(name)) !== undefined) {
-        this.#others -= 1;
-        await super.update(name, (kept) => {
-          const count = JSON.parse(Buffer.from(kept!).toString()) as { pages: number };
-          count.pages += 5;
-          return new TextEncoder().encode(JSON.stringify(count));
-        });
-      }
       await super.update(name, change);
     }
   }
-  const store = new Shared();
-  const { service, page, count } = made(store);
-  const client = new BlindAPI({ baseUrl: service.base, token: TOKEN, store, fetch: service.fetch });
-  await client.device.setUp({ models: ['scribe'] });
-  assert.equal((await page(client, true)).kind, 'act');
-  assert.equal((await page(client, true)).kind, 'act');
-  assert.equal((await count()).pages, 2 + 5);
-  // The count's steps, one of them made again after the other program's.
-  assert.ok(store.steps.filter((name) => name.startsWith('count-actions-')).length >= 3, store.steps.join());
+  const before = process.env.BLINDAPI_STORE_KEY;
+  delete process.env.BLINDAPI_STORE_KEY;
+  try {
+    assert.throws(() => new BlindAPI({ baseUrl: 'http://127.0.0.1:9', token: TOKEN, store: new Shared() }), UnusableError);
+  } finally {
+    if (before !== undefined) process.env.BLINDAPI_STORE_KEY = before;
+  }
 
-  // A store with no step of its own is a store with one user: the count is read and written.
+  // A store of the program's own that can't change a thing in one step is refused: a count read
+  // and then written could be counted short by another program between the two.
   const plain = new MemoryStore();
   const alone = {
     get: (name: string) => plain.get(name),
     put: (name: string, bytes: Uint8Array) => plain.put(name, bytes),
-    putNew: (name: string, bytes: Uint8Array) => plain.putNew(name, bytes),
     remove: (name: string) => plain.remove(name),
-  };
-  const single = made(plain);
-  const one = new BlindAPI({ baseUrl: single.service.base, token: TOKEN, store: alone, fetch: single.service.fetch });
-  await one.device.setUp({ models: ['scribe'] });
-  assert.equal((await single.page(one, true)).kind, 'act');
-  assert.equal((await single.count()).pages, 1);
+  } as unknown as OwnStore;
+  assert.throws(() => new BlindAPI({ baseUrl: 'http://127.0.0.1:9', token: TOKEN, store: alone, storeKey: 'ab'.repeat(32) }), (error: Error) => error instanceof TypeError && /compareAndSet/.test(error.message));
+});
+
+test('a store whose update keeps nothing, or that has none, is an error and is not asked for ever', async () => {
+  // As a page's store reaches the device: its own step, which the library asks what to keep.
+  for (const [what, update] of [['an update that never asks', async () => undefined], ['no update at all', undefined]] as const) {
+    const service = new FakeService(PARAMS, undefined, FORMS);
+    const kept = new MemoryStore();
+    const store = { get: (name: string) => kept.get(name), put: (name: string, bytes: Uint8Array) => kept.put(name, bytes), putNew: (name: string, bytes: Uint8Array) => kept.putNew(name, bytes), remove: (name: string) => kept.remove(name), update };
+    const send = async (method: string, url: string, headers: [string, string][], body: Uint8Array | undefined) => {
+      const answer = await service.fetch(url, { method, headers, body: body as BodyInit | undefined });
+      return { status: answer.status, headers: [...answer.headers], body: new Uint8Array(await answer.arrayBuffer()) };
+    };
+    const device = new wasm.Device(service.base, 'scribe', send, store, false, undefined);
+    device.sign(TOKEN);
+    const came = await (device.setUp(undefined, false) as Promise<unknown>).then(
+      () => 'set up',
+      (failure: Error) => failure.message,
+    );
+    assert.match(came, /update/, what);
+    device.free();
+  }
 });
 
 test('no page reaches the service before the device has counted it', async () => {

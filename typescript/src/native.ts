@@ -19,7 +19,7 @@ import { UnusableError, fromModule } from './errors.js';
 import type { KeyWorkers } from './key-workers.js';
 import type { Live } from './live.js';
 import { Log } from './log.js';
-import type { Store } from './store.js';
+import type { OwnStore, Store } from './store.js';
 
 export type Wasm = typeof Module;
 
@@ -121,9 +121,18 @@ function raised(thrown: unknown): unknown {
  * that one folder signs in the program, the Python package and this one. */
 const ACCOUNT_FILE = 'account.json';
 
+/** A store of the program's own and the key everything in it is sealed with. The sealing, and
+ * every change made in one step on it, are the library's (`blindapi::own`). */
+export interface Sealing {
+  own: OwnStore;
+  key: string;
+}
+
 /** The module's devices, a model each, over one store and one way of sending. */
 export class Devices {
-  readonly store: Store;
+  readonly #store: Store | Sealing;
+  /** The program's store as the library seals it, once the module is read. */
+  #sealed?: Module.OwnStore;
   readonly base: string;
   /** Where the client's lines go (`log.ts`). */
   readonly log: Log;
@@ -150,7 +159,7 @@ export class Devices {
 
   constructor(
     base: string,
-    store: Store,
+    store: Store | Sealing,
     load: LoadWasm,
     fetch: typeof globalThis.fetch,
     token: string | undefined,
@@ -162,7 +171,7 @@ export class Devices {
     asKey = false,
   ) {
     this.base = base;
-    this.store = store;
+    this.#store = store;
     this.log = log;
     this.#load = load;
     this.#send = sender(fetch, log);
@@ -185,6 +194,12 @@ export class Devices {
   /** The module, read at the first use; the library's lines go to the client's logger. */
   wasm(): Promise<Wasm> {
     this.#wasm ??= this.#load().then((wasm) => {
+      // (A store key that is no key is an error of every call.)
+      try {
+        if ('own' in this.#store) this.#sealed = new wasm.OwnStore(this.#store.own, this.#store.key);
+      } catch (thrown) {
+        throw raised(thrown);
+      }
       this.#loaded = wasm;
       this.log.attach(wasm);
       this.#live = this.#shows?.(wasm);
@@ -241,8 +256,9 @@ export class Devices {
         if (this.#token === undefined) this.sign(given);
         return;
       }
-      if (this.#token !== undefined) return;
-      const kept = await this.store.get(ACCOUNT_FILE);
+      // (A store of the program's own keeps no sign-in: such a client is given a key or a token.)
+      if (this.#token !== undefined || !this.#plain) return;
+      const kept = await this.#plain.get(ACCOUNT_FILE);
       if (kept === undefined) return;
       let account: { backend?: unknown; token?: unknown };
       try {
@@ -260,16 +276,26 @@ export class Devices {
     return this.#token;
   }
 
-  /** Keep the sign-in in the store, where the next client of the store finds it. */
+  /** Keep the sign-in in the store, where the next client of the store finds it (not in a
+   * store of the program's own). */
   async keepAccount(): Promise<void> {
-    if (this.#token === undefined) return;
-    await this.store.put(ACCOUNT_FILE, new TextEncoder().encode(JSON.stringify({ backend: this.base, token: this.#token })));
+    if (this.#token === undefined || !this.#plain) return;
+    await this.#plain.put(ACCOUNT_FILE, new TextEncoder().encode(JSON.stringify({ backend: this.base, token: this.#token })));
   }
 
   /** Forget the sign-in the store keeps, and sign every device out. */
   async forgetAccount(): Promise<void> {
-    await this.store.remove(ACCOUNT_FILE);
-    this.sign(undefined);
+    // (Signed out here whatever the removal comes to.)
+    try {
+      await this.#plain?.remove(ACCOUNT_FILE);
+    } finally {
+      this.sign(undefined);
+    }
+  }
+
+  /** The store, where it is one of the package's (a sign-in is kept there). */
+  get #plain(): Store | undefined {
+    return 'own' in this.#store ? undefined : this.#store;
   }
 
   get token(): string | undefined {
@@ -330,7 +356,9 @@ export class Devices {
       let device = this.#devices.get(lane);
       if (!device) {
         try {
-          device = new wasm.Device(this.base, model, this.#send, this.store, this.#keysAtOnce, this.#workers);
+          device = this.#sealed
+            ? wasm.Device.onOwn(this.base, model, this.#send, this.#sealed, this.#keysAtOnce, this.#workers)
+            : new wasm.Device(this.base, model, this.#send, this.#store as Store, this.#keysAtOnce, this.#workers);
         } catch (thrown) {
           throw raised(thrown);
         }

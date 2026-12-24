@@ -12,6 +12,7 @@
 //! while it does, so other Python threads run; that is what the package's `Async` classes
 //! lean on.
 
+mod place;
 mod shown;
 mod surroundings;
 mod task;
@@ -30,6 +31,7 @@ use pyo3::exceptions::{PyException, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use serde_json::json;
 
+use place::{Place, Where};
 use shown::Display;
 use surroundings::{Stopped, Wire};
 use task::{said_of, Earlier, PyLook, Task};
@@ -325,7 +327,7 @@ fn kept_account(py: Python<'_>, home: std::path::PathBuf) -> PyResult<Option<(St
     Ok(account.and_then(|account| Some((account["backend"].as_str()?.to_string(), account["token"].as_str()?.to_string()))))
 }
 
-type Inner = blindapi::Device<Wire, Folder>;
+type Inner = blindapi::Device<Wire, Place>;
 
 /// A device: an account on a service and the folder its secret key is kept in.
 #[pyclass(frozen, module = "blindapi._native")]
@@ -337,7 +339,8 @@ pub struct Device {
     /// keys while this one works.
     keys_at_once: bool,
     base_url: String,
-    home: std::path::PathBuf,
+    /// The folder, or the program's own store with its key.
+    place: Where,
     transport: Option<Py<PyAny>>,
     /// What stops the rest's upload ([`Device::stop_rest`]).
     rest_stopped: Stopped,
@@ -380,9 +383,9 @@ fn staged(progress: Progress) -> (&'static str, Option<String>, Option<u64>, Opt
     }
 }
 
-/// The library's device for `model` over the folder at `home`.
-fn made(base_url: &str, wire: Wire, home: &std::path::Path, model: &str, keys_at_once: bool) -> Result<Inner, Error> {
-    let device = blindapi::Device::new(base_url, wire, Folder::at(home)?)?.for_model(model);
+/// The library's device for `model` over its place.
+fn made(base_url: &str, wire: Wire, place: Where, model: &str, keys_at_once: bool) -> Result<Inner, Error> {
+    let device = blindapi::Device::new(base_url, wire, place.open()?)?.for_model(model);
     Ok(if keys_at_once { device.keys_at_once() } else { device })
 }
 
@@ -442,10 +445,10 @@ impl Device {
             Some(send) => Wire::python(send.clone_ref(py), stopped.clone()),
             None => Wire::http(Http::new(), stopped.clone()),
         };
-        let (base_url, home, model) = (self.base_url.as_str(), self.home.as_path(), &self.model);
+        let (base_url, place, model) = (self.base_url.as_str(), self.place.again(py), &self.model);
         let outcome = py.detach(move || {
             let mut device =
-                blindapi::Device::new(base_url, wire, Folder::at(home)?)?.for_model(model);
+                blindapi::Device::new(base_url, wire, place.open()?)?.for_model(model);
             device.show_on(self.shown.as_ref().map(Shown::beside));
             device.sign(Token::new(token));
             work(&mut device, &stopped)
@@ -498,7 +501,9 @@ impl Device {
     /// `keys_at_once` sends every key in one upload even where a release takes them in
     /// two.
     #[new]
-    #[pyo3(signature = (base_url, home, model, transport=None, keys_at_once=false, display=None))]
+    /// `store`, if given, is the program's own store in the folder's place (`get`, `put`,
+    /// `remove` and `compare_and_set`), and everything in it is sealed with `store_key`.
+    #[pyo3(signature = (base_url, home, model, transport=None, keys_at_once=false, display=None, store=None, store_key=None))]
     fn new(
         py: Python<'_>,
         base_url: &str,
@@ -507,7 +512,13 @@ impl Device {
         transport: Option<Py<PyAny>>,
         keys_at_once: bool,
         display: Option<&Display>,
+        store: Option<Py<PyAny>>,
+        store_key: Option<&str>,
     ) -> PyResult<Device> {
+        let place = match store {
+            Some(store) => Where::own(py, store, store_key.ok_or_else(|| PyValueError::new_err("a store needs its store key"))?)?,
+            None => Where::Home(home),
+        };
         forward_logs(py);
         let stopped = Stopped::default();
         let wire = match &transport {
@@ -515,14 +526,14 @@ impl Device {
             None => Wire::http(Http::new(), stopped.clone()),
         };
         let shown = display.and_then(Display::shown);
-        let mut inner = made(base_url, wire, &home, model, keys_at_once).map_err(|e| raised(py, e))?;
+        let mut inner = made(base_url, wire, place.again(py), model, keys_at_once).map_err(|e| raised(py, e))?;
         inner.show_on(shown.clone());
         Ok(Device {
             keys_at_once,
             inner: Arc::new(Mutex::new(inner)),
             model: model.to_string(),
             base_url: base_url.to_string(),
-            home,
+            place,
             transport,
             rest_stopped: Stopped::default(),
             busy: Arc::default(),
@@ -603,9 +614,9 @@ impl Device {
             Some(send) => Wire::python(send.clone_ref(py), self.stopped.clone()),
             None => Wire::http(Http::new(), self.stopped.clone()),
         };
-        let (base_url, home, model, keys_at_once) = (&self.base_url, &self.home, &self.model, self.keys_at_once);
+        let (base_url, place, model, keys_at_once) = (&self.base_url, self.place.again(py), &self.model, self.keys_at_once);
         self.run(py, move |device| {
-            *device = made(base_url, wire, home, model, keys_at_once)?;
+            *device = made(base_url, wire, place, model, keys_at_once)?;
             Ok(())
         })
     }

@@ -152,6 +152,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         if let Some(stop) = task.stopped() {
             return Ok(Step::Stop(stop.clone()));
         }
+        bound(session)?;
         let name = task.name().to_string();
         let first = task.sent() == 0;
         if first {
@@ -165,7 +166,11 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             // Every slot of the shape is used.
             return Ok(Step::Stop(task.no_more_steps()));
         }
-        self.current(session).await?;
+        // (The session that stands for this one after a key change is held to the same: its keys named.)
+        self.shaped = true;
+        let current = self.current(session).await;
+        self.shaped = false;
+        current?;
         let loaded = self.loaded.as_ref().expect("just loaded");
         let keys = loaded.tagger()?;
         // Its size is the shape's, so whether the service takes it is known before anything
@@ -221,9 +226,12 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let sent = sealed.ciphertexts;
         pace.turn(true).await;
         // Counted first: a key that is at its end leaves the slot to a padding page.
-        let counted = tally::page(&mut self.store, &loaded.counted_as).await;
+        let now = self.today();
+        let counted = tally::page(&mut self.store, &loaded.counted_as, now).await;
+        let counted_as = loaded.counted_as.clone();
+        let opening = counted.as_ref().ok().cloned();
         let slot = match counted {
-            Ok(()) => self.take_slot(task).await,
+            Ok(_) => self.take_slot(task).await,
             Err(refused) => Err(refused),
         };
         let reply = match slot {
@@ -232,12 +240,21 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             Err(failed) => Err(failed),
         };
         pace.over();
-        let Some(reply) = reply? else {
-            return Ok(None);
+        // No reply to open: nothing failed. (Where even this can't be noted, the request counts as failed
+        // once it is old, [`tally::STALE`].)
+        let reply = match (reply, opening) {
+            (Ok(Some(reply)), Some(opening)) => (reply, opening),
+            (other, opening) => {
+                if let Some(opening) = opening {
+                    let _ = tally::settled(&mut self.store, &counted_as, &opening, 0, None).await;
+                }
+                return other.map(|_| None);
+            }
         };
+        let (reply, opening) = reply;
         let loaded = self.loaded.as_ref().expect("loaded by the caller");
         let answer = loaded.tagger()?.open(seen, sent, &reply);
-        tally::failures(&mut self.store, &loaded.counted_as, u32::from(answer.is_none())).await?;
+        tally::failures(&mut self.store, &loaded.counted_as, &opening, u32::from(answer.is_none())).await?;
         Ok(Some(answer))
     }
 
@@ -252,20 +269,32 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         if owed.left == 0 {
             return Ok(false);
         }
+        bound(session)?;
         let (sealed, counted_as, counted_key) = self.padding(owed.streams).await?;
+        // (Looked at as a page of the task's own is, and before the moment, as that one is: what the
+        // service names the session with is compared here, and nothing is asked of it.)
+        let kept = self.kept_release().await?;
+        let effective = self.effective(session);
+        self.shaped = true;
+        let checked = self.session_is_ours(kept.class()?, &counted_key, &effective).await;
+        self.shaped = false;
+        checked?;
         if !pace.turn(false).await {
             // A page of the task's own had the moment.
             return Ok(true);
         }
-        // (Looked at as a page of the task's own is, and so with the same requests: a padding page under
-        // other keys gives nothing away, but it would show which pages are real.)
-        let kept = self.kept_release().await?;
-        self.session_is_ours(kept.class()?, &counted_key, session).await?;
+        // Nothing between the moment and its end leaves without ending it: a pace whose moment is
+        // never over holds every page after it.
         let sent = match self.take_slot(&owed.task).await {
-            Ok(true) => {
-                tally::padded(&mut self.store, &counted_as).await?;
-                self.exchange(session, sealed, "a padding page").await.map(drop)
-            }
+            Ok(true) => match tally::padded(&mut self.store, &counted_as).await {
+                Ok(()) => self.exchange(session, sealed, "a padding page").await.map(drop),
+                // Nothing went: the slot is owed again. (Where even that can't be written, the error says
+                // what failed, and the task's traffic is short by that page.)
+                Err(failed) => {
+                    let _ = self.give_back_slot(&owed.task).await;
+                    Err(failed)
+                }
+            },
             Ok(false) => Ok(()),
             Err(failed) => Err(failed),
         };
@@ -341,11 +370,26 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
 
     /// Refuses what would show where a task in a shape ended while its padding is owed.
     pub(crate) async fn nothing_owed(&self) -> Result<(), Error> {
-        // (A device that is not set up owes nothing, and says so itself.)
-        if self.owed().await.is_ok_and(|owed| owed.left > 0) {
-            return Err(Error::Unusable("this device still owes padding pages for its last task in a shape: send them first (`pad`)".into()));
+        // (A device that is not set up owes nothing, and says so itself. What can't be read is the error,
+        // and never taken for nothing owed.)
+        match self.owed().await {
+            Ok(owed) if owed.left > 0 => Err(Error::Unusable("this device still owes padding pages for its last task in a shape: send them first (`pad`)".into())),
+            Ok(_) | Err(Error::NotSetUp(_)) => Ok(()),
+            Err(other) => Err(other),
         }
-        Ok(())
+    }
+
+    /// A slot struck off for a page that never went is owed again.
+    async fn give_back_slot(&mut self, task: &str) -> Result<(), Error> {
+        let name = self.owed_name().await?;
+        let mut back = |kept: Option<&[u8]>| {
+            let mut owed: Owed = kept.and_then(|kept| serde_json::from_slice(kept).ok()).unwrap_or_default();
+            if owed.task == task {
+                owed.left += 1;
+            }
+            serde_json::to_vec(&owed).expect("plain data")
+        };
+        self.store.update(&name, &mut back).await.map_err(Error::Store)
     }
 }
 
@@ -374,4 +418,18 @@ impl Task {
             None => self.stop(Stop::StepLimit),
         }
     }
+}
+
+/// A task in a shape goes only to a session that the service names the keys of: where it names none,
+/// the device would have to ask which keys the account holds before each page, and when it asked would
+/// show which pages are real ([`crate::gone`]).
+fn bound(session: &Session) -> Result<(), Error> {
+    match session.bundle {
+        Some(_) => Ok(()),
+        None => Err(unbound()),
+    }
+}
+
+pub(crate) fn unbound() -> Error {
+    Error::Unusable("this service doesn't say which keys a session is with, and a task in a shape needs one that does".into())
 }

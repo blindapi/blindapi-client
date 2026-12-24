@@ -1,5 +1,21 @@
 # Changes
 
+## 0.1.0a7 (Python), 0.1.0-alpha.5 (npm)
+
+**What a program has to change**
+
+- **Stop every program of 0.1.0a6 or earlier before a program of 0.1.0a7 uses the same folder or store.** An older program writing there wipes out what the newer one notes about requests still under way. That can make the newer one count a failed reply as none, so a key could be used past its limit. Running both versions on one folder or store at once isn't supported.
+
+**New**
+
+- **A store of your own,** for a platform whose disk is wiped at every restart: `BlindAPI(..., store=...)`, `new BlindAPI({ ..., store, storeKey })`. A store is anything with `get`, `put`, `remove` and `compare_and_set` (`compareAndSet`): a database, Redis or a bucket. Everything the library puts there is sealed with `BLINDAPI_STORE_KEY` (or `storeKey`), so whoever runs the store can't read it. The store has to see every completed write at once and must not be rolled back; the README says why and has examples for Postgres, Redis and S3. Several machines that share one store are one device.
+- A key whose count has gone missing is taken as used up, and the library makes a new one.
+
+**Changed**
+
+- **Requests sent side by side under one key are fewer at a time.** A request now holds the replies it could still have fail against the key until it is settled, so a program that sends several pages or texts at once under one key can be told "send this again in a moment" (a `ServerError`, which may be retried) even with no failed replies. Requests one after the other aren't affected.
+- In npm, a store a page passes in a browser must have `update` (one step); there is no read-then-write any more. A store of a Node program's own needs `compareAndSet` instead, and is sealed.
+
 ## 0.1.0a6 (Python), 0.1.0-alpha.4 (npm)
 
 **New**

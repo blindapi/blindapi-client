@@ -29,7 +29,7 @@ test('the packed package installs as the README says and works from there', (t) 
   // one's code nor its types, so no path into an installed package reaches one.
   const types = fs.readFileSync(path.join(PACKAGE, 'wasm/blindapi_wasm.d.ts'), 'utf8');
   const exported = [...types.matchAll(/^export (?:default )?(?:class|function) (\w+)/gm)].map((found) => found[1]!).sort();
-  assert.deepEqual(exported, ['Device', 'Display', 'Form', 'SignInOffer', '__wbg_init', 'cutShort', 'initSync', 'isApiKey', 'isWholeApiKey', 'makePart', 'probe', 'setLogger', 'showsByItself', 'stillSending', 'testOnly', 'trouble', 'write']);
+  assert.deepEqual(exported, ['Device', 'Display', 'Form', 'OwnStore', 'SignInOffer', '__wbg_init', 'cutShort', 'initSync', 'isApiKey', 'isWholeApiKey', 'makePart', 'probe', 'setLogger', 'showsByItself', 'stillSending', 'testOnly', 'trouble', 'write']);
   const shipped = fs.readFileSync(path.join(PACKAGE, 'wasm/blindapi_wasm.js'), 'utf8');
   for (const absent of ['Sealer', 'finishOnASavedSnapshotWithNoLookAtThePage', 'sealer_', 'keys_new', 'countPage', 'freshSecret']) {
     assert.ok(!shipped.includes(absent), `the module has ${absent}`);

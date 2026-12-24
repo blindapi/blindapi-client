@@ -205,15 +205,23 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             let Some((sealed, texts)) = task.next(keys, rows)? else {
                 return Ok(());
             };
-            let counted = tally::pages(&mut self.store, &loaded.counted_as, texts).await;
+            let now = self.today();
+            let counted = tally::pages(&mut self.store, &loaded.counted_as, texts, now).await;
+            // (The request as it is noted with its pages, to be taken off with its failures.)
+            let opening = counted.as_ref().ok().cloned();
             let sent = match counted {
-                Ok(()) => {
+                Ok(_) => {
                     let (done, out) = task.out();
                     let doing = if asked.is_some() { Doing::Label } else { Doing::Teaching };
                     self.asks(session, sealed, Asking { what: &task.on_its_way(one), doing, done, out, of: task.parts() }).await
                 }
                 Err(refused) => Err(refused),
             };
+            // No reply to open: nothing failed. (Where even this can't be noted, the request counts as
+            // failed once it is old, [`tally::STALE`].)
+            if let (Err(_), Some(opening)) = (&sent, &opening) {
+                let _ = tally::settled(&mut self.store, &loaded.counted_as, opening, 0, None).await;
+            }
             let reply = match sent {
                 Ok(reply) => reply,
                 Err(failed) if once_more && self.changed_meanwhile(&failed, session).await? => {
@@ -228,7 +236,8 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             let before = task.unopened();
             task.take(keys, &reply);
             let failed = (task.unopened() - before) as u32;
-            tally::failures_of(&mut self.store, &loaded.counted_as, failed, asked).await?;
+            let opening = opening.expect("counted, since a reply came");
+            tally::settled(&mut self.store, &loaded.counted_as, &opening, failed, asked).await?;
             tell(task.progress());
         }
     }

@@ -601,3 +601,43 @@ fn a_page_of_a_text_caught_by_a_key_change_is_sent_once_more() {
     let counted = blindapi::Tally::read(store.get(&count()).unwrap().as_deref());
     assert_eq!((counted.pages, counted.failed, counted.keys_before), (pages as u64 - 1, 0, 1));
 }
+
+/// A page of a text may carry two windows, and each may fail: while it is on its way, the count holds
+/// two failures for it that are not settled yet, so that a reply lost on the way (the program stopped)
+/// counts as both once it is old, and requests sent beside it are held to them.
+#[test]
+fn a_page_of_a_text_on_its_way_holds_two_failures_on_the_count() {
+    struct Spy<'a> {
+        fake: &'a Fake,
+        store: support::shared::Shared,
+        name: String,
+        seen: std::cell::RefCell<Vec<u32>>,
+    }
+    impl blindapi::transport::Transport for Spy<'_> {
+        fn send(&self, request: blindapi::transport::Request) -> Result<blindapi::transport::Response, String> {
+            if request.url.ends_with("/pages/") {
+                let now = blindapi::Tally::read(self.store.get(&self.name).unwrap().as_deref());
+                self.seen.borrow_mut().push(now.opening.iter().map(|one| one.of).sum());
+            }
+            self.fake.send(request)
+        }
+    }
+    let bench = Bench::set(Set::Tacet, true);
+    let mut memory = Memory::new();
+    drop(bench.device(&mut memory));
+    let mut shared = support::shared::Shared::default();
+    for name in memory.names() {
+        shared.put(name, &memory.get(name).unwrap().unwrap()).unwrap();
+    }
+    let name = support::count_name_in(&shared, blindapi::Class::Spans, &bench.params);
+    let spy = Spy { fake: &bench.fake, store: shared.clone(), name: name.clone(), seen: Default::default() };
+    let mut device = Device::new(fake::BASE, &spy, shared.clone()).unwrap().for_model(bench.name);
+    device.sign(blindapi::Token::new(fake::TOKEN));
+    let session = device.session(|_| {}).unwrap();
+    let text = bench.longest()["text"].as_str().unwrap();
+    assert!(device.text(&session, text, |_| {}).unwrap().complete());
+    let seen = spy.seen.borrow().clone();
+    assert!(!seen.is_empty() && seen.iter().all(|&of| of == 2), "{seen:?}");
+    let after = blindapi::Tally::read(shared.get(&name).unwrap().as_deref());
+    assert_eq!((after.failed, after.opening.len()), (0, 0), "{after:?}");
+}

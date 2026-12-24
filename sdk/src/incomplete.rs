@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::class::Class;
 use crate::api::Session;
 use crate::device::{Asking, Core};
 use crate::error::Error;
@@ -177,14 +178,23 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             // window that did not open after it came back ([`crate::tally`]). A key retired
             // on the way sends no further window: the text is then not checked, and the
             // caller hears why.
-            let counted = tally::page(&mut self.store, &loaded.counted_as).await;
+            let now = self.today();
+            // (A page of a text may carry two of its windows, each of which may fail.)
+            let counted = tally::replies_of(&mut self.store, &loaded.counted_as, 1, 2, Class::Actions, now).await;
+            // (The request as it is noted with its pages, to be taken off with its failures.)
+            let opening = counted.as_ref().ok().cloned();
             let sent = match counted {
-                Ok(()) => {
+                Ok(_) => {
                     let (done, out) = task.out();
                     self.asks(session, sealed, Asking { what: &task.on_its_way(), doing: Doing::Text, done, out, of: task.parts() }).await
                 }
                 Err(refused) => Err(refused),
             };
+            // No reply to open: nothing failed. (Where even this can't be noted, the request counts as
+            // failed once it is old, [`tally::STALE`].)
+            if let (Err(_), Some(opening)) = (&sent, &opening) {
+                let _ = tally::settled(&mut self.store, &loaded.counted_as, opening, 0, None).await;
+            }
             let reply = match sent {
                 Ok(reply) => reply,
                 Err(failed) if once_more && self.changed_meanwhile(&failed, session).await? => {
@@ -199,7 +209,8 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             let before = task.unopened();
             task.take(keys, &reply);
             let failed = (task.unopened() - before) as u32;
-            tally::failures_of(&mut self.store, &loaded.counted_as, failed, Some(&asked)).await?;
+            let opening = opening.expect("counted, since a reply came");
+            tally::settled(&mut self.store, &loaded.counted_as, &opening, failed, Some(&asked)).await?;
             tell(task.progress());
         }
     }

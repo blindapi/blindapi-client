@@ -136,6 +136,29 @@ impl Site {
         });
     }
 
+    /// The same, under whatever key the store holds when a page comes: for one renewed on the way.
+    fn answerer_after_the_key_change(&self) {
+        let (params, store, script) = (self.bench.params.clone(), self.store.clone(), self.bench.script.clone());
+        let name = secret_name(&self.bench.params);
+        *self.bench.fake.answerer.borrow_mut() = Box::new(move |sent: &[u8]| {
+            let chain = Arc::new(Chain::parse(&params).unwrap());
+            let key = store.get(&name).unwrap().unwrap();
+            let sealer = Sealer::new(chain.clone(), &Secret::from_bytes(&key, chain.n).unwrap()).unwrap();
+            let mut script = script.borrow_mut();
+            let (mut input, mut count) = (sent, 0);
+            while Ciphertext::read(&mut input).unwrap().is_some() {
+                count += 1;
+            }
+            let mut out = Vec::new();
+            for at in 0..2 * count {
+                let row = script.reply.get(at).cloned().unwrap_or_else(|| vec![0.0; 32_768]);
+                sealer.seal(&row).unwrap().write(&mut out).unwrap();
+            }
+            script.reply.clear();
+            out
+        });
+    }
+
     fn count(&self) -> Tally {
         Tally::read(self.store.get(&count_name(&self.store, &self.bench.params)).unwrap().as_deref())
     }
@@ -669,18 +692,128 @@ fn a_keeper_sends_the_rest_of_the_shape_after_the_result() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-/// Where the service doesn't say which keys a session is with, the device asks which the account holds
-/// before every page: before a padding page as well, so that the requests are as many whether the task
-/// was done or left. (A lookup came with each real page only.)
+/// Where the service doesn't say which keys a session is with, a task in a shape is refused, its padding
+/// too, before anything is asked of the service: telling which keys the account holds would take a request
+/// whose timing shows which pages are real. (The lookups came at other moments for real and for padding
+/// pages, and one more for a first page too long for the shape.)
 #[test]
-fn a_service_that_does_not_name_a_sessions_keys_sees_the_same_requests() {
+fn a_task_in_a_shape_needs_a_session_that_names_its_keys() {
     let site = Site::new();
-    site.bench.fake.state.borrow_mut().knobs.sessions_name_no_bundle = true;
-    let mut requests = Vec::new();
-    for how in [Goes::Well, Goes::LeftAt(0)] {
-        let (_, seen, bodies) = site.task("signin-5", Shape::default(), how);
-        let lookups = seen.iter().filter(|(_, route, _, _)| route.contains("/bundles/current")).count();
-        requests.push((seen.len(), lookups, bodies.len()));
+    let mut device = site.program(&site.bench.fake);
+    let mut session = device.session(|_| {}).unwrap();
+    session.bundle = None;
+    let all = pages();
+    let page = form(&all, "signin-5")[0];
+    let mut task = Task::new(text(page, "task"), vault(page)).whole_page().in_shape(Shape::default());
+    let mut pace = Counting { every: 1, now: Rc::new(Cell::new(0)), next: 0 };
+    let mark = site.bench.fake.log().len();
+    let refused = done(device.core().step_in_shape(&session, &mut task, text(page, "snapshot"), &mut looked(page), &mut pace));
+    assert!(matches!(&refused, Err(Error::Unusable(why)) if why.contains("which keys a session is with")), "{refused:?}");
+    assert!(matches!(done(device.core().pad(&session, &mut pace)), Err(Error::Unusable(_)) | Ok(false)));
+    assert_eq!(site.bench.fake.since(mark), Vec::<String>::new());
+}
+
+/// A pace whose turns and their ends are counted.
+struct Turns(Rc<Cell<(u32, u32)>>);
+
+impl Pace for Turns {
+    async fn turn(&mut self, _: bool) -> bool {
+        let (turns, overs) = self.0.get();
+        self.0.set((turns + 1, overs));
+        true
     }
-    assert_eq!(requests[0], requests[1], "{requests:?}");
+
+    fn over(&mut self) {
+        let (turns, overs) = self.0.get();
+        self.0.set((turns, overs + 1));
+    }
+}
+
+/// A padding page refused because its session is with other keys leaves the pace as it was: it never had
+/// the moment, and so ends none. (It returned between its moment and the moment's end, and every page after
+/// it waited for good.)
+#[test]
+fn a_padding_page_refused_for_its_session_holds_no_moment() {
+    let site = Site::new();
+    let mut device = site.program(&site.bench.fake);
+    let session = device.session(|_| {}).unwrap();
+    let all = pages();
+    let form = form(&all, "signin-5");
+    let mut task = Task::new(text(form[0], "task"), vault(form[0])).whole_page().in_shape(Shape::default());
+    site.bench.expect(form[0]);
+    site.bench.script.borrow_mut().rows = None;
+    let counted = Rc::new(Cell::new((0, 0)));
+    let mut pace = Turns(counted.clone());
+    done(device.core().step_in_shape(&session, &mut task, text(form[0], "snapshot"), &mut looked(form[0]), &mut pace)).unwrap();
+    assert_eq!(counted.get().0, counted.get().1);
+    let mut other = session.clone();
+    other.bundle = Some("another device's".into());
+    let refused = done(device.core().pad(&other, &mut pace));
+    assert!(matches!(&refused, Err(Error::Refused(refusal)) if refusal.is(blindapi::gone::NOT_OURS)), "{refused:?}");
+    assert_eq!(counted.get().0, counted.get().1, "every moment had its end");
+    assert!(done(device.core().padding_owed()).unwrap() > 0, "what is owed stays owed");
+}
+
+/// A padding page whose count can't be written goes nowhere, and its slot is owed again; a debt that can't
+/// be read is the error, never taken for none. (The slot was lost, and the task's traffic one page short; and
+/// a failed read let the device go on as if nothing were owed.)
+#[test]
+fn a_store_that_fails_neither_shortens_a_shape_nor_hides_its_debt() {
+    use support::faulty::Faulty;
+    let site = Site::new();
+    let faulty = Faulty::new(&site.store);
+    let mut device = Device::new(fake::BASE, &site.bench.fake, faulty.clone()).unwrap();
+    device.sign(blindapi::Token::new(fake::TOKEN));
+    let session = device.session(|_| {}).unwrap();
+    let all = pages();
+    let form = form(&all, "signin-5");
+    let mut task = Task::new(text(form[0], "task"), vault(form[0])).whole_page().in_shape(Shape::default());
+    site.bench.expect(form[0]);
+    site.bench.script.borrow_mut().rows = None;
+    let mut pace = Counting { every: 1, now: Rc::new(Cell::new(0)), next: 0 };
+    done(device.core().step_in_shape(&session, &mut task, text(form[0], "snapshot"), &mut looked(form[0]), &mut pace)).unwrap();
+    let owed = done(device.core().padding_owed()).unwrap();
+    assert!(owed > 0);
+    let mark = site.bench.fake.log().len();
+    faulty.fail("update", "count-", 0);
+    assert!(done(device.core().pad(&session, &mut pace)).is_err());
+    assert!(faulty.came());
+    assert_eq!(done(device.core().padding_owed()).unwrap(), owed, "the slot is owed again");
+    assert!(!site.bench.fake.since(mark).iter().any(|call| call.contains("pages")), "nothing went");
+    // What is owed, read from a store that fails: the error.
+    faulty.fail("get", &support::kept("owed.json"), 0);
+    assert!(matches!(device.pay(&session, Shape::default()), Err(Error::Store(_))));
+}
+
+/// After a key change, the session that stands for the caller's is held to the same as it was: in a shape,
+/// one whose answer names no keys is refused without asking the service which the account holds, and padding
+/// goes by the keys of the one that stands for it now. (The caller's session passed in the replacement's place.)
+#[test]
+fn in_a_shape_the_session_after_a_key_change_is_held_to_its_own_keys() {
+    for names in [false, true] {
+        let site = Site::new();
+        let mut device = site.program(&site.bench.fake);
+        let session = device.session(|_| {}).unwrap();
+        // The key at its end: the next page renews it first, and a session stands for the caller's.
+        site.store.clone().put(&count_name(&site.store, &site.bench.params), &Tally { pages: PAGE_BUDGET, retired: Some(Retired::PageBudget), ..Tally::default() }.to_bytes()).unwrap();
+        site.bench.fake.state.borrow_mut().knobs.sessions_name_no_bundle = !names;
+        let all = pages();
+        let form = form(&all, "signin-5");
+        let mut task = Task::new(text(form[0], "task"), vault(form[0])).whole_page().in_shape(Shape::default());
+        site.bench.expect(form[0]);
+        site.bench.script.borrow_mut().rows = None;
+        site.answerer_after_the_key_change();
+        let mut pace = Counting { every: 1, now: Rc::new(Cell::new(0)), next: 0 };
+        let mark = site.bench.fake.log().len();
+        let step = done(device.core().step_in_shape(&session, &mut task, text(form[0], "snapshot"), &mut looked(form[0]), &mut pace));
+        assert!(!site.bench.fake.since(mark).iter().any(|call| call.contains("bundles/current")), "names: {names}: nothing is asked of which keys");
+        if names {
+            step.unwrap();
+            // Padding by the keys of the session that stands for the caller's, which the caller's own handle
+            // names otherwise.
+            assert!(done(device.core().pad(&session, &mut pace)).is_ok());
+        } else {
+            assert!(matches!(&step, Err(Error::Unusable(why)) if why.contains("which keys a session is with")), "{step:?}");
+        }
+    }
 }

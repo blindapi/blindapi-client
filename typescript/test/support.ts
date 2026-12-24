@@ -104,8 +104,20 @@ export function fixtureTexts(set = ''): FixtureText[] {
   return JSON.parse(fs.readFileSync(path.join(CLIENT, 'text/tests/fixtures', set, 'texts.json'), 'utf8')).texts;
 }
 
+/** What a test file made of folders and files: taken away when its process ends, whether its
+ * tests passed or not (a test file runs in a process of its own). */
+const made = new Set<string>();
+process.on('exit', () => {
+  for (const one of made) fs.rmSync(one, { recursive: true, force: true });
+});
+// (One stopped from outside, a test that ran out of time or a run cut short, ends the same way.)
+for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130]] as const) process.once(signal, () => process.exit(code));
+
+/** A folder of a test's own, gone when the test file's process ends. */
 export function scratch(name: string): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), `blindapi-ts-${name}-`));
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), `blindapi-ts-${name}-`));
+  made.add(folder);
+  return folder;
 }
 
 /** A program's source where the package's own name resolves. */
@@ -114,6 +126,7 @@ export function programFile(source: string): string {
   fs.mkdirSync(folder, { recursive: true });
   const file = path.join(folder, `${Date.now()}-${Math.random().toString(16).slice(2)}-program.ts`);
   fs.writeFileSync(file, source);
+  made.add(file);
   return file;
 }
 

@@ -519,22 +519,29 @@ mod tests {
                 scope.spawn(|| {
                     // A program's own handle on the folder, as another process has.
                     let mut folder = Folder::at(&root).unwrap();
-                    for page in 0..pages {
-                        crate::blocking::finished(tally::page(&mut folder, name)).unwrap();
-                        if page % 20 == 0 {
-                            crate::blocking::finished(tally::failures(&mut folder, name, 0)).unwrap();
-                        }
+                    for _ in 0..pages {
+                        // (Three at once at most: the others wait, as a program is told to.)
+                        let opening = loop {
+                            match crate::blocking::finished(tally::page(&mut folder, name, None)) {
+                                Ok(opening) => break opening,
+                                Err(crate::Error::Server(_)) => std::thread::yield_now(),
+                                Err(other) => panic!("{other}"),
+                            }
+                        };
+                        crate::blocking::finished(tally::failures(&mut folder, name, &opening, 0)).unwrap();
                     }
                 });
             }
         });
         let folder = Folder::at(&root).unwrap();
         let counted = Tally::read(folder.get(name).unwrap().as_deref());
-        assert_eq!((counted.pages, counted.retired), ((programs * pages) as u64, None));
+        assert_eq!((counted.pages, counted.retired, counted.opening.len()), ((programs * pages) as u64, None, 0));
         // A failed reply from each of three programs at once is three, and retires the key.
+        let openings: Vec<String> = (0..3).map(|_| crate::blocking::finished(tally::page(&mut Folder::at(&root).unwrap(), name, None)).unwrap()).collect();
         std::thread::scope(|scope| {
-            for _ in 0..3 {
-                scope.spawn(|| crate::blocking::finished(tally::failures(&mut Folder::at(&root).unwrap(), name, 1)).unwrap());
+            for opening in &openings {
+                let root = &root;
+                scope.spawn(move || crate::blocking::finished(tally::failures(&mut Folder::at(root).unwrap(), name, opening, 1)).unwrap());
             }
         });
         let counted = Tally::read(folder.get(name).unwrap().as_deref());

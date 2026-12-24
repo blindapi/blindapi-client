@@ -410,3 +410,30 @@ fn a_text_embedded_before_needs_no_session() {
         assert_eq!(bench.fake.since(mark), Vec::<String>::new());
     }
 }
+
+/// A text whose request gets no answer at all opened nothing that could fail: the request is taken off the
+/// count with no failure, as on every other path. (It stayed, and an hour later counted as failed.)
+#[test]
+fn a_request_with_no_answer_leaves_nothing_on_the_count() {
+    struct Silent<'a>(&'a support::fake::Fake, std::cell::Cell<bool>);
+    impl blindapi::transport::Transport for Silent<'_> {
+        fn send(&self, request: blindapi::transport::Request) -> Result<blindapi::transport::Response, String> {
+            if request.url.contains("/pages/") && self.1.replace(false) {
+                return Err("no answer".into());
+            }
+            self.0.send(request)
+        }
+    }
+    let bench = amber();
+    let mut memory = Memory::new();
+    drop(bench.device(&mut memory));
+    let text = bench.to_sort()[0].0.clone();
+    let silent = Silent(&bench.fake, std::cell::Cell::new(true));
+    let mut device = blindapi::Device::new(support::fake::BASE, &silent, &mut memory).unwrap();
+    device.sign(blindapi::Token::new(support::fake::TOKEN));
+    let session = device.session(|_| {}).unwrap();
+    assert!(device.embed(&session, &text).is_err());
+    drop(device);
+    let now = counted(&memory, &bench.count_name(&memory));
+    assert_eq!((now.failed, now.opening.len()), (0, 0), "{now:?}");
+}

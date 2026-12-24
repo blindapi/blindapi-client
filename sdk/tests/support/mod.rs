@@ -5,6 +5,7 @@
 
 pub mod bench;
 pub mod encoder;
+pub mod faulty;
 pub mod fake;
 /// What the page half's tests and these share: a model file with more said in it.
 #[path = "../../../page/tests/support/mod.rs"]

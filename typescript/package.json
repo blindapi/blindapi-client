@@ -1,6 +1,6 @@
 {
   "name": "blindapi",
-  "version": "0.1.0-alpha.4",
+  "version": "0.1.0-alpha.5",
   "description": "BlindAPI client: private inference on encrypted data, with the keys made and kept on your device",
   "private": true,
   "publishConfig": {

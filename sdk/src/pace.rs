@@ -91,9 +91,12 @@ impl<T: Transport, S: Store> Device<T, S> {
     /// A task's result does not wait for it: run it beside whatever comes next, or let a
     /// [`Keeper`] do it.
     pub fn pay(&mut self, session: &Session, shape: Shape) -> Result<(), Error> {
-        // (A device that is not set up owes nothing, and the call that needs it says so.)
-        if crate::blocking::finished(self.core().padding_owed()).unwrap_or(0) == 0 {
-            return Ok(());
+        // (A device that is not set up owes nothing, and the call that needs it says so. What can't be read
+        // is the error, and never taken for nothing owed.)
+        match crate::blocking::finished(self.core().padding_owed()) {
+            Ok(0) | Err(Error::NotSetUp(_)) => return Ok(()),
+            Ok(_) => {}
+            Err(other) => return Err(other),
         }
         let mut clock = Clock::new(shape);
         clock.begin();

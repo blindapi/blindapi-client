@@ -825,7 +825,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
 
     /// The release's two files as the set-up kept them, and the bundle this device sent
     /// for the first: `None` when there is no rest to send.
-    async fn two_files(&self) -> Result<Option<(Kept, Upload, Chain, Chain)>, Error> {
+    async fn two_files(&self) -> Result<Option<(Kept, Upload, Chain, Chain, Secret)>, Error> {
         let missing = |what: &str| Error::NotSetUp(format!("{what} is not there; run the set-up"));
         let kept = self.kept_release().await?;
         let Some(first_id) = kept.first_params_sha256.clone() else {
@@ -846,7 +846,14 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let whole = self.kept_chain(store::PARAMS, &kept.params_sha256).await?;
         let first = self.kept_chain(store::FIRST_PARAMS, &first_id).await?;
         whole.has_first(&first).map_err(Error::Unusable)?;
-        Ok(Some((kept, upload, whole, first)))
+        // The note is of the key in use, or it says nothing of the bundle a rest is for: one of another key
+        // (a secret key made since) or of an earlier version, which names none.
+        // (And that key is the one the rest is made from: read once, here.)
+        let secret = self.secret(kept.class()?, &whole).await?.ok_or_else(|| missing("the secret key for the release's chain"))?;
+        if upload.key.as_deref() != Some(id_of(&secret).as_str()) {
+            return Err(missing("a note of this key's bundle"));
+        }
+        Ok(Some((kept, upload, whole, first, secret)))
     }
 
     /// The bundle is no longer the account's: nothing more is sent, and what was kept for
@@ -875,7 +882,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// `false` on a device that is not set up.
     pub async fn rest_waiting(&self) -> Result<bool, Error> {
         match self.two_files().await {
-            Ok(Some((kept, upload, whole, _))) => {
+            Ok(Some((kept, upload, whole, _, _))) => {
                 let class = kept.class()?;
                 let put_off = self.store.get(&store::of_class(class, store::REST_PUT_OFF)).await.map_err(Error::Store)?.is_some();
                 Ok(!put_off && self.rest_note(class, &upload.bundle).await?.over != whole.id())
@@ -898,7 +905,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         // Which bundle's rest it is, from before: a renewal may put another in its place
         // meanwhile, whose own rest is still to go.
         let about = match self.two_files().await? {
-            Some((kept, upload, whole, _)) => Some((kept.class()?, upload.bundle, whole.id().to_string())),
+            Some((kept, upload, whole, _, _)) => Some((kept.class()?, upload.bundle, whole.id().to_string())),
             None => None,
         };
         // Asked for now, it is put off no more.
@@ -924,7 +931,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         if !self.api.signed_in() {
             return Err(Error::NotSignedIn);
         }
-        let Some((kept, upload, whole, first)) = self.two_files().await? else {
+        let Some((kept, upload, whole, first, secret)) = self.two_files().await? else {
             return Ok(RestOutcome::NotNeeded);
         };
         // The rest is the same class's as the bundle it completes: made from that class's
@@ -932,9 +939,6 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let class = kept.class()?;
         let root_name = store::of_class(class, store::REST_ROOT);
         let root_name = root_name.as_str();
-        let secret = self.secret(class, &whole).await?.ok_or_else(|| {
-            Error::NotSetUp("the secret key for the release's chain is not there; run the set-up".into())
-        })?;
         // The bundle is no longer the account's: nothing more is sent, and what was kept
         // for sending goes.
         // The service may give a rest up, or find it unusable, between two calls here; then
@@ -1135,14 +1139,15 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             Err(Error::NotFound) => return Ok(None),
             Err(other) => return Err(other),
         };
-        let upload = self.store.get(&store::of_class(class, store::UPLOAD)).await.map_err(Error::Store)?;
-        let upload = upload.and_then(|text| serde_json::from_slice::<Upload>(&text).ok());
+        // This device's by its note of the key in use, and by nothing less. (What can't be read is the error,
+        // and never taken for a bundle of somebody else's.)
+        let upload = self.in_use_bundle(class).await?;
         let rest = current.rest.as_ref();
         let arrived: Vec<u32> = rest
             .map(|rest| receipts(&rest.arrived, rest.parts))
             .unwrap_or_default();
         Ok(Some(Held {
-            mine: upload.is_some_and(|upload| upload.bundle == current.id),
+            mine: upload.is_some_and(|upload| upload == current.id),
             whole: kept.is_some_and(|kept| current.serves(&kept.params_sha256)),
             rest_state: rest.map(|rest| rest.state.clone()),
             rest_sent: match rest {

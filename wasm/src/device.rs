@@ -32,6 +32,7 @@ use zeroize::Zeroize;
 
 use crate::display::Display;
 use crate::form::Form;
+use crate::own::{OwnStore, Place};
 use crate::thrown;
 
 /// What a failure of the page's own (a request that got no answer, storage that threw) is
@@ -45,7 +46,7 @@ fn named(failure: &JsValue) -> String {
 }
 
 /// The words of a failure of the page's storage, which names no address.
-fn worded(failure: &JsValue) -> String {
+pub(crate) fn worded(failure: &JsValue) -> String {
     Reflect::get(failure, &"message".into())
         .ok()
         .and_then(|words| words.as_string())
@@ -122,18 +123,20 @@ impl AsyncTransport for Wire {
     }
 }
 
-/// Where the page keeps a device's things: an object with `get(name)`, `put(name, bytes)`,
-/// `putNew(name, bytes)` and `remove(name)`, each a promise, and `room()` where it can say how
-/// much more it holds (`{free, place, setting}`, or nothing). It hands out copies and keeps
-/// copies: what passes here is wiped on this side and on the page's once it has been taken.
+/// Where the page keeps a device's things, as the package's own stores do (a folder, the
+/// browser's storage, memory): an object with `get(name)`, `put(name, bytes)`,
+/// `putNew(name, bytes)`, `remove(name)` and `update(name, change)`, each a promise, and
+/// `room()` where it can say how much more it holds (`{free, place, setting}`, or nothing). It
+/// hands out copies and keeps copies: what passes here is wiped on this side and on the page's
+/// once it has been taken.
 ///
-/// A store that several pages or programs may use at once also has `update(name, change)`:
-/// it calls `change` with what is kept (`undefined` for nothing) and keeps what `change`
+/// `update` calls `change` with what is kept (`undefined` for nothing) and keeps what `change`
 /// returns in its place (`undefined`: leave it as it is), letting nobody else read or write
 /// the thing between the two (a transaction of the browser's storage, a lock on a folder).
 /// A key's counts go through it ([`AsyncStore::update`]), so that two tabs or two programs
-/// under one key each count their own pages.
-struct Kept {
+/// under one key each count their own pages; a store without it is an error, never a read and
+/// then a write. A store of the program's own is not this but [`JsOwn`], sealed.
+pub(crate) struct Kept {
     store: JsValue,
 }
 
@@ -204,8 +207,7 @@ impl AsyncStore for Kept {
         self.ask("remove", &Array::of1(&name.into())).await.map(|_| ())
     }
 
-    /// One step of the page's store where it has one (`update`), and the read and then the
-    /// write of a store with one user where it has not.
+    /// One step of the page's store (`update`).
     ///
     /// `change` cannot be handed to the page (it borrows what the caller counts with), so
     /// the step is made of what it came to: the thing is read, `change` says what to keep
@@ -214,11 +216,6 @@ impl AsyncStore for Kept {
     /// done again from what is there now. What `change` says for a state that was never
     /// written is forgotten, so it may be asked any number of times.
     async fn update(&mut self, name: &str, change: &mut dyn FnMut(Option<&[u8]>) -> Vec<u8>) -> Result<(), String> {
-        let one_step = Reflect::get(&self.store, &"update".into()).is_ok_and(|found| found.is_function());
-        if !one_step {
-            let kept = AsyncStore::get(self, name).await?;
-            return AsyncStore::put(self, name, &change(kept.as_deref())).await;
-        }
         // Tried anew for as long as others keep changing the thing: each of their changes
         // is a step that was made, so this ends.
         loop {
@@ -226,7 +223,10 @@ impl AsyncStore for Kept {
             let next = change(read.as_deref());
             let written = Rc::new(Cell::new(false));
             let kept = written.clone();
+            let asked = Rc::new(Cell::new(false));
+            let heard = asked.clone();
             let swap = Closure::<dyn FnMut(JsValue) -> JsValue>::new(move |current: JsValue| {
+                heard.set(true);
                 let mut now = (!current.is_undefined() && !current.is_null()).then(|| Uint8Array::new(&current).to_vec());
                 let as_read = now == read;
                 now.zeroize();
@@ -241,6 +241,10 @@ impl AsyncStore for Kept {
             self.ask("update", &Array::of2(&name.into(), swap.as_ref())).await?;
             if written.get() {
                 return Ok(());
+            }
+            // (A store whose update never asked what to keep would be asked for ever.)
+            if !asked.get() {
+                return Err(format!("the store's update kept nothing of {name}: it has to call the change it is given"));
             }
         }
     }
@@ -402,7 +406,7 @@ impl AsyncLook for Looks {
     }
 }
 
-type Inner = Core<Wire, Kept>;
+type Inner = Core<Wire, Place>;
 
 /// A device: an account on a service and the place the page keeps its secret key, for one
 /// model. Every call that waits is a promise. One call at a time: a second made while one is
@@ -516,9 +520,22 @@ impl Device {
     /// then handed the secret key; without it the keys are made where this module runs.
     #[wasm_bindgen(constructor)]
     pub fn new(base: &str, model: &str, send: Function, store: JsValue, keys_at_once: bool, workers: Option<Function>) -> Result<Device, JsValue> {
+        Device::made(base, model, send, Place::Kept(Kept { store }), keys_at_once, workers)
+    }
+
+    /// The same on a store of the program's own ([`OwnStore`]): everything the device keeps is
+    /// sealed with its key.
+    #[wasm_bindgen(js_name = onOwn)]
+    pub fn on_own(base: &str, model: &str, send: Function, own: &OwnStore, keys_at_once: bool, workers: Option<Function>) -> Result<Device, JsValue> {
+        Device::made(base, model, send, Place::Own(own.sealed()), keys_at_once, workers)
+    }
+}
+
+impl Device {
+    fn made(base: &str, model: &str, send: Function, place: Place, keys_at_once: bool, workers: Option<Function>) -> Result<Device, JsValue> {
         let stopped = Stopped::default();
         let wire = Wire { send, stopped: stopped.clone() };
-        let mut core = Core::new(base, wire, Kept { store }).map_err(thrown)?.for_model(model).with_clock(|| js_sys::Date::now() / 1000.0);
+        let mut core = Core::new(base, wire, place).map_err(thrown)?.for_model(model).with_clock(|| js_sys::Date::now() / 1000.0);
         if keys_at_once {
             core = core.keys_at_once();
         }
@@ -527,7 +544,10 @@ impl Device {
         }
         Ok(Device { core: Rc::new(RefCell::new(core)), model: model.to_string(), stopped })
     }
+}
 
+#[wasm_bindgen]
+impl Device {
     /// Stop the call under way at its next request, as a callback of the caller's that threw
     /// would: nothing more is sent, what has arrived stays, and the call's promise rejects. For
     /// an upload beside the program's work that nobody waits for, once the program is at its

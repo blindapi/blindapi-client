@@ -17,9 +17,20 @@ import { CLIENT, E2E, programFile, scratch } from './support.ts';
 const PARAMS = fs.readFileSync(path.join(E2E, 'params.txt'), 'utf8');
 const FORMS = fs.readFileSync(path.join(CLIENT, 'page/tests/fixtures/client-model.bin'));
 
-class Small extends MemoryStore {
-  left: Room | undefined;
+// What the module is, for a store as a page passes one in, which may say how much room it has
+// (a Node program's own store says none, and the package's folder says what the system says).
+const wasm = await import('../wasm/blindapi_wasm.js');
+await wasm.default({ module_or_path: fs.readFileSync(path.join(CLIENT, 'typescript/wasm/blindapi_wasm_bg.wasm')) });
 
+/** A page's store that says how much room it has. */
+class Small {
+  readonly kept = new MemoryStore();
+  left: Room | undefined;
+  get = (name: string) => this.kept.get(name);
+  put = (name: string, bytes: Uint8Array) => this.kept.put(name, bytes);
+  putNew = (name: string, bytes: Uint8Array) => this.kept.putNew(name, bytes);
+  remove = (name: string) => this.kept.remove(name);
+  update = (name: string, change: (kept: Uint8Array | undefined) => Uint8Array | undefined) => this.kept.update(name, change);
   async room(): Promise<Room | undefined> {
     return this.left;
   }
@@ -28,17 +39,23 @@ class Small extends MemoryStore {
 test('a place with too little room is found out before anything is fetched or made', async () => {
   const service = new FakeService(PARAMS, undefined, FORMS);
   const store = new Small();
-  const client = new BlindAPI({ baseUrl: service.base, token: 'a-test-token-c41f9e0b72', store, fetch: service.fetch });
+  const send = async (method: string, url: string, headers: [string, string][], body: Uint8Array | undefined) => {
+    const answer = await service.fetch(url, { method, headers, body: body as BodyInit | undefined });
+    return { status: answer.status, headers: [...answer.headers], body: new Uint8Array(await answer.arrayBuffer()) };
+  };
+  const device = new wasm.Device(service.base, 'scribe', send, store, false, undefined);
+  device.sign('a-test-token-c41f9e0b72');
   store.left = { free: 3_000_000, place: 'a small place', setting: 'Or put it elsewhere.' };
-  await assert.rejects(client.device.setUp({ models: ['scribe'] }), (failure: Error) => {
-    assert.ok(failure instanceof StoreError);
+  await assert.rejects(device.setUp(undefined, false) as Promise<unknown>, (failure: Error & { kind?: string }) => {
+    assert.equal(failure.kind, 'store');
     assert.match(failure.message, /not enough free space in a small place\. This needs about \d+ MB and 3 MB is free\. Nothing was started\..* Or put it elsewhere\.$/);
     return true;
   });
-  assert.deepEqual([service.log, store.names()], [['GET /api/blindapi/release/'], []]);
+  assert.deepEqual([service.log, store.kept.names()], [['GET /api/blindapi/release/'], []]);
   // A store that cannot say is no reason to stop.
   store.left = undefined;
-  await client.device.setUp({ models: ['scribe'] });
+  await device.setUp(undefined, false);
+  device.free();
   // The folder says what the system says, and where to set another.
   const folder = new FolderStore(path.join(scratch('room'), 'home'));
   const { free, place, setting } = (await folder.room())!;

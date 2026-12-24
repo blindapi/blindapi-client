@@ -30,6 +30,7 @@ from typing import (
 )
 
 from blindapi import _native
+from blindapi.store import Store
 from blindapi._client import DEFAULT_HOME, BlindAPI, RestUpload, Transport, _Home
 from blindapi._native import Session, SignInOffer
 from blindapi.scribe import (
@@ -612,6 +613,7 @@ class AsyncBlindAPI:
         api_key: Optional[str] = None,
         token: Optional[str] = None,
         home: Union[str, os.PathLike, _Home] = DEFAULT_HOME,
+        store: Optional[Store] = None,
         transport: Optional[Transport] = None,
         keys_at_once: bool = False,
         on_set_up: Optional[Callable[[SetupProgress], None]] = None,
@@ -624,6 +626,7 @@ class AsyncBlindAPI:
             api_key=api_key,
             token=token,
             home=home,
+            store=store,
             transport=transport,
             keys_at_once=keys_at_once,
             # Called back on the event loop of the call that set the device up.

@@ -4,7 +4,7 @@ description = "BlindAPI client: private inference on encrypted data, with the ke
 readme = "README.md"
 requires-python = ">=3.9"
 # The package's own version, apart from the Rust crates'. A version number can never be used again on PyPI, even for a file that was removed.
-version = "0.1.0a6"
+version = "0.1.0a7"
 # The licence is our own text (LICENSE). Both files are copied in from the repository's root
 # when a package is built, so that it carries them.
 license = "LicenseRef-BlindAPI-Client"
@@ -28,7 +28,7 @@ dependencies = []
 Homepage = "https://blindapi.ai"
 Documentation = "https://blindapi.ai/docs"
 # The very source a package is built from. ci/build-release.sh adds the commit in its own copy.
-Source = "https://github.com/blindapi/blindapi-client/tree/v0.1.0a6"
+Source = "https://github.com/blindapi/blindapi-client/tree/v0.1.0a7"
 
 [project.scripts]
 # The command a terminal gets: the Rust library's own program, inside the extension.

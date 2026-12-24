@@ -49,7 +49,64 @@ The device's secret key lives in its folder, `BLINDAPI_HOME`. On a machine that 
 docker run -e BLINDAPI_API_KEY -e BLINDAPI_HOME=/data/blindapi -v blindapi:/data/blindapi your-image
 ```
 
-For now one API key serves one machine: two machines with folders of their own take each other's keys away.
+For now one API key serves one machine, unless the machines share one store (below): two machines with folders of their own take each other's keys away.
+
+### A store of your own
+
+On a platform whose disk is wiped at every restart, such as Heroku, a folder loses the device's secret key, and every start makes and sends all of its keys again; past a few times a month the service then stops taking them. Give the client a store of your own instead, a database, Redis or a bucket, and the device keeps its secret key, its counts and everything else there:
+
+```python
+# Everything goes into the store sealed with BLINDAPI_STORE_KEY; the API key signs the calls.
+store = PostgresStore(os.environ["DATABASE_URL"])
+with BlindAPI("https://api.example", store=store) as client:
+```
+
+A store is any object with four methods: `get(name)`, `put(name, value)`, `remove(name)` and `compare_and_set(name, expected, value)`. The last keeps `value` only if what is there is `expected` byte for byte (`None` for nothing), in one step that no other write comes between, and says whether it did. The library counts what it sends under a key through it, so that two programs on one store never count short; a store without it is refused. Two more promises the library can't check, and depends on: `get` sees every write that has completed, from any program, so never a replica or a cache that lags behind (DynamoDB only with consistent reads, Redis only from its primary); and `compare_and_set` is one step for each name. The largest thing a store holds is a model's file of about 50 MB, which rules out stores with small limits on one value. For Postgres:
+
+```python
+class PostgresStore:
+    # One table: CREATE TABLE blindapi (name text PRIMARY KEY, value bytea NOT NULL).
+    def __init__(self, url: str):
+        import psycopg
+
+        self.db = psycopg.connect(url, autocommit=True)
+
+    def get(self, name: str) -> Optional[bytes]:
+        row = self.db.execute(
+            "SELECT value FROM blindapi WHERE name = %s", (name,)
+        ).fetchone()
+        return bytes(row[0]) if row else None
+
+    def put(self, name: str, value: bytes) -> None:
+        self.db.execute(
+            "INSERT INTO blindapi (name, value) VALUES (%s, %s)"
+            " ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+            (name, value),
+        )
+
+    def remove(self, name: str) -> None:
+        self.db.execute("DELETE FROM blindapi WHERE name = %s", (name,))
+
+    def compare_and_set(
+        self, name: str, expected: Optional[bytes], value: bytes
+    ) -> bool:
+        # One statement each way, so no other write comes between the comparison and the write.
+        if expected is None:
+            done = self.db.execute(
+                "INSERT INTO blindapi (name, value) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (name, value),
+            )
+        else:
+            done = self.db.execute(
+                "UPDATE blindapi SET value = %s WHERE name = %s AND value = %s",
+                (value, name, expected),
+            )
+        return done.rowcount == 1
+```
+
+`examples/own_store.py` has the same for Redis (a Lua script that compares and writes in one step) and for S3 (conditional writes with `If-None-Match` and `If-Match`).
+
+Everything the library puts in the store is sealed first, with `BLINDAPI_STORE_KEY`: 32 random bytes in hexadecimal (`python3 -c "import secrets; print(secrets.token_hex(32))"`), kept where your other secrets are and never in the store. Each thing is bound to its name. Whoever runs the store can't read anything in it, the secret key included, and can't move a thing under another name. Whoever has both the store's contents and `BLINDAPI_STORE_KEY` can read all of it. What a store's operator can still do is give back an older value it once held, or delete one. A count set back or deleted would let a key be used past its limit. The library takes a key whose count is gone, however much of it is gone, as used up and makes a new one. What it can't tell apart is a count put back to an older value, or the whole store put back to an earlier state at once: then the key goes on from the older numbers. Use a store you trust not to be rolled back or emptied, even if you don't trust it to be read. Where one storage holds several devices under names or prefixes of your own, give each its own `BLINDAPI_STORE_KEY`: the seal binds a thing's name, not the device, so one device's things could otherwise be copied over another's. Several machines that share one store are one device, with one secret key and one count, and don't take each other's keys away. A client with a store keeps no sign-in there: give it an API key (or a token).
 
 ## Your first request
 
@@ -94,7 +151,7 @@ logging.getLogger("blindapi").setLevel(logging.WARNING)
 
 No level logs your keys, your token, the text you send or anything that comes back.
 
-**End your session when you are done.** A request opens a session, and an open session keeps a machine running for you until it has been idle for some minutes. Leaving the `with` block ends it; outside one, `client.close()` or `client.sessions.end()` does. A session your program opened is also ended when the program exits. If this device's keys are still being sent then, the session ends first. With `progress=True` the program stays until they are there and shows how far they are, and Ctrl-C ends that wait at once; without it, the program doesn't wait. Either way what has arrived stays, and the next run carries on where it stopped.
+**End your session when you are done.** A request opens a session, and an open session keeps a machine running for you until it has been idle for some minutes. Leaving the `with` block ends it; outside one, `client.close()` or `client.sessions.end()` does. A session your program opened is also ended when the program exits. If this device's keys are still being sent then, the session ends first. With `progress=True` the program stays until they are there and shows how far they are, and Ctrl-C ends that wait at once; without it, the program doesn't wait. Either way what has arrived stays, and the next run carries on where it stopped. An account has one session at a time: a program that signs in again is a device of its own, and its request is refused (`session_on_another_device`) until the other device's session has ended, by itself after some idle minutes or by leaving the `with` block there, or `client.close()`.
 
 Nothing has to be set up by hand. The first request to a model sets this device up for it: the device makes its secret key, keeps it in `~/.blindapi`, and sends the service the keys it computes with. That first request takes a while; requests after it take seconds. If you don't use this device for a long time, the service deletes its keys. The next request then says so, makes new ones and sends them by itself. A session can take a while to be ready too, and its first line says what the wait is. A program that shows progress its own way is told the same things through two callbacks (`progress.describe()` and `session.describe()` are the lines; `session.cold_start` is the wait's explanation if you follow a session yourself):
 
@@ -351,8 +408,8 @@ Every error of the service or of a request is a `BlindAPIError`; a wrong argumen
 
 ## The source
 
-Everything this package does on your device can be read. Its source, Python and Rust, is at [github.com/blindapi/blindapi-client/tree/v0.1.0a6](https://github.com/blindapi/blindapi-client/tree/v0.1.0a6), the tag the package was built from, and in the source distribution on PyPI. `blindapi --version` names the commit. What you may do with the source is in `LICENSE`.
+Everything this package does on your device can be read. Its source, Python and Rust, is at [github.com/blindapi/blindapi-client/tree/v0.1.0a7](https://github.com/blindapi/blindapi-client/tree/v0.1.0a7), the tag the package was built from, and in the source distribution on PyPI. `blindapi --version` names the commit. What you may do with the source is in `LICENSE`.
 
 ## Changes
 
-What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a6/CHANGELOG.md).
+What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a7/CHANGELOG.md).

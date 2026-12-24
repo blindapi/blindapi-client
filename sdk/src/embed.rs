@@ -244,13 +244,22 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         // this class is the smaller one.
         let rows = usize::try_from(loaded.kept.limits.page_ciphertexts).unwrap_or(usize::MAX);
         while let Some((sealed, texts)) = task.next(keys, rows)? {
-            tally::pages_of(&mut self.store, &loaded.counted_as, texts, Class::Embeddings).await?;
+            let now = self.today();
+            let opening = tally::pages_of(&mut self.store, &loaded.counted_as, texts, Class::Embeddings, now).await?;
             let (done, out) = task.out();
-            let reply = self.asks(session, sealed, Asking { what: &task.on_its_way("part"), doing: Doing::Vector, done, out, of: task.parts() }).await?;
+            let reply = match self.asks(session, sealed, Asking { what: &task.on_its_way("part"), doing: Doing::Vector, done, out, of: task.parts() }).await {
+                Ok(reply) => reply,
+                Err(failed) => {
+                    // No reply to open: nothing failed. (Where even this can't be noted, the request counts as
+                    // failed once it is old, [`tally::STALE`].)
+                    let _ = tally::settled(&mut self.store, &loaded.counted_as, &opening, 0, None).await;
+                    return Err(failed);
+                }
+            };
             let before = task.unopened();
             task.take(keys, &reply);
             let failed = (task.unopened() - before) as u32;
-            tally::failures_of(&mut self.store, &loaded.counted_as, failed, Some(&asked)).await?;
+            tally::settled(&mut self.store, &loaded.counted_as, &opening, failed, Some(&asked)).await?;
         }
         let Some(vector) = task.finish().into_iter().next().flatten() else {
             return Ok(None);

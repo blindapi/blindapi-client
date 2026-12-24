@@ -22,7 +22,7 @@ use crate::error::Error;
 use crate::gone::NOTE;
 use crate::logs;
 use crate::onward::REACHED;
-use crate::rotation::{next_bundle, only_the_bundle, STAGE};
+use crate::rotation::{next_bundle, next_count, only_the_bundle, STAGE};
 use crate::store::{self, AsyncStore};
 use crate::tally;
 use crate::transport::AsyncTransport;
@@ -72,6 +72,10 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 if left != **note {
                     self.store.put(&own(STAGE), &left).await.map_err(Error::Store)?;
                 }
+            }
+            // Its count, once the key is out of the note and nobody can put it in place.
+            if let Some(count) = next_count(class, &note) {
+                tally::unbegin(&mut self.store, &former(count)).await?;
             }
             let gone = match &bundle {
                 Some(bundle) => self.is_gone(bundle).await,
