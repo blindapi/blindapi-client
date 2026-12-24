@@ -5,18 +5,20 @@
 //!
 //! # What leaves the device
 //!
-//! Labels, in the caller's own words, and nothing else of what was decrypted: not a text's
-//! vector, not a score against a label, not a margin or how sure the answer is. A vector is
-//! 384 numbers computed from a decryption, and a decrypted number says something about the
-//! secret key (`blindapi_page::encoder`, the module's first comment; the rule is
-//! that none leaves a device as it was decrypted). So the
-//! comparison is made here: the device holds a head for each set of labels it was taught
-//! ([`blindapi_page::head::Head`], fitted here to the examples' vectors and kept in the
-//! device's own store as the secret key is) and answers with a text's label, or the first
-//! few in order.
+//! For Cascade labels, in the caller's own words, and nothing else of what was decrypted: not a
+//! text's vector, not a score against a label, not a margin or how sure the answer is. A vector
+//! is 384 numbers computed from a decryption, and a decrypted number says something about the
+//! secret key (`blindapi_page::encoder`, the module's first comment; the rule is that none
+//! leaves a device as it was decrypted). So the comparison is made here: the device holds a
+//! head for each set of labels it was taught ([`blindapi_page::head::Head`], fitted here to the
+//! examples' vectors and kept in the device's own store as the secret key is) and answers with
+//! a text's label, or the first few in order.
 //!
-//! Nothing here returns a [`Vector`] to a caller of the library's calls, and a `Vector`
-//! gives no number to whoever holds one.
+//! For Amber the vector itself, with noise and rounded by the device's own rule
+//! ([`crate::embed`]), and under a key of its own.
+//!
+//! Nothing here returns a [`Vector`] to a caller of the library's calls, and a `Vector` gives
+//! no number to whoever holds one.
 //!
 //! # What is sent, and what is counted
 //!
@@ -29,8 +31,8 @@
 //! Each text of a request is one page of the key's budget and, if what came back for it is
 //! not a reply, one failed reply ([`crate::tally`]): a text of four streams counts one, a
 //! long text cut into four windows counts four. A text whose reply did not open has no
-//! vector; it is never sent again by the library, and nothing sent afterwards depends on
-//! it.
+//! vector; the library does not send it again by itself under that key (`unanswered.md`), and
+//! nothing sent afterwards depends on it.
 
 use std::sync::Arc;
 
@@ -48,12 +50,12 @@ use crate::step::{opened, Sealed};
 use crate::text::TextProgress;
 
 /// What an encoder's texts need of the device: the release's chain and model, and the
-/// secret key of the class `vectors` made ready for sealing and opening. They seal and open
+/// secret key of the model's class made ready for sealing and opening. They seal and open
 /// for that class alone, and no other class's key is taken ([`Class`]).
 pub struct EncoderKeys {
     pub model: EncoderModel,
     sealer: Sealer<Arc<Chain>>,
-    /// `vectors` (a text's label leaves) or `embeddings` (its noised vector does): each
+    /// `spans` (a text's label leaves) or `embeddings` (its noised vector does): each
     /// has a secret key of its own, and these are the keys of one of them.
     class: Class,
 }
@@ -80,7 +82,7 @@ pub fn encoder_words(texts: usize, streams: usize, allowed: u32) -> Vec<u32> {
 
 impl EncoderKeys {
     /// From the release's `params.txt`, its client model file and the device's secret key
-    /// for that chain and for `class`, which must be `vectors`. The chain is read as a
+    /// for that chain and for `class`, `spans` or `embeddings`. The chain is read as a
     /// device reads one: only a `params.txt` this library carries by its hash.
     pub fn new(class: Class, params: &str, client_model: &[u8], secret: &Secret) -> Result<EncoderKeys, Error> {
         EncoderKeys::on(class, Chain::pinned(params).map_err(Error::Unusable)?, &ModelFile::any(client_model)?, secret)
@@ -89,9 +91,9 @@ impl EncoderKeys {
     /// The same for a chain already read.
     pub(crate) fn on(class: Class, chain: Chain, client_model: &ModelFile, secret: &Secret) -> Result<EncoderKeys, Error> {
         // An encoder's texts are sealed and opened under the key of an encoder's class and
-        // no other: `vectors`, or `embeddings` for a model whose vectors leave the device.
+        // no other: `spans`, or `embeddings` for a model whose vectors leave the device.
         if class != Class::Embeddings {
-            Class::Vectors.only(class, "a text's vector")?;
+            Class::Spans.only(class, "a text's vector")?;
         }
         let model = client_model.encoder()?;
         if chain.slots != SLOTS || chain.fresh.is_none() {
@@ -276,6 +278,12 @@ impl VectorTask {
         let sealed = keys.seal(&self.windows[self.sent..self.sent + count])?;
         self.sent += count;
         Ok(Some((sealed, count)))
+    }
+
+    /// How many of the windows are answered, and how many will be with the request handed out
+    /// last.
+    pub(crate) fn out(&self) -> (usize, usize) {
+        (self.vectors.len(), self.sent)
     }
 
     /// What is on its way, for the log: the windows of the request handed out last, by

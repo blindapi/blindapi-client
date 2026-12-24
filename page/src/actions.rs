@@ -11,6 +11,7 @@
 use std::sync::OnceLock;
 
 use regex::Regex;
+use zeroize::Zeroize;
 
 use crate::py;
 use crate::snapshot::Page;
@@ -155,20 +156,45 @@ pub fn reply(page: &Page, labels: &[&str], vault: &Vault) -> String {
     lines.join("\n")
 }
 
-/// One call to the browser (Playwright MCP's tools), with the browser's own reference and
-/// the real value in it. It is made on the device and goes nowhere else; its `Debug`
-/// output leaves the value out.
+/// The function that carries out a [`BrowserCall::Type`]: the browser runs it on the control that was
+/// looked at, by the handle that the look has, with the text as its second argument. It puts the text
+/// into that control and nowhere else, in place of what is there, and answers `written`. Any other
+/// answer means that the text is not in, and goes through the client's `browser::trouble` as an error
+/// of the driver's does.
+///
+/// **A driver types nothing by the keyboard** (Playwright's `fill` does, and Playwright MCP's
+/// `browser_type`): that goes to wherever the focus is by then, and a frame of another site can take
+/// the focus by itself. A driver with a way of its own binds the text to the element like this one;
+/// one that cannot does not type.
+pub const WRITE: &str = include_str!("write.js");
+
+/// One call to the browser (in the words of Playwright MCP's tools), with the browser's own reference
+/// and the real value in it. It is made on the device and goes nowhere else; its `Debug`
+/// output leaves the value out. The control is the one that was looked at, by a handle on it.
 #[derive(Clone, PartialEq, Eq)]
 pub enum BrowserCall {
+    /// Putting a text into a field: with [`WRITE`].
     Type { target: String, text: String },
     Select { target: String, value: String },
     Click { target: String },
+    /// Typing a secret that a person is asked for: the vault has none, and the text is handed in
+    /// just before it is typed ([`Vault::hand_in`]).
+    Ask { target: String, key: String },
+}
+
+impl Drop for BrowserCall {
+    fn drop(&mut self) {
+        match self {
+            BrowserCall::Type { text: value, .. } | BrowserCall::Select { value, .. } => value.zeroize(),
+            BrowserCall::Click { .. } | BrowserCall::Ask { .. } => {}
+        }
+    }
 }
 
 impl BrowserCall {
     pub fn tool(&self) -> &'static str {
         match self {
-            BrowserCall::Type { .. } => "browser_type",
+            BrowserCall::Type { .. } | BrowserCall::Ask { .. } => "browser_type",
             BrowserCall::Select { .. } => "browser_select_option",
             BrowserCall::Click { .. } => "browser_click",
         }
@@ -182,7 +208,8 @@ impl BrowserCall {
             BrowserCall::Select { target, value } => {
                 serde_json::json!({"target": target, "values": [value]})
             }
-            BrowserCall::Click { target } => serde_json::json!({"target": target}),
+            // (The text that is still to come is not in it.)
+            BrowserCall::Click { target } | BrowserCall::Ask { target, .. } => serde_json::json!({"target": target}),
         }
     }
 
@@ -192,6 +219,8 @@ impl BrowserCall {
     pub fn of(action: &Action, page: &Page, vault: &Vault) -> Option<BrowserCall> {
         let target = page.target(&action.control)?.to_string();
         match action.verb.as_str() {
+            // (Asked for again on each page, whatever is held of the page before.)
+            "fill" if action.key().is_some_and(|key| vault.asked().iter().any(|asked| asked == key)) => Some(BrowserCall::Ask { target, key: action.key()?.to_string() }),
             "fill" => Some(BrowserCall::Type {
                 target,
                 text: vault.resolve(&action.value)?,
@@ -211,7 +240,8 @@ impl std::fmt::Debug for BrowserCall {
         let target = match self {
             BrowserCall::Type { target, .. }
             | BrowserCall::Select { target, .. }
-            | BrowserCall::Click { target } => target,
+            | BrowserCall::Click { target }
+            | BrowserCall::Ask { target, .. } => target,
         };
         write!(f, "{}({target})", self.tool())
     }

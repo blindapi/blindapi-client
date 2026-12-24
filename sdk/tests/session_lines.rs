@@ -1,7 +1,7 @@
 //! What a session's wait looks like in a log: every line of its news is a record of its
 //! own, so that a log which puts something before each record (Python's does) puts it before
 //! each line. And what it says of the wait after a change of key, which is not a machine's
-//! start where the machine is there.
+//! start where the machine is there. And no line twice in a row.
 
 mod support;
 
@@ -44,7 +44,28 @@ fn each_line_of_a_sessions_news_is_a_record_of_its_own() {
     // The news that a machine is started says what the wait is, on lines of its own.
     assert!(told.iter().any(|news| news.lines().count() > 1), "{told:?}");
     let lines: Vec<String> = told.iter().flat_map(|news| news.lines()).map(str::to_string).collect();
-    assert_eq!(*KEPT.0.lock().unwrap(), lines);
+    assert_eq!(std::mem::take(&mut *KEPT.0.lock().unwrap()), lines);
+    drop(device);
+
+    // News that reads as the last did: whoever asked to be told hears each, and the log has a line
+    // where the words change.
+    let bench = Bench::new();
+    let mut memory = Memory::new();
+    let device = bench.device(&mut memory);
+    let news = [15, 15, 15, 40, 45, 10, 10];
+    let at = std::cell::Cell::new(0);
+    *bench.fake.state.borrow_mut().rewrite.borrow_mut() = Some(Box::new(move |body| {
+        if body.get("estimate").is_some() && body.get("revision").is_some() {
+            let now = at.replace(at.get() + 1);
+            let state = if now < news.len() { "a_step_of_its_own" } else { "ready" };
+            body.as_object_mut().unwrap().extend(serde_json::json!({"state": state, "revision": now + 1, "estimate": news.get(now)}).as_object().unwrap().clone());
+        }
+    }));
+    let mut told = 0;
+    device.session(|_| told += 1).unwrap();
+    assert_eq!(told, 8);
+    let step = "getting your session ready";
+    assert_eq!(std::mem::take(&mut *KEPT.0.lock().unwrap()), [format!("{step}, about 15 s to go"), format!("{step}, slower than usual"), format!("{step}, about 10 s to go"), "ready".into()]);
     drop(device);
 
     // Another program changes the key. The next request finds its session ended, and waits for

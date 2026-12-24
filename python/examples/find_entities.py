@@ -1,9 +1,5 @@
-import logging
 
 from blindapi import BlindAPI
-
-# Show what the client is doing as it works. Without this line the library logs nothing.
-logging.basicConfig(level=logging.INFO)
 
 text = "Zoë Müller-Lüdenscheidt moved from Zürich to São Paulo to work for Embraer."
 

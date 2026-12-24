@@ -67,10 +67,17 @@
   const type = typeof el.type === 'string' ? el.type.toLowerCase() : '';
   const box = tag === 'input' && (type === 'checkbox' || type === 'radio');
   const labels = el.labels ? Array.from(el.labels) : [];
+  // The windows from the control's own up to the page's, whose own is the one name that a page
+  // cannot give to another. (A `parent` can be anything, itself too.)
+  const around = [window];
+  while (around[around.length - 1] !== window.top) {
+    if (around.length > 100) return null;
+    around.push(around[around.length - 1].parent);
+  }
   const why = (() => {
     // A frame hides whatever its own element hides, and a frame of another site cannot be
     // looked at from inside it.
-    for (let w = window; w !== w.top; w = w.parent) {
+    for (const w of around.slice(0, -1)) {
       let frame = null;
       try { frame = w.frameElement; } catch (e) { frame = null; }
       if (!frame) return 'in a frame of another site';
@@ -109,9 +116,10 @@
   // '#1' is the page's second form, '0/2#0' the first form of the third frame inside the
   // page's first frame.
   const frames = [];
-  for (let w = window; w !== w.top; w = w.parent) {
+  for (let n = 0; n + 1 < around.length; n++) {
     let index = -1;
-    for (let i = 0; i < w.parent.frames.length; i++) if (w.parent.frames[i] === w) index = i;
+    const beside = around[n + 1].frames;
+    for (let i = 0; i < Math.min(beside.length, 10000); i++) if (beside[i] === around[n]) index = i;
     frames.unshift(index);
   }
   const form = el.form || null;

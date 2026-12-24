@@ -5,8 +5,7 @@
 //! device and uploaded, some minutes for hundreds of megabytes. Every request after it
 //! takes seconds. Someone watching a first run cannot know that unless the lines they are
 //! watching say so; [`SetUpLines`] says it in the first line of an upload, keeps it in
-//! sight while the megabytes go up, and says when it is over and that the device renews its
-//! key by itself from then on. (The wait for a machine at the start of a session has its own sentence:
+//! sight while the megabytes go up, and says when it is over and when keys are sent again. (The wait for a machine at the start of a session has its own sentence:
 //! [`crate::wire::Session::cold_start`].)
 
 use crate::device::Progress;
@@ -15,6 +14,11 @@ use crate::device::Progress;
 /// renewal's), once it has ended its session: it stays for them, and may be stopped.
 pub fn still_sending() -> &'static str {
     "The session has ended. This device's keys are still uploading, and the program ends when they're done. Ctrl-C ends it now, and the next run carries on from there."
+}
+
+/// The same for a program that ends at once and cannot stay for them.
+pub fn cut_short() -> &'static str {
+    "This device's keys were still uploading when the program ended. What has arrived stays, and the next run carries on from there."
 }
 
 fn megabytes(bytes: u64) -> String {
@@ -71,7 +75,7 @@ impl SetUpLines {
                 }
                 format!("one-time set-up: sent {} of {}", megabytes(*sent), megabytes(*of))
             }
-            Progress::Ready if self.sent => "One-time set-up finished: this device is ready. From now on it renews its key by itself.".to_string(),
+            Progress::Ready if self.sent => "Set-up finished: this device is ready. If it isn't used for a long time, the service deletes its keys, and the next request sends new ones by itself.".to_string(),
             Progress::Ready => "this device is ready (it was set up earlier)".to_string(),
             Progress::AtOnce(why) => format!("sending every key in one upload: {why}"),
             Progress::Rest { sent: 0, of } => {
@@ -131,7 +135,7 @@ mod tests {
         assert_eq!(upload.len(), 3, "{said:?}");
         assert!(upload.iter().all(|line| line.starts_with("one-time set-up: sent")));
         let ready = said.iter().find(|line| line.contains("this device is ready")).unwrap();
-        assert!(ready.starts_with("One-time set-up finished") && ready.contains("renews its key by itself"), "{ready}");
+        assert!(ready.starts_with("Set-up finished") && ready.contains("the next request sends new ones by itself"), "{ready}");
         let rest = said.iter().find(|line| line.contains("1560.0 MB)")).unwrap();
         assert!(rest.contains("the last part of the one-time set-up") && rest.contains("You can send requests meanwhile"), "{rest}");
         assert!(said.last().unwrap().starts_with("One-time set-up complete"));

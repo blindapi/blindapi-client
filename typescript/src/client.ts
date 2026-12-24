@@ -11,7 +11,7 @@ import { Heron } from './heron.js';
 import { Log } from './log.js';
 import type { LogLevel, Logger } from './log.js';
 import { Devices } from './native.js';
-import type { LendWorkers, LoadWasm } from './native.js';
+import type { LendWorkers, LoadWasm, Shown, Shows } from './native.js';
 import { Scribe } from './scribe.js';
 import { Sessions } from './sessions.js';
 import type { Session, Surroundings } from './sessions.js';
@@ -118,10 +118,10 @@ export interface ClientOptions {
    * `device.setUp`'s `onProgress` does (`onSetUp: (progress) => console.log(describeProgress(progress))`). */
   onSetUp?: (progress: SetupProgress) => void;
   /** Hears of every change of a session a request opens for itself, such as waiting for a
-   * machine (`onSession: (session) => console.log(session.describe())`). */
+   * machine, and every half minute or so of the time that is left (`onSession: (session) => console.log(session.describe())`). */
   onSession?: (session: Session) => void;
   /** Where the client says what it is doing: `console`, or any logger with `debug`, `info`,
-   * `warn` and `error`. Without one it says nothing. */
+   * `warn` and `error`. Without one it logs nothing. */
   logger?: Logger;
   /** The least a line must be to go to `logger`: `info` (the default) is the stages of a
    * first run and of a session, `debug` adds every request with its status and time, `warn`
@@ -141,8 +141,11 @@ export interface Surrounds {
    * web workers. They are handed the secret key. */
   workers?: LendWorkers;
   /** Told of every upload of keys that goes on beside the client's work, and of what says a
-   * line for it once the program's sessions have ended (the library's own sentence). */
-  uploading?: (upload: Promise<unknown>, say: () => void) => void;
+   * line for it (the library's own sentences): `say` once the program's sessions have ended,
+   * and `cutShort`, which waits for nothing, where the program ends before the upload does. */
+  uploading?: (upload: Promise<unknown>, say: () => void, cutShort: () => void) => void;
+  /** The display of how far things are, where a person watches. */
+  shows?: Shows;
 }
 
 /** The model whose device makes the account's own calls, which are no model's. */
@@ -152,10 +155,10 @@ const ACCOUNT = 'scribe';
  * The client with nothing decided about where it runs: `node.ts` and `browser.ts` do that.
  *
  * Nothing has to be set up by hand: the first request to a model sets this device up for it
- * (its keys are made here and sent once). The client writes nothing by itself: give it a
- * `logger` (`console` fits) and it says what a first request waits for, in the library's
- * own sentences (a one-time set-up of this device, a machine being started for a session),
- * or hear the same through `onSetUp` and `onSession`.
+ * (its keys are made here and sent once). At a terminal, a Node program shows what a call waits
+ * for while it runs (a one-time set-up of this device, a machine being started for a session).
+ * A program that keeps a log gives the client a `logger` (`console` fits), which gets the same in
+ * lines, or hears it through `onSetUp` and `onSession`.
  *
  * Some jobs are offered as two models, the fast one beside the accurate one:
  * `client.tacet.fast`, `client.heron.fast` and `client.cascade.fast` have the calls of the
@@ -188,15 +191,23 @@ export class Client {
     this.#surrounds = surrounds;
     const send = options.fetch ?? globalThis.fetch.bind(globalThis);
     const log = new Log(options.logger, options.logLevel);
-    this.#devices = new Devices(this.baseUrl, options.store, load, send, options.token, options.keysAtOnce ?? false, log, surrounds.workers);
+    this.#devices = new Devices(this.baseUrl, options.store, load, send, options.token, options.keysAtOnce ?? false, log, surrounds.workers, surrounds.shows);
     const { uploading } = surrounds;
+    const cutShort = () => this.#devices.cutShort();
     // The module is there by the time any keys are sent.
-    const stillSending = async () => log.say('info', 'blindapi.session', (await this.#devices.wasm()).stillSending());
-    this.device = new Device(this.#devices, options.onSetUp, uploading && ((upload) => uploading(upload, () => void stillSending())));
+    const stillSending = async (upload: Promise<unknown>) => {
+      log.say('info', 'blindapi.session', (await this.#devices.wasm()).stillSending());
+      const live = await this.#devices.live();
+      if (!live) return;
+      live.shown.staying();
+      await live.during(() => upload);
+    };
+    this.device = new Device(this.#devices, options.onSetUp, uploading && ((upload) => uploading(upload, () => void stillSending(upload), cutShort)));
     this.sessions = new Sessions(this.#devices);
     const around: Surroundings = {
       devices: this.#devices,
-      firstRun: (model, again) => this.device.firstRun(model, again),
+      firstRun: (model) => this.device.firstRun(model),
+      mended: (model, code) => this.device.mended(model, code),
       onSession: options.onSession,
       answered: (model) => this.device.answered(model),
       opened: async (session, model) => {
@@ -257,8 +268,8 @@ export class Client {
    * The service gives an address and a short code. `onOffer` is called with them
    * (`offer.addressWithCode` or `offer.address` is the page to open, on this computer or
    * any other; `offer.code` is the code the page shows too, to check before allowing).
-   * Without it, in Node, they are written on standard error (`describeOffer`'s line), as a
-   * prompt and never as a log line; in a page `onOffer` is needed. Then this waits while
+   * Without it, in Node, they are in the display at a terminal, or else written on standard
+   * error (`describeOffer`'s line), as a prompt and never as a log line; in a page `onOffer` is needed. Then this waits while
    * you sign in on that page and allow the sign-in there, for as long as the code works.
    *
    * `name` is what the page calls this device. With `keep` (the default) the sign-in is
@@ -268,6 +279,16 @@ export class Client {
    * `sign_in_refused`).
    */
   async signIn(options: { onOffer?: (offer: SignInOffer) => void; name?: string; keep?: boolean } = {}): Promise<SignedIn> {
+    const live = options.onOffer ? undefined : await this.#devices.live();
+    if (live) {
+      return live.during(async () => {
+        const offer = await this.#beginSignIn(options.name, 'running');
+        // The library's display has the address and the code, for as long as they are waited
+        // for. Where it has no room for them they are written as they are without it.
+        if (!live.now()) this.#surrounds.showOffer?.(offer);
+        return this.#finishSignIn(offer, options, 'running');
+      });
+    }
     const show = options.onOffer ?? this.#surrounds.showOffer;
     if (!show) throw new UnusableError('give signIn an onOffer: it is what shows the address and the code to the person');
     const offer = await this.beginSignIn({ name: options.name });
@@ -277,21 +298,29 @@ export class Client {
 
   /** The first half of `signIn`, for a program that shows the address and the code its own
    * way: what to show. Nothing is signed in until `finishSignIn`. */
-  async beginSignIn(options: { name?: string } = {}): Promise<SignInOffer> {
-    const name = options.name ?? this.#surrounds.deviceName;
-    return new SignInOffer(await this.#devices.run(ACCOUNT, (device) => device.beginSignIn(name), 'sign-in'));
+  beginSignIn(options: { name?: string } = {}): Promise<SignInOffer> {
+    return this.#beginSignIn(options.name, 'nowhere');
+  }
+
+  async #beginSignIn(name = this.#surrounds.deviceName, shown: Shown): Promise<SignInOffer> {
+    return new SignInOffer(await this.#devices.run(ACCOUNT, (device) => device.beginSignIn(name), 'sign-in', shown));
   }
 
   /** The second half: wait until the sign-in was allowed in a browser. `onWait` hears,
    * every few seconds, how many seconds the code still works for; what it throws ends the
    * wait. */
-  async finishSignIn(offer: SignInOffer, options: { onWait?: (secondsLeft: number) => void; keep?: boolean } = {}): Promise<SignedIn> {
+  finishSignIn(offer: SignInOffer, options: { onWait?: (secondsLeft: number) => void; keep?: boolean } = {}): Promise<SignedIn> {
+    return this.#finishSignIn(offer, options, 'nowhere');
+  }
+
+  async #finishSignIn(offer: SignInOffer, options: { onWait?: (secondsLeft: number) => void; keep?: boolean }, shown: Shown): Promise<SignedIn> {
     const devices = this.#devices;
     // On a device of its own: the wait is minutes, and nothing else waits behind it.
     const [account, expiresAt, token] = (await devices.run(
       ACCOUNT,
       async (device) => [...((await device.finishSignIn(SignInOffer.held(offer), options.onWait)) as [string, string]), device.token()],
       'sign-in',
+      shown,
     )) as [string, string, string | undefined];
     if (token === undefined) throw new UnusableError('the sign-in was finished and the device has no token');
     devices.sign(token);

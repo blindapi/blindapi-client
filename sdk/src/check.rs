@@ -14,7 +14,7 @@ use blindapi_page::encoder::EncoderModel;
 use blindapi_page::head::Head;
 use blindapi_page::model::ClientModel;
 
-use crate::class::Class;
+use crate::class::{Class, Work};
 use crate::device::{no_encoder, no_tagger, Core};
 use crate::error::Error;
 use crate::model_files::ModelFile;
@@ -24,10 +24,10 @@ use crate::transport::AsyncTransport;
 use crate::vectors::{Label, Teaching, VectorTask};
 
 impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
-    /// The client model's file as the set-up kept it, and the class of its model.
-    async fn model_file(&self) -> Result<(Class, ModelFile), Error> {
+    /// The client model's file as the set-up kept it, and the class and the work of its model.
+    async fn model_file(&self) -> Result<(Class, Work, ModelFile), Error> {
         let kept = self.kept_release().await?;
-        Ok((kept.class()?, ModelFile::of(&kept.name, self.kept(&self.kept_as(store::CLIENT_MODEL)).await?)?))
+        Ok((kept.class()?, kept.work()?, ModelFile::of(&kept.name, self.kept(&self.kept_as(store::CLIENT_MODEL)).await?)?))
     }
 
     /// `work` with this device's encoder: the one held ready, or one read from its file
@@ -39,7 +39,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 work(&keys.model, keys.class())
             }
             Err(Error::KeyRetired(_)) => match self.model_file().await? {
-                (class @ (Class::Vectors | Class::Embeddings), file) => work(&file.encoder()?, class),
+                (class, does, file) if does.by_encoder() => work(&file.encoder()?, class),
                 _ => Err(no_encoder()),
             },
             Err(other) => Err(other),
@@ -52,8 +52,8 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         match self.load().await {
             Ok(()) => check(&self.loaded.as_ref().expect("just loaded").tagger()?.model),
             Err(Error::KeyRetired(_)) => match self.model_file().await? {
-                (Class::Vectors | Class::Embeddings, _) => Err(no_tagger()),
-                (_, file) => check(&file.tagger()?),
+                (_, does, _) if does.by_encoder() => Err(no_tagger()),
+                (_, _, file) => check(&file.tagger()?),
             },
             Err(other) => Err(other),
         }
@@ -63,7 +63,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     pub async fn check_teach(&mut self, name: &str, labels: &[Label]) -> Result<(), Error> {
         self.head_kept_as(name)?;
         self.with_encoder(|model, class| {
-            Class::Vectors.only(class, "a text's label")?;
+            Class::Spans.only(class, "a text's label")?;
             Teaching::new(model, labels).map(|_| ())
         })
         .await
@@ -82,7 +82,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let untaught = || Error::NotSetUp(format!("no labels were taught as `{name}`; teach them first"));
         let never_taught = head.is_none();
         let found = self.with_encoder(|model, class| {
-            Class::Vectors.only(class, "a text's label")?;
+            Class::Spans.only(class, "a text's label")?;
             let head = head.ok_or_else(untaught)?;
             if head.encoder != model.name {
                 return Err(Error::NotSetUp(format!(

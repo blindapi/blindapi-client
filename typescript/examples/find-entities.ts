@@ -2,9 +2,8 @@ import { BlindAPI } from 'blindapi';
 
 const text = "Zoë Müller-Lüdenscheidt moved from Zürich to São Paulo to work for Embraer.";
 
-// The logger shows what the client is doing as it works. Without one it says nothing.
 // This device is signed in already: client.signIn(), or the blindapi command's sign-in.
-const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
+const client = new BlindAPI({ baseUrl: 'https://api.example' });
 // The text is encrypted on this device before it is sent, and the replies are opened here.
 const found = await client.heron.find(text);
 // Done: end the session. An open session keeps a machine running.

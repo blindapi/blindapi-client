@@ -23,13 +23,13 @@ test('the packed package installs as the README says and works from there', (t) 
   assert.ok(!fs.readFileSync(path.join(PACKAGE, 'wasm/blindapi_wasm.js'), 'utf8').includes('allowMadeUpChain'), 'the module for tests was packed');
   // What the module has is a list, held here: the library's own calls (`Device`), a task on
   // a page as those take it (`Form`), what a sign-in shows, the probe a page is looked at
-  // with, the logger, and the one function a page's web worker calls (`makePart`: a part of
+  // with, the logger, the display at a terminal (`Display`), and the one function a page's web worker calls (`makePart`: a part of
   // the device's keys, from an order only the library writes). The library's pieces one at a time (keys, sealers, a page's
   // bytes, the counts under a key) are in the module for tests alone, in neither this
   // one's code nor its types, so no path into an installed package reaches one.
   const types = fs.readFileSync(path.join(PACKAGE, 'wasm/blindapi_wasm.d.ts'), 'utf8');
   const exported = [...types.matchAll(/^export (?:default )?(?:class|function) (\w+)/gm)].map((found) => found[1]!).sort();
-  assert.deepEqual(exported, ['Device', 'Form', 'SignInOffer', '__wbg_init', 'initSync', 'makePart', 'probe', 'setLogger', 'stillSending', 'testOnly']);
+  assert.deepEqual(exported, ['Device', 'Display', 'Form', 'SignInOffer', '__wbg_init', 'cutShort', 'initSync', 'makePart', 'probe', 'setLogger', 'showsByItself', 'stillSending', 'testOnly', 'trouble', 'write']);
   const shipped = fs.readFileSync(path.join(PACKAGE, 'wasm/blindapi_wasm.js'), 'utf8');
   for (const absent of ['Sealer', 'finishOnASavedSnapshotWithNoLookAtThePage', 'sealer_', 'keys_new', 'countPage', 'freshSecret']) {
     assert.ok(!shipped.includes(absent), `the module has ${absent}`);

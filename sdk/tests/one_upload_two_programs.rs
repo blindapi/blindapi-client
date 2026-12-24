@@ -6,39 +6,14 @@
 
 mod support;
 
-use std::cell::{Cell, RefCell};
-
 use blindapi::rotation::renew_from;
-use blindapi::transport::{Request, Response, Transport};
+use blindapi::transport::Transport;
 use blindapi::{Class, Device, Error, Renewed, Retired, Session, Stop, Store, Tally, Task, PAGE_BUDGET};
 use serde_json::Value;
 use support::bench::{answerer, Bench};
 use support::fake::{self, Fake};
-use support::shared::{program, Shared};
+use support::shared::{program, Before, Shared};
 use support::{count_name, form, looked, pages, secret_name, text, vault};
-
-/// The service, reached by a program beside which another does its work just before the
-/// request with this number, counted from 0.
-struct Before<'a> {
-    fake: &'a Fake,
-    left: Cell<usize>,
-    meanwhile: RefCell<Option<Box<dyn FnOnce() + 'a>>>,
-}
-
-impl Transport for &Before<'_> {
-    fn send(&self, request: Request) -> Result<Response, String> {
-        match self.left.get() {
-            0 => {
-                let meanwhile = self.meanwhile.borrow_mut().take();
-                if let Some(work) = meanwhile {
-                    work();
-                }
-            }
-            left => self.left.set(left - 1),
-        }
-        self.fake.send(request)
-    }
-}
 
 /// What both programs are doing.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,7 +68,7 @@ fn finished_before(work: Work, before: usize) -> Option<()> {
     if work != Work::SetUp {
         program(fake, &shared, None).set_up(|_| {}).unwrap();
     }
-    let transport = Before { fake, left: Cell::new(usize::MAX), meanwhile: RefCell::new(None) };
+    let transport = Before::new(fake);
     let mut slow = Device::new(fake::BASE, &transport, shared.clone()).unwrap();
     slow.sign(blindapi::Token::new(fake::TOKEN));
     let session = (work == Work::Request).then(|| slow.session(|_| {}).unwrap());
@@ -116,7 +91,7 @@ fn finished_before(work: Work, before: usize) -> Option<()> {
     let mark = fake.log().len();
 
     let (other, first) = (shared.clone(), bench.params.clone());
-    *transport.meanwhile.borrow_mut() = Some(Box::new(move || {
+    transport.request(before, move || {
         do_it(&mut program(fake, &other, None)).unwrap();
         if work == Work::RenewalTwice {
             let name = count_name(&other, &first);
@@ -124,14 +99,13 @@ fn finished_before(work: Work, before: usize) -> Option<()> {
             other.clone().put(&name, &Tally { pages: renew_from(Class::Actions), ..count }.to_bytes()).unwrap();
             do_it(&mut program(fake, &other, None)).unwrap();
         }
-    }));
-    transport.left.set(before);
+    });
     let ended = match (work, &session) {
         (Work::SetUp, _) => slow.set_up(|_| {}),
         (Work::Request, Some(session)) => page(&bench, &mut slow, session).map(|stopped| assert_eq!(stopped, None)),
         _ => slow.renew(true, |_| {}).map(|_| ()),
     };
-    if transport.meanwhile.borrow().is_some() {
+    if transport.never_got_there() {
         assert_eq!(ended, Ok(()));
         return None;
     }

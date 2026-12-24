@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable, Literal, Optional, Sequence, Union
 
 from blindapi import _native
+from blindapi._display import Display, shown
 from blindapi._native import Session, SignInOffer
 from blindapi.errors import (
     BlindAPIError,
@@ -95,8 +96,9 @@ class RestUpload:
 
     ``outcome`` is ``None`` while it runs, then one of ``arrived``, ``not_needed``,
     ``gone`` (the account's keys are no longer this device's), ``refused`` (the service
-    could not use the rest twice; ``device.send_rest(again=True)`` tries once more), ``taken`` or ``stopped``. ``error`` is what stopped it
-    otherwise: a connection lost, say.
+    could not use the rest twice, or it did not get there however often it was sent;
+    ``device.send_rest(again=True)`` tries once more), ``taken`` or ``stopped``. ``error`` is
+    what stopped it otherwise: a connection lost, say.
     """
 
     #: What comes first when the models' outcomes differ.
@@ -110,7 +112,9 @@ class RestUpload:
         named: bool = True,
         renew: bool = False,
         ends_session: bool = True,
+        display: Optional[Display] = None,
     ):
+        self._display = display or Display()
         self._natives = list(natives)
         #: Whether the client's session is ended with the program (``end_session_at_exit``).
         self._ends_session = ends_session
@@ -243,7 +247,8 @@ def _end_at_exit() -> None:
         if len(ended) == len(open_) and any(upload._ends_session for upload in sending):
             session_log.info(_native.still_sending())
         for upload in sending:
-            upload._thread.join()
+            with upload._display.staying():
+                upload._thread.join()
     except KeyboardInterrupt:
         for upload in sending:
             upload.stop(timeout=0)
@@ -255,7 +260,7 @@ class Device:
     The secret key is made here, kept in the client's ``home`` folder (which only its owner
     can read) and never leaves it. The service gets evaluation keys, which let it compute
     on what this device encrypts and decrypt none of it. A device has a secret key for
-    each kind of work (filling in forms, finding things in a text, sorting texts); models
+    each kind of work (filling in forms, reading texts); models
     that do the same kind of work share it.
     """
 
@@ -265,9 +270,11 @@ class Device:
         home: Path,
         on_set_up: Optional[Callable[[SetupProgress], None]] = None,
         ends_session: bool = True,
+        display: Optional[Display] = None,
     ):
         self._models = models
         self._ends_session = ends_session
+        self._display = display or Display()
         self.home = home
         #: The rest of the keys on its way, once ``set_up`` or ``send_rest`` started it.
         self.rest: Optional[RestUpload] = None
@@ -282,22 +289,22 @@ class Device:
         #: The models whose unfinished second upload was looked for in this program.
         self._looked_for_rest: set[str] = set()
 
-    def _first_run(self, model: str, again: bool = False) -> None:
+    def _told(self, on_progress: Optional[Callable[[SetupProgress], None]]):
+        return self._display.heard_by(_tell(on_progress))
+
+    def _first_run(self, model: str) -> None:
         """What a model's first request does on a device that was never set up for it: the
         set-up, for that model alone, with the client's ``on_set_up`` hearing its progress.
         Nothing when the device is set up. A key that was retired is renewed here, before
         a session is asked for, so that no machine is started with keys that are used for
-        nothing more. ``again`` runs the set-up on a device that was set up: the service
-        has moved the model on since."""
+        nothing more."""
         native = self._models[model]
         with self._first_run_lock:
             try:
                 native.release()
-                if again:
-                    self.set_up(self._on_set_up, models=[model], _watch_rest=False, _by_itself=True)
                 return
             except KeyRetiredError:
-                native.renew(_tell(self._on_set_up), True)
+                native.renew(self._told(self._on_set_up), True)
                 self._beside([native], self._on_set_up)
                 return
             except NotSetUpError:
@@ -310,6 +317,18 @@ class Device:
             # stage is logged by the library itself (``blindapi.setup``).
             self.set_up(self._on_set_up, models=[model], _watch_rest=False)
 
+    def _mended(self, model: str, code: str) -> bool:
+        """A session was refused with ``code``. Whether to ask for it once more: where the
+        service no longer has this device's keys, or only ones for an earlier release, new ones
+        are made and sent first. The library says what is to be done, and how often a device
+        does it by itself."""
+        # One at a time: a second thread that was refused finds the keys sent.
+        with self._first_run_lock:
+            todo = self._models[model].mend(code)
+            if todo == "send_keys":
+                self.set_up(self._on_set_up, models=[model], _watch_rest=False, _by_itself=True)
+            return todo != "not"
+
     def _beside(
         self,
         natives: Sequence[_native.Device],
@@ -318,7 +337,8 @@ class Device:
     ) -> None:
         """Start what goes up beside the device's work, if nothing is on its way already."""
         if self.rest is None or self.rest.done:
-            self.rest = RestUpload(natives, None if tell is None else _quietly(tell), False, renew=renew, ends_session=self._ends_session)
+            told = self._display.heard_by(tell)
+            self.rest = RestUpload(natives, None if told is None else _quietly(told), False, renew=renew, ends_session=self._ends_session, display=self._display)
 
     def _answered(self, model: str) -> None:
         """After every request that was answered: if the key it went under has been used for
@@ -379,6 +399,7 @@ class Device:
         nothing."""
         return self._models[self._of(model)].renewal_due()
 
+    @shown
     def renew(
         self,
         on_progress: Optional[Callable[[SetupProgress], None]] = None,
@@ -397,7 +418,7 @@ class Device:
         if self.rest is not None and not self.rest.done:
             self.rest.wait()
         native = self._models[self._of(model)]
-        renewed = native.renew(_tell(on_progress), at_once)
+        renewed = native.renew(self._told(on_progress), at_once)
         if renewed:
             self._beside([native], on_progress)
         return renewed
@@ -408,6 +429,7 @@ class Device:
             raise UnusableError(f"this version of the library knows no model called {model}")
         return model
 
+    @shown
     def set_up(
         self,
         on_progress: Optional[Callable[[SetupProgress], None]] = None,
@@ -443,7 +465,7 @@ class Device:
         too, and ``rest="later"`` leaves it for ``send_rest``: it is put off, in every
         program that uses this folder, until that is called.
         """
-        tell = _tell(on_progress)
+        tell = self._told(on_progress)
         # Before anything is asked, made or kept: keys are for an account.
         if self._models[Scribe.model].token() is None:
             raise NotSignedInError("not signed in")
@@ -470,6 +492,7 @@ class Device:
             if rest == "wait":
                 upload.wait()
 
+    @shown
     def send_rest(
         self,
         on_progress: Optional[Callable[[SetupProgress], None]] = None,
@@ -481,7 +504,7 @@ class Device:
 
         ``set_up`` does this by itself; this is for a device set up with ``rest="later"``,
         for carrying on after a connection was lost, and with ``again=True`` for trying
-        once more after the service could not use the rest twice. It waits for the upload
+        once more after it came out as ``refused``. It waits for the upload
         unless ``wait=False``. What has arrived is never sent again.
         """
         if self.rest is not None and not self.rest.done:
@@ -490,7 +513,8 @@ class Device:
             self.rest.wait()
         models = self._set_up or list(self._models)
         natives = [self._models[model] for model in models]
-        self.rest = RestUpload(natives, on_progress, again, named=bool(self._set_up), ends_session=self._ends_session)
+        told = self._display.heard_by(on_progress)
+        self.rest = RestUpload(natives, told, again, named=bool(self._set_up), ends_session=self._ends_session, display=self._display)
         if wait:
             self.rest.wait()
         return self.rest
@@ -578,8 +602,8 @@ class BlindAPI:
     is also ended when the program exits unless ``end_session_at_exit`` is false.
 
     Then a namespace a model, such as ``client.tacet``. Nothing has to be set up by hand:
-    the first request to a model sets this device up for it (its keys are made here and
-    sent once), and ``on_set_up`` hears of each stage of that, as ``device.set_up``'s
+    the first request to a model sets this device up for it (its keys are made here
+    and sent), and ``on_set_up`` hears of each stage of that, as ``device.set_up``'s
     ``on_progress`` does (``on_set_up=lambda progress: print(progress.describe())``).
     ``on_session`` hears of every change of a session a request opens for itself, such as
     waiting for a machine (``on_session=lambda session: print(session.describe())``).
@@ -590,13 +614,20 @@ class BlindAPI:
     (``blindapi.request``), ``logging.DEBUG`` every request with its status, sizes and
     time (``blindapi.http``), and ``logging.getLogger("blindapi").setLevel(...)`` sets the
     level for this library alone. No level logs the secret key, the token, the text sent
-    or anything that comes back of it. The one thing the package writes by itself is a
-    sign-in's address and code, on standard error, when ``sign_in`` was given nothing to
-    show them with.
+    or anything that comes back of it. What the package
+    writes by itself is a sign-in's address and code, when ``sign_in`` was given nothing to
+    show them with, and the progress below where it was asked for: on standard error, and in no
+    log.
+
     Some jobs are offered as two models, the fast one beside the accurate one:
     ``client.tacet.fast``, ``client.heron.fast`` and ``client.cascade.fast`` have the calls
     of the namespace they are in. A session is with one model, so end the open one
     (``client.sessions.end()``) before turning to the other.
+
+    With ``progress=True``, or ``BLINDAPI_PROGRESS=1`` where standard error is a terminal, a
+    call that takes a while shows how far it is on standard error, and takes that off the screen before it
+    returns. Without either nothing is shown; ``progress=False`` keeps it off whatever the
+    variable says.
 
     ``keys_at_once`` sends the device's keys in one upload even where the service takes
     them in two (a smaller first one, after which the device is ready).
@@ -613,7 +644,9 @@ class BlindAPI:
         on_set_up: Optional[Callable[[SetupProgress], None]] = None,
         on_session: Optional[Callable[[Session], None]] = None,
         end_session_at_exit: bool = True,
+        progress: Optional[bool] = None,
     ):
+        self._display = Display(progress)
         if isinstance(home, _Home):
             home = os.environ.get("BLINDAPI_HOME") or Path.home() / ".blindapi"
         home = Path(home).expanduser()
@@ -634,14 +667,14 @@ class BlindAPI:
         # A device a model, all on the one folder: the secret key and the keys the service
         # holds are shared, and what a model needs on the device is kept by its name.
         self._models = {
-            model: _native.Device(self.base_url, home, model, transport, keys_at_once)
+            model: _native.Device(self.base_url, home, model, transport, keys_at_once, self._display.native)
             for model in _MODELS
         }
         # What is the account's and no model's goes through any of them.
         self._native = self._models[Scribe.model]
         if token:
             self._sign(token)
-        self.device = Device(self._models, home, on_set_up, end_session_at_exit)
+        self.device = Device(self._models, home, on_set_up, end_session_at_exit, self._display)
         self.sessions = Sessions(self._native, end_session_at_exit)
 
         def opened(session: Session, model: str) -> None:
@@ -663,6 +696,8 @@ class BlindAPI:
                 opened,
                 self.device._answered,
                 model=model,
+                mended=self.device._mended,
+                display=self._display,
             )
             if model is None and f"{kind.model}-fast" in self._models:
                 made.fast = namespace(kind, f"{kind.model}-fast")
@@ -735,15 +770,23 @@ class BlindAPI:
         that was refused on the page, raises ``RefusedError`` (``sign_in_expired``,
         ``sign_in_refused``).
         """
-        offer = self.begin_sign_in(name=name)
-        (on_offer or _show_offer)(offer)
-        return self.finish_sign_in(offer, keep=keep)
+        with self._display.during():
+            offer = self.begin_sign_in(name=name)
+            if on_offer is not None:
+                self._display.native.settle()
+                on_offer(offer)
+            elif not self._display.shows_offers:
+                self._display.native.settle()
+                _show_offer(offer)
+            # (The display shows the address and the code itself.)
+            return self.finish_sign_in(offer, keep=keep)
 
     def begin_sign_in(self, *, name: Optional[str] = None) -> SignInOffer:
         """The first half of ``sign_in``, for a program that shows the address and the
         code its own way: what to show. Nothing is signed in until ``finish_sign_in``."""
         return self._native.begin_sign_in(name or socket.gethostname() or "a Python program")
 
+    @shown
     def finish_sign_in(
         self,
         offer: SignInOffer,

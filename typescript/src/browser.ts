@@ -6,7 +6,8 @@ import { Client } from './client.js';
 import type { ClientOptions } from './client.js';
 import { StoreError } from './errors.js';
 import { keyWorkers } from './key-workers.js';
-import type { Store } from './store.js';
+import { notKept } from './store.js';
+import type { Room, Store } from './store.js';
 import type { Wasm } from './native.js';
 
 export * from './index.js';
@@ -51,6 +52,15 @@ function load(): Promise<Wasm> {
 const open = (name: string) =>
   /(^|-)(params\.txt|first-params\.txt|client-model\.bin|release\.json|upload\.json|rest\.json)$/.test(name) || /^count-[a-z0-9-]+\.json$/.test(name);
 const secret = (name: string) => !open(name);
+
+/** What the browser's storage is called to a person. */
+const PLACE = "this browser's storage for this site";
+
+/** Why a transaction of the database did not go through. */
+function undone(transaction: IDBTransaction): unknown {
+  const kept = notKept(transaction.error, PLACE);
+  return kept instanceof StoreError ? kept : new StoreError(`the browser's storage: ${transaction.error?.name ?? 'failed'}`);
+}
 
 /** A secret as the database holds it: sealed under the database's own key. */
 interface Wrapped {
@@ -102,7 +112,7 @@ export class IndexedDBStore implements Store {
       const transaction = database.transaction(among, mode);
       const request = work(transaction.objectStore(among));
       transaction.oncomplete = () => resolve(request.result);
-      const failed = () => reject(new StoreError(`the browser's storage: ${transaction.error?.name ?? 'failed'}`));
+      const failed = () => reject(undone(transaction));
       transaction.onerror = failed;
       transaction.onabort = failed;
     });
@@ -181,6 +191,13 @@ export class IndexedDBStore implements Store {
     await this.#run('readwrite', (kept) => kept.delete(name));
   }
 
+  /** What the browser itself estimates that this site can still keep. */
+  async room(): Promise<Room | undefined> {
+    const said = await globalThis.navigator?.storage?.estimate?.().catch(() => undefined);
+    if (said?.quota === undefined || said.usage === undefined) return undefined;
+    return { free: Math.max(0, said.quota - said.usage), place: PLACE };
+  }
+
   /**
    * A thing changed in one step: one transaction of the database, during which the browser
    * lets no other tab or worker of this origin read or write the thing.
@@ -227,7 +244,7 @@ export class IndexedDBStore implements Store {
         }
       };
       transaction.oncomplete = () => resolve(written);
-      const failed = () => reject(new StoreError(`the browser's storage: ${transaction.error?.name ?? 'failed'}`));
+      const failed = () => reject(undone(transaction));
       transaction.onerror = failed;
       transaction.onabort = failed;
     });

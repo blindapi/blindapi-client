@@ -7,7 +7,8 @@
 //!
 //! The limits themselves do not move. Whatever stage a renewal is at, and whatever a
 //! server says or withholds, the old key seals nothing past its budget or after its third
-//! failed reply. Everything here is the device's own decision.
+//! failed reply, but for what is left of a shaped task's padding ([`crate::shape`]), no reply
+//! to which is ever opened. Everything here is the device's own decision.
 //!
 //! # The states, and the order of the steps
 //!
@@ -32,12 +33,14 @@
 //!    used for [`RENEW_AFTER`] of its budget, or that it is retired. The count is of what
 //!    was sent, so the first of these tells a server nothing it has not seen; the second
 //!    tells it that a third reply failed, which the limit of three takes as known to it.
-//!    One or two failed replies start nothing. There is one more reason, and it is the only
-//!    one a server can give: the release in service is on a chain of later parameters, of
+//!    One or two failed replies start nothing. There are two more reasons, the only ones
+//!    a server can give. One is that the release in service is on a chain of later parameters, of
 //!    the ones this library carries. The next key is then made on that chain. The library
 //!    has them in an order and a device goes up it only, so a server can cause this once a
-//!    step (`crate::onward`, the module that has the rule). Nothing else a server sends
-//!    starts a renewal, and nothing holds one back.
+//!    step (`crate::onward`, the module that has the rule). The other is that the server no longer
+//!    has the keys made from this one: the key is then retired, a few times a month at most
+//!    ([`crate::gone`]). Nothing else a server sends starts a renewal, and nothing holds one
+//!    back.
 //! 2. **The next key** is drawn from the system's randomness, never made from the old one.
 //!    For a move to a later chain, the step the class goes to is written down before that.
 //! 3. **Its bundle is registered** to stand by,
@@ -136,6 +139,7 @@
 //! failed is about a key that is never used again.
 
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 
 use blindapi_crypto::{Chain, KeyMaker, Secret, Seeds};
 use serde::{Deserialize, Serialize};
@@ -149,10 +153,11 @@ use crate::model_files::ModelFile;
 use crate::newer::stays_with_its_encoder;
 use crate::parts::hex;
 use crate::onward::{moved_on, Onward};
+use crate::shown::News;
 use crate::store::{self, AsyncStore};
-use crate::tally::{self, Tally};
+use crate::tally::{self, Retired, Tally};
 use crate::transport::AsyncTransport;
-use crate::upload::{Job, Upload, SEEDS};
+use crate::upload::{cut, receipts, Job, Upload, SEEDS};
 use crate::words::SetUpLines;
 
 /// The share of a key's page budget after which its renewal begins: three quarters. What
@@ -218,7 +223,7 @@ pub enum Renewed {
 /// Where a renewal stands, as the store keeps it. As secret as a secret key: it holds one,
 /// and the root of its bundle.
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Stage {
+pub(crate) struct Stage {
     /// The parameters the next key is for ([`Chain::secret_id`]), and the old one too unless
     /// `onward` says others.
     parameters: String,
@@ -270,12 +275,24 @@ impl Stage {
     }
 }
 
-const STAGE: &str = "rotation.json";
+pub(crate) const STAGE: &str = "rotation.json";
+
+/// The bundle of the next key in a renewal's note, if there is one.
+pub(crate) fn next_bundle(note: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Option<Stage>>(note).ok().flatten().map(|stage| stage.upload.bundle.clone())
+}
+
+/// A renewal's note with nothing left in it but that bundle: no key, and no root.
+pub(crate) fn only_the_bundle(bundle: &str) -> Vec<u8> {
+    let mut left = Stage::default();
+    left.upload.bundle = bundle.to_string();
+    serde_json::to_vec(&left).expect("plain data")
+}
 
 impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// The release this device is set up for, its class and its file or files, from the
     /// store alone, each held to the library's list again.
-    async fn set_up_as(&self) -> Result<(Kept, Class, Chain, Option<Chain>), Error> {
+    pub(crate) async fn set_up_as(&self) -> Result<(Kept, Class, Chain, Option<Chain>), Error> {
         let kept = self.kept_release().await?;
         let class = kept.class()?;
         let whole = self.kept_chain(store::PARAMS, &kept.params_sha256).await?;
@@ -291,7 +308,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     }
 
     /// The key in use for `class` on `chain`, by its name, and its count.
-    async fn in_use(&self, class: Class, chain: &Chain) -> Result<(String, Tally), Error> {
+    pub(crate) async fn in_use(&self, class: Class, chain: &Chain) -> Result<(String, Tally), Error> {
         let secret = self.secret(class, chain).await?.ok_or_else(|| {
             Error::NotSetUp("the secret key for the release's chain is not there; run the set-up".into())
         })?;
@@ -325,6 +342,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// A key of Amber's is never renewed onto a release with another encoder ([`crate::newer`]):
     /// where the service serves no other any more, that is the error.
     pub async fn renew(&mut self, at_once: bool, pause: impl AsyncFnMut(u64), tell: impl FnMut(Renewal)) -> Result<Renewed, Error> {
+        (self.by_itself, self.asked_for) = (None, false);
         self.renew_onto(false, at_once, pause, tell).await
     }
 
@@ -339,7 +357,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         if !self.api.signed_in() {
             return Err(Error::NotSignedIn);
         }
-        let mut lines = SetUpLines::new();
+        let (mut lines, shown) = (SetUpLines::new(), self.shown.clone());
         let mut tell = move |renewal: Renewal| {
             if let Some(line) = renewal.line(&mut lines) {
                 // Its start and its end, as with the rest of the keys: it mostly runs while
@@ -349,6 +367,13 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                     _ => log::Level::Info,
                 };
                 log::log!(target: logs::SETUP, level, "{line}");
+            }
+            if let Some(shown) = &shown {
+                shown.hear(match &renewal {
+                    Renewal::Switched => News::Renewed,
+                    Renewal::Upload(progress) => News::Renewal(Some(progress.clone())),
+                    Renewal::Due(_) | Renewal::Preparing(_) => News::Renewal(None),
+                });
             }
             tell(renewal)
         };
@@ -402,6 +427,10 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         // release's, is nobody's any more.
         let whole_and_ours = |stage: &Stage| stage.old == old && stage.upload.params_sha256 == chain.id() && stage.upload.seeds == SEEDS;
         let secret = stage.as_ref().filter(|stage| whole_and_ours(stage)).and_then(Stage::key);
+        // What the device's own count wants goes whatever the service says; what the service had it
+        // begin, or lost of it, is bounded ([`crate::gone`]).
+        let service_said = matches!(tally.retired, Some(Retired::KeysDeleted | Retired::KeysExpired | Retired::KeysGone));
+        let free = stage.is_none() && onward.is_none() && !service_said;
         if secret.is_none() {
             self.forget_renewal(class, stage.take().as_ref()).await?;
         }
@@ -412,6 +441,10 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             (None, None, Some(_)) => "carrying on the renewal of this device's key".to_string(),
             (None, None, None) => return Ok(Renewed::NotDue),
         }));
+        // A renewal that has not begun does not where it could not be kept.
+        if stage.is_none() {
+            self.enough_room(0).await?;
+        }
         // Written before the next key is drawn, so that from here on the device does not go
         // back ([`crate::onward`]).
         if onward.is_some() {
@@ -433,7 +466,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let (mut stage, arrived) = match (stage, held) {
             (Some(stage), Some(held)) => {
                 let arrived = match held.state.as_str() {
-                    "uploading" => held.arrived.iter().map(|part| part.number).collect(),
+                    "uploading" => receipts(&held.arrived, stage.upload.parts),
                     _ => (1..=stage.upload.parts).collect(),
                 };
                 (stage, arrived)
@@ -446,7 +479,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                     tell(Renewal::Switched);
                     return Ok(Renewed::Done);
                 }
-                let stage = match (self.register_next(&kept, class, chain, &secret, &old, tally.keys_before + 1, onward).await, &stays) {
+                let stage = match (self.register_next(&kept, class, chain, &secret, &old, tally.keys_before + 1, onward, free).await, &stays) {
                     (Err(Error::Refused(refusal)), Some(what)) if refusal.is("no_such_chain") => return Err(stays_with_its_encoder(what)),
                     (registered, _) => registered?,
                 };
@@ -498,9 +531,9 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         tell: &mut impl FnMut(Renewal),
     ) -> Result<(), Error> {
         let bundle = stage.upload.bundle.clone();
-        let job = Job { bundle: &bundle, size: stage.upload.size, part_size: stage.upload.part_size, parts: stage.upload.parts, chain, first: None };
+        let job = Job { bundle: &bundle, size: stage.upload.size, part_size: stage.upload.part_size, parts: stage.upload.parts, chain, first: None, spare: AtomicU64::new(0) };
         let root = Zeroizing::new(stage.root);
-        self.send_parts(&job, secret, &root, arrived, None, &mut |progress| tell(Renewal::Upload(progress))).await?;
+        self.send_within_bounds(class, &job, secret, &root, arrived, None, &mut |progress| tell(Renewal::Upload(progress))).await?;
         // Standing by, it is completed now, which changes nothing, and the server gets some
         // time to have it ready. Not standing by, completing it is the switch.
         if stage.standby {
@@ -667,7 +700,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         }
     }
 
-    async fn stage(&self, class: Class) -> Result<Option<Stage>, Error> {
+    pub(crate) async fn stage(&self, class: Class) -> Result<Option<Stage>, Error> {
         let noted = self.store.get(&store::of_class(class, STAGE)).await.map_err(Error::Store)?.map(Zeroizing::new);
         Ok(noted.and_then(|text| serde_json::from_slice(&text).ok()))
     }
@@ -714,9 +747,10 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         old: &str,
         keys_before: u32,
         onward: Option<Onward>,
+        free: bool,
     ) -> Result<Stage, Error> {
         if !chain.raw.is_empty() {
-            return Err(Error::Unusable("the release's chain asks for keys that only the server's library makes".into()));
+            return Err(Error::Unusable("the release's chain asks for keys this library doesn't make".into()));
         }
         let root = Seeds::System.draw("the root of the next key bundle");
         let size = {
@@ -726,6 +760,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         if size > kept.limits.bundle_bytes {
             return Err(Error::Unusable(format!("the key bundle would be {size} bytes and the backend takes {}", kept.limits.bundle_bytes)));
         }
+        self.begins_sending(class, free).await?;
         let registered = match self.api.register_standby_of(class.name(), size, chain.id(), &kept.model_name()).ask(&self.transport).await {
             // The account has no bundle of the class (it was deleted there): there is nothing
             // to stand by, and this one is registered as a first one is.
@@ -734,6 +769,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             }
             registered => registered?,
         };
+        let (part_size, parts) = cut(size, registered.part_size, registered.parts)?;
         let key = Zeroizing::new(secret.to_bytes());
         Ok(Stage {
             parameters: chain.secret_id().to_string(),
@@ -747,8 +783,8 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 params_sha256: chain.id().to_string(),
                 bundle: registered.id,
                 size,
-                part_size: registered.part_size.max(1),
-                parts: registered.parts,
+                part_size,
+                parts,
                 done: false,
                 digest: None,
                 seeds: SEEDS,

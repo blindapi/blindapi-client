@@ -1,14 +1,10 @@
 import asyncio
-import logging
 import os
 
 from playwright.async_api import async_playwright
 
 from blindapi import AsyncBlindAPI, Vault
 from blindapi.playwright import AsyncPlaywrightBrowser
-
-# Show what the client is doing as it works. Without this line the library logs nothing.
-logging.basicConfig(level=logging.INFO)
 
 
 async def main() -> None:

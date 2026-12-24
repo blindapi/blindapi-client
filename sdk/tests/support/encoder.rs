@@ -170,7 +170,7 @@ pub struct Bench {
     pub set: &'static str,
     pub model: EncoderModel,
     pub fixture: Value,
-    /// The class of the model in service: `vectors` for Cascade, `embeddings` for Amber.
+    /// The class of the model in service: `spans` for Cascade, `embeddings` for Amber.
     pub class: Class,
 }
 
@@ -183,7 +183,7 @@ impl Bench {
     pub fn with(set: &'static str, file: Vec<u8>) -> Bench {
         let params = chain(4, 1, 2, "");
         let (model, fixture) = fixtures::set(set);
-        Bench { fake: Fake::new("cascade-1", &params, file), params, script: Rc::default(), set, model, fixture, class: Class::Vectors }
+        Bench { fake: Fake::new("cascade-1", &params, file), params, script: Rc::default(), set, model, fixture, class: Class::Spans }
     }
 
     /// A service with the same encoder in service as `amber-1`, the model whose vectors

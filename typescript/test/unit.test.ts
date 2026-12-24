@@ -134,7 +134,7 @@ test('a release on parameters the library does not carry gets no keys', async ()
   );
   assert.ok(refused instanceof ReleaseError && refused.message.includes('makes no keys') && refused.message.includes(unknown), String(refused));
   // One question was asked; nothing was fetched, made or kept.
-  assert.deepEqual([asked.map((request) => request.url), stages, store.names()], [['http://127.0.0.1:9/api/blindapi/release/?model=scribe'], ['release'], []]);
+  assert.deepEqual([asked.map((request) => request.url), stages, store.names()], [['http://127.0.0.1:9/api/blindapi/release/?model=scribe&class=actions'], ['release'], []]);
 });
 
 test('a reply is finished with a look at the page, or by a call that says it took none', async () => {
@@ -354,7 +354,7 @@ test('the examples name the one made-up address, and the stretches the site lift
     "const task = client.scribe.task('Sign in to my Parcelly account.', vault, { session });", // task
     'step = await task.step(await browser.snapshot(), { look });', // loop
     "for (const refused of step.heldBack) console.log('held back:', refused.action, '-', refused.why);", // step
-    "const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console, fetch: send });", // transport
+    "const client = new BlindAPI({ baseUrl: 'https://api.example', fetch: send });", // transport
     "await client.device.setUp({ models: ['tacet'] });", // textSetUp
     'const found = await client.tacet.find(text, {', // text
     'console.log(found.redacted);', // redact

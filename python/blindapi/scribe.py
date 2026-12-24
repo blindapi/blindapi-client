@@ -9,13 +9,17 @@ turn of it for a caller that drives the browser itself.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, Union
+from typing import Any, Callable, ContextManager, Iterator, Mapping, Optional, Protocol, Sequence, TypeVar, Union
 
 from blindapi import _native
+from blindapi._display import shown
 from blindapi._model import Model
 from blindapi._native import Session
+from blindapi.errors import RefusedError, UnusableError
 from blindapi.types import Vault
 
 PROBE: str = _native.probe()
@@ -26,12 +30,79 @@ result, as JSON text, is what ``look`` returns."""
 Look = Callable[[str, str], Optional[str]]
 """Looks at one control of the page: given the browser's reference for it and the probe (a
 function of one element, as JavaScript source), runs the probe on that element and returns
-the result as JSON text, or ``None`` if it could not. ``Browser.probe`` is one."""
+the result as JSON text, or ``None`` if it could not: a ``Looked``, which also says where the
+control is. ``Browser.probe`` is one."""
+
+
+class Looked(str):
+    """What the probe said of a control, as JSON text, and where that control is: ``frames`` are
+    the addresses of the document it is in, then of the frame around that one, and so on up to the
+    page's own, which is the last.
+
+    They have to come from the browser's driver, of the very element the probe ran on, and never
+    from the page or from anything the probe gave: the probe runs in the page, and a page can
+    answer in its place. A frame that the browser holds apart from the one around it whatever its
+    address says (one in a sandbox) is ``null``. Without ``frames`` (a plain ``str`` has none) no
+    login and no card is used on the control.
+    """
+
+    frames: Optional[tuple[str, ...]]
+
+    def __new__(cls, said: str, frames: Optional[Sequence[str]] = None) -> Looked:
+        looked = super().__new__(cls, said)
+        looked.frames = None if frames is None else tuple(frames)
+        return looked
+
+
+MayLeave = Callable[[str, Optional[str], Optional[bytes]], bool]
+"""Whether a request that takes the page or a frame of it somewhere may go: given its address,
+its ``Content-Type`` and what it sends. What ``Browser.guard`` asks."""
 
 
 class BrowserError(Exception):
-    """The browser could not carry out a call. Its first line is told to the model at the
-    next step, and the task goes on."""
+    """The browser could not carry out a call, or the page could not be read. What went wrong is
+    one of a few sentences of the library's. The browser driver's own words are in none of it,
+    not as its cause either: they may repeat what was typed. A failed call is told to the model at
+    the next step, and the task goes on."""
+
+
+class NotGuardedError(Exception):
+    """The hold on the browser's requests (``ScribeTask.guard``) could not be put on, and the
+    task is stopped before anything more is typed. It is no ``BrowserError``, which a loop of
+    your own goes on after."""
+
+
+T = TypeVar("T")
+
+
+def quietly(work: Callable[[], T], kind: type[Exception] = BrowserError) -> T:
+    """What ``work`` gives, which is the browser driver's; where that fails, our own error in
+    the library's words. It is raised once the driver's is let go, so that it has none of it."""
+    try:
+        return work()
+    except NotGuardedError as error:
+        failed, said = NotGuardedError, _native.trouble(str(error))
+    except BrowserError as error:
+        failed, said = kind, _native.trouble(str(error))
+    except Exception as error:  # noqa: BLE001 - whatever a driver raises, it may have the values in it
+        failed, said = kind, _native.trouble(f"{type(error).__name__}: {error}")
+    raise failed(said)
+
+
+class _Quiet:
+    """A browser whose errors are ours."""
+
+    def __init__(self, browser: Browser):
+        self._browser = browser
+
+    def snapshot(self) -> str:
+        return quietly(self._browser.snapshot)
+
+    def probe(self, target: str, script: str) -> Optional[str]:
+        return quietly(lambda: self._browser.probe(target, script))
+
+    def call(self, tool: str, arguments: Mapping[str, Any]) -> None:
+        return quietly(lambda: self._browser.call(tool, arguments))
 
 
 #: What a run says when it cannot read the page it is to begin with.
@@ -49,13 +120,21 @@ class Browser(Protocol):
 
     def probe(self, target: str, script: str) -> Optional[str]:
         """Run ``script`` on the element ``target`` refers to and return its result as
-        JSON text, or ``None`` if the element cannot be reached."""
+        JSON text, or ``None`` if the element cannot be reached. The result is a ``Looked``,
+        with the frames the element is in as the browser's driver knows them. Without those no
+        login and no card is typed."""
         ...
 
     def call(self, tool: str, arguments: Mapping[str, Any]) -> None:
-        """Carry out one call (a tool of Playwright MCP by name, with its arguments).
+        """Carry out one call (a tool of Playwright MCP by name, with its arguments), on the
+        very element that was probed for this target, wherever the page has gone since.
+        A text is written into that element, never typed to wherever the focus is.
         Raises ``BrowserError`` when the browser could not."""
         ...
+
+    # A browser that can stop a request before it leaves has a fourth, ``guard(may_leave)``: a
+    # context manager, inside which every navigation of the page (its frames and the windows it
+    # opens too) is asked about with ``may_leave`` (``MayLeave``) and stopped if it says no.
 
 
 @dataclass(frozen=True)
@@ -129,8 +208,14 @@ class ScribeResult:
     calls: int
     #: Everything the device's checks held back along the way.
     held_back: tuple[HeldBack, ...]
-    #: What the browser could not carry out, one line a failed call.
+    #: What the browser could not carry out, one line a failed call, in the library's words.
     browser_errors: tuple[str, ...]
+    #: What the task stopped on its way, a sentence each: a form or a link that would have taken
+    #: what was typed to where it may not go.
+    notes: tuple[str, ...] = ()
+    #: What lay over what was to be pressed, where something did: a reason why the task stopped,
+    #: as a sentence for the person.
+    in_the_way: Optional[str] = None
 
     @property
     def done(self) -> bool:
@@ -146,14 +231,10 @@ def _step(text: str) -> Step:
     if "stop" in given:
         return Stop(given["stop"], _held_back(given.get("refused", ())))
     calls = tuple(
-        Call(call["action"], call["tool"], call["arguments"], bool(call.get("look_again"))) for call in given["calls"]
+        Call(call["action"], call["tool"], call["arguments"], bool(call.get("look_again")))
+        for call in given["calls"]
     )
     return Act(calls, _held_back(given["refused"]))
-
-
-def _first_line(error: BaseException) -> str:
-    lines = [line.strip() for line in str(error).splitlines() if line.strip()]
-    return (lines[0] if lines else type(error).__name__)[:160]
 
 
 class _Tally:
@@ -164,10 +245,10 @@ class _Tally:
         self.held_back: list[HeldBack] = []
         self.browser_errors: list[str] = []
 
-    def result(self, stop: Stop, pages: int) -> ScribeResult:
+    def result(self, stop: Stop, native: _native.Task) -> ScribeResult:
         held_back = tuple(dict.fromkeys([*self.held_back, *stop.held_back]))
         return ScribeResult(
-            stop, pages, self.calls, held_back, tuple(self.browser_errors)
+            stop, native.sent(), self.calls, held_back, tuple(self.browser_errors), tuple(native.notes()), native.in_the_way()
         )
 
 
@@ -181,6 +262,12 @@ class ScribeTask:
         self._device = scribe._device
         self._native = native
         self._session = session
+        #: Whether the task asks for its sessions itself: one it was given is its caller's.
+        self._own = session is None
+        #: Whether a step was called off on its way (Ctrl-C, a cancelled call of asyncio's): its
+        #: page may have been sent, and what came of it is not known.
+        self._called_off = False
+        self._display = scribe._display
 
     @property
     def session(self) -> Session:
@@ -202,23 +289,60 @@ class ScribeTask:
         ``snapshot`` is the page as text (see ``Browser.snapshot``). ``look`` looks at a
         control of the live page (see ``Look``); it is called for every control once the
         reply has come, just before acting. ``facts`` is the same taken earlier, by the
-        control's short id, for a saved snapshot. A control nobody looked at is refused.
+        control's short id, for a saved snapshot. A control nobody looked at is refused, and one that
+        nobody says the frames of (``Looked``) gets no login and no card.
 
         Returns ``Act`` (make its calls in the browser, asking ``press_refused`` before each
-        with ``look_again``, tell ``browser_errors`` what failed,
-        take a new snapshot and step again) or ``Stop``. A network or server failure raises
-        and leaves the task as it was.
+        with ``look_again``, tell ``browser_errors`` what failed, take a new snapshot and step
+        again) or ``Stop``. A network or server failure raises and leaves the task as it was; a
+        step stopped with Ctrl-C ends the task. Where the session is over by then and the task had
+        asked for it itself, it asks for another one and makes the step once more, once.
         """
+        return self._stepped(snapshot, look, facts, None)
+
+    @shown
+    def _stepped(
+        self, snapshot: str, look: Optional[Look], facts: Optional[Mapping[str, str]], stop: Optional[Callable[[], bool]]
+    ) -> Step:
+        if self._called_off:
+            raise UnusableError("this task was called off in the middle of a step, and is over: make a new one")
         session = self.session
-        if look is not None:
-            watch = lambda target, _id: look(target, PROBE)  # noqa: E731
-            text = self._device.step(session, self._native, snapshot, look=watch)
-        else:
-            text = self._device.step(
-                session, self._native, snapshot, facts=dict(facts or {})
-            )
+        try:
+            return self._step(session, snapshot, look, facts, stop)
+        except RefusedError as refused:
+            if refused.code != "session_not_ready" or not self._own:
+                raise
+        self._session = None
+        return self._step(self.session, snapshot, look, facts, stop)
+
+    def _step(
+        self,
+        session: Session,
+        snapshot: str,
+        look: Optional[Look],
+        facts: Optional[Mapping[str, str]],
+        stop: Optional[Callable[[], bool]],
+    ) -> Step:
+        try:
+            text = self._sent(session, snapshot, look, facts, stop)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            self._called_off = True
+            raise
         self._scribe._answered()
         return _step(text)
+
+    def _sent(
+        self,
+        session: Session,
+        snapshot: str,
+        look: Optional[Look],
+        facts: Optional[Mapping[str, str]],
+        stop: Optional[Callable[[], bool]],
+    ) -> str:
+        if look is not None:
+            watch = lambda target, _id: look(target, PROBE)  # noqa: E731
+            return self._device.step(session, self._native, snapshot, look=watch, stop=stop)
+        return self._device.step(session, self._native, snapshot, facts=dict(facts or {}), stop=stop)
 
     def press_refused(self, call: Call, look: Look) -> Optional[HeldBack]:
         """For a call with ``look_again``, just before it is made: looks at its control once
@@ -231,26 +355,58 @@ class ScribeTask:
         why = self._native.press_refused(call.action, looked)
         return None if why is None else HeldBack(call.action, why)
 
-    def browser_errors(self, errors: Sequence[str]) -> None:
-        """What the browser said went wrong with the calls of the step just made, one text
-        a failed call. The model reads them at the next step."""
-        self._native.browser_errors(list(errors))
+    def guard(self, browser: Browser) -> ContextManager[None]:
+        """A second hold on where a value goes, for the time of a ``with`` block: a navigation
+        or a form the page sends is stopped before it leaves if it carries something this task
+        typed to where it may not go. For a browser that can (``Browser.guard``; the Playwright
+        one does); any other is as it was. Where the hold cannot be put on, or not again before a
+        call, that raises ``NotGuardedError``. ``run`` does this by itself.
 
+        It sees where a page sends a request first, not where the answer sends it on to, nor what
+        a service worker of the site answers or sends (``service_workers="block"`` for the
+        Playwright context turns those off).
+        """
+        guard = getattr(browser, "guard", None)
+        return guard(self._native.leaving().may_leave) if guard else contextlib.nullcontext()
+
+    def browser_errors(self, errors: Sequence[str]) -> list[str]:
+        """What the browser said went wrong with the calls of the step just made, one text
+        a failed call, as the browser said it. The model reads them at the next step.
+
+        Gives back what the model is told of each, which is what to show: what kind of trouble it
+        was, in one of the library's sentences. The browser's own words may have what was typed in
+        them, and are kept nowhere."""
+        return self._native.browser_errors(list(errors))
+
+    @shown
     def run(self, browser: Browser) -> ScribeResult:
         """Run the task on a browser until it stops. A page that is closed, or cannot be
         read, raises ``BrowserError`` before a session is asked for."""
         # Read first: a session may start a machine, which takes minutes, and this page is
         # what it would be for.
         try:
-            snapshot = browser.snapshot()
-        except Exception as error:
-            raise BrowserError(UNREADABLE) from error
-        self._session = self.session
-        tally = _Tally()
+            snapshot: Optional[str] = browser.snapshot()
+        except Exception:  # noqa: BLE001 - see `quietly`
+            snapshot = None
+        if snapshot is None:
+            raise BrowserError(UNREADABLE)
+        with self._guarded(browser):
+            return self._run(_Quiet(browser), snapshot, _Tally())
+
+    @contextlib.contextmanager
+    def _guarded(self, browser: Browser) -> Iterator[None]:
+        guard = quietly(lambda: self.guard(browser), NotGuardedError)
+        quietly(guard.__enter__, NotGuardedError)
+        try:
+            yield
+        finally:
+            quietly(lambda: guard.__exit__(None, None, None))
+
+    def _run(self, browser: Browser, snapshot: str, tally: _Tally) -> ScribeResult:
         while True:
             step = self.step(snapshot, browser.probe)
             if isinstance(step, Stop):
-                return tally.result(step, self.pages_sent)
+                return tally.result(step, self._native)
             tally.held_back.extend(step.held_back)
             errors = []
             for call in step.calls:
@@ -264,9 +420,8 @@ class ScribeTask:
                     tally.calls += 1
                 except BrowserError as error:
                     # The model reads what went wrong and tries again.
-                    errors.append(f"{call.action}: {_first_line(error)}")
-            tally.browser_errors.extend(errors)
-            self.browser_errors(errors)
+                    errors.append(f"{call.action}: {error}")
+            tally.browser_errors.extend(self.browser_errors(errors))
             snapshot = browser.snapshot()
 
     @property

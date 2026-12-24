@@ -25,15 +25,14 @@ npx playwright install chromium
 A device signs in from a browser. The client shows an address and a short code; you open the address on this computer or any other, sign in to your account there, check that the page shows the same code, and allow the sign-in. No password is typed into your program or your terminal.
 
 ```ts
-// The logger shows what the client is doing as it works. Without one it says nothing.
-const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
+const client = new BlindAPI({ baseUrl: 'https://api.example' });
 // The service gives an address and a code, which this shows. Open the address in a
 // browser, sign in there and allow the sign-in. No password is typed here.
 const signed = await client.signIn();
 console.log('signed in as', signed.account);
 ```
 
-In Node the address and the code are written on standard error, whether or not the client has a logger; they are never in the log. A program with its own way of showing them, and every page in a browser, passes `onOffer`, which is given `offer.addressWithCode` (or `offer.address`) and `offer.code`. The sign-in is kept in the client's store (`~/.blindapi` in Node), so the next `new BlindAPI()` finds this device signed in; `await client.isSignedIn()` says whether it is, and `client.signOut()` ends it.
+In Node the address and the code are written on standard error, whether or not the client has a logger, and are never in the log. A program with its own way of showing them, and every page in a browser, passes `onOffer`, which is given `offer.addressWithCode` (or `offer.address`) and `offer.code`. The sign-in is kept in the client's store (`~/.blindapi` in Node), so the next `new BlindAPI()` finds this device signed in; `await client.isSignedIn()` says whether it is, and `client.signOut()` ends it.
 
 ## Your first request
 
@@ -45,18 +44,27 @@ import { BlindAPI } from 'blindapi';
 // Read private text from a file or from standard input.
 const text = await readAll(process.stdin);
 
-// The logger shows what the client is doing as it works. Without one it says nothing.
-const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
+// `progress: true`: a terminal shows how far each call is.
+const client = new BlindAPI({ baseUrl: 'https://api.example', progress: true });
 // Once per device: this shows an address and a code to allow in a browser.
 if (!(await client.isSignedIn())) await client.signIn();
-// The first request sets this device up, once. The log says what it is doing meanwhile.
+// The first request sets this device up, and takes a while.
 // The text is encrypted on this device before it is sent, and the replies are opened here.
 const found = await client.tacet.find(text);
 // Done: end the session. An open session keeps a machine running.
 await client.close();
 ```
 
-**Give the client a logger while you try it.** The client writes nothing by itself, so `logger: console` is what shows you what it is doing: that the first request is a one-time set-up for this device, that a machine is being started for your session, when the session is ready and how to end it. Any logger with `debug`, `info`, `warn` and `error` methods fits. `logLevel: 'debug'` adds every request with its status and time, and `logLevel: 'warn'` keeps only what the library went on from by itself:
+**At a terminal you can see how far it is.** With `new BlindAPI({ ..., progress: true })`, or `BLINDAPI_PROGRESS=1` where standard error is a terminal, a Node program shows each step with its time on standard error while a call runs, and takes that away before the call returns. The first request says that it sets this device up, and a session says when a machine is being started for it. Without that the client writes nothing by itself apart from a sign-in's address and code; `progress: false` keeps it silent even where the variable is set.
+
+**For a program that runs by itself there is the log.** The client logs nothing until you give it a logger. Any with `debug`, `info`, `warn` and `error` methods fits:
+
+```ts
+// Every stage as a line of the log, in place of what a terminal shows.
+const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
+```
+
+`logLevel: 'debug'` adds every request with its status and time, and `logLevel: 'warn'` keeps only what the library went on from by itself:
 
 ```ts
 // Only what the library went on from by itself; 'debug' adds every request instead.
@@ -65,12 +73,12 @@ const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console, l
 
 Every line begins with the name of its kind (`blindapi.setup`, `blindapi.session`, `blindapi.request`, `blindapi.http`). A program's clients share one logger: the one given last. No level logs your keys, your token, the text you send or anything that comes back.
 
-**End your session when you are done.** A request opens a session, and an open session keeps a machine running for you until it has been idle for some minutes. `await client.close()` ends the one your client opened, and `client.sessions.end()` ends the account's. If a Node program has nothing left to do while this device's keys are still being sent, its session ends first and the program stays until they are there; Ctrl-C ends it at once, and the next run carries on where it stopped.
+**End your session when you are done.** A request opens a session, and an open session keeps a machine running for you until it has been idle for some minutes. `await client.close()` ends the one your client opened, and `client.sessions.end()` ends the account's. If a Node program has nothing left to do while this device's keys are still being sent, its session ends first and the program stays until they are there; Ctrl-C ends it at once, and the next run carries on where it stopped. A program that is ended with `process.exit()`, as Node's own prompt is by `.exit`, can't wait: at a terminal, or in the log, a line then says that the keys weren't all there yet, and the next run carries on.
 
-Nothing has to be set up by hand. The first request to a model sets this device up for it: the device makes its secret key, keeps it in its store, and sends the service the keys it computes with, once. That first request takes a while, and the log says so in a line: it is a one-time set-up for this device and this kind of model, and requests after it take seconds. A session can take a while to be ready too, and its first line says what the wait is. A program that shows progress its own way is told the same things through two callbacks (`describeProgress(progress)` and `session.describe()` are the lines; `session.coldStart` is the wait's explanation if you follow a session yourself):
+Nothing has to be set up by hand. The first request to a model sets this device up for it: the device makes its secret key, keeps it in its store, and sends the service the keys it computes with. That first request takes a while; requests after it take seconds. If you don't use this device for a long time, the service deletes its keys. The next request then says so, makes new ones and sends them by itself. A session can take a while to be ready too, and its first line says what the wait is. A program that shows progress its own way is told the same things through two callbacks (`describeProgress(progress)` and `session.describe()` are the lines; `session.coldStart` is the wait's explanation if you follow a session yourself):
 
 ```ts
-// A program that shows progress its own way hears each stage, logger or not.
+// A program that shows progress its own way hears each stage.
 const client = new BlindAPI({
   baseUrl: 'https://api.example',
   onSetUp: (progress) => console.log(describeProgress(progress)),
@@ -78,15 +86,14 @@ const client = new BlindAPI({
 });
 ```
 
-The secret key never leaves this device. A device has one for each kind of work (filling in forms, finding things in a text, sorting texts), made the first time you use a model of that kind; models that do the same kind of work share it. A key is used for a limited number of requests, and the client makes the next one by itself, in the background, well before they run out; the log says so. Where the service takes a device's keys in two uploads, `setUp` resolves after the smaller first one and the device is ready; the rest follows by itself while you work (`client.device.rest` is that upload, `client.device.keys()` says what the service holds). In a browser the device keeps its things in the site's own storage instead of a folder, with the secret key sealed there; [In a browser](#in-a-browser) says how to host it.
+The secret key never leaves this device. A device has one for each kind of work (filling in forms, reading texts), made the first time you use a model of that kind; models that do the same kind of work share it. A key is used for a limited number of requests, and the client makes the next one by itself, in the background, well before they run out; the log says so. Where the service takes a device's keys in two uploads, `setUp` resolves after the smaller first one and the device is ready; the rest follows by itself while you work (`client.device.rest` is that upload, `client.device.keys()` says what the service holds). In a browser the device keeps its things in the site's own storage instead of a folder, with the secret key sealed there; [In a browser](#in-a-browser) says how to host it.
 
 You can also set a device up ahead of time:
 
 ```ts
 // This device keeps its secret key in ~/.blindapi. The key never leaves it.
-const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
-// Once per device, and safe to run again: it carries on where it stopped. Each stage
-// is in the log.
+const client = new BlindAPI({ baseUrl: 'https://api.example' });
+// Once per device, and safe to run again: it carries on where it stopped.
 await client.device.setUp({ models: ['scribe'] });
 ```
 
@@ -99,9 +106,8 @@ import { BlindAPI, Vault } from 'blindapi';
 import { PlaywrightBrowser } from 'blindapi/playwright';
 import { chromium } from 'playwright';
 
-// The logger shows what the client is doing as it works. Without one it says nothing.
 // This device is signed in already: client.signIn(), or the blindapi command's sign-in.
-const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
+const client = new BlindAPI({ baseUrl: 'https://api.example' });
 const vault = new Vault(
   {
     'login.parcelly.email': 'maya.okafor@example.com',
@@ -122,37 +128,49 @@ for (const refused of result.heldBack) console.log('held back:', refused.action,
 
 Everything Scribe proposes is checked on your device before it touches the page. What the checks refuse is in `result.heldBack`, with the reason, and is never typed.
 
-Scribe checks where a form goes before it presses a button, once with the rest of the page and again just before the press. That is a check of the page's markup. A page's own script can do what it likes with a value as soon as it is typed. And a form that names no method, on a page with no script to send it, puts what is in it, a password too, into the address of its own site; Scribe cannot tell it from a form that a script sends, and lets it be sent. So give a task details only for sites you trust with them.
-
 A payment card is used only where your program allows it: `{ allow: ['card'] }`. The wording of a task never gives that leave by itself.
 
 The page is read before a session is asked for, so a page that is closed fails at once and starts no machine. If the browser was closed, launch a new one and open the page in it.
 
+### What the checks hold, and what they don't
+
+Scribe checks where a form goes before it presses a button, once with the rest of the page and again just before the press. While a task runs on Playwright, it also looks at each form and link as it leaves the browser, in the page, in its frames and in the windows it opens, and stops one that would take something it typed to where it may not go. A saved login goes only to the site it was saved for. A card's number and its security code go only to the site they were typed on, or where that page's form or button sends them. Nothing typed goes over plain http, except to your own computer, and no password, card number or code is put into an address. Anything else, such as an email address, may go to any https site. Scribe tells a site by its address, so a page that a site serves for somebody else under its own address counts as that site's. Nothing is typed into a frame of another site than the page's, on Playwright or with another driver that says which frames a control is in. Where that check can't be set up or kept, the task ends with a `NotGuardedError` before anything more is typed. There are requests it doesn't see. If a site's answer sends the form on to another address, the browser goes there. A service worker of the site answers and sends requests by itself; `serviceWorkers: 'block'` when you make the Playwright context turns those off. A route your program adds while a task runs is asked before Scribe's check until the next thing Scribe does on the page. And it doesn't look at what a page sends after the task is over.
+
+A page's own script can do what it likes with a value as soon as it is typed. In a loop of your own that leaves out `task.guard`, or with a browser driver that has no `guard`, only the check before the press holds; a form that names no method and has no script to send it can then put what is in it, a password too, into the address of its own site. So give a task details only for sites you trust with them.
+
+`result.notes` says why Scribe stopped a form or link. Where something lies over what Scribe was to press, `result.inTheWay` says so.
+
 ### Step by step
 
-`run` is a loop you can write yourself, with Playwright or with any other browser driver.
+`run` is a loop you can write yourself, with Playwright or with any other browser driver. Another driver is an object with the calls of `Browser`. For each control it says which frames the control is in, as the driver knows it and not as the page says (`Looked`); without that, no login and no card is typed. It writes a text into the very element that was looked at and never through the page's keyboard, which types to whatever has the focus.
 
 ```ts
 const browser = new PlaywrightBrowser(page);
 const look: Look = (target, script) => browser.probe(target, script);
 let step: Step;
-for (;;) {
-  // The page is encrypted here before it is sent, and the reply is opened here.
-  // Each control is looked at in the live page before anything is typed into it.
-  step = await task.step(await browser.snapshot(), { look });
-  if (step.kind === 'stop') break;
-  const failed: string[] = [];
-  for (const call of step.calls) {
-    // The button that sends the form is looked at once more, just before it is pressed.
-    if (call.lookAgain && (await task.pressRefused(call, look))) continue;
-    try {
-      await browser.call(call.tool, call.arguments);
-    } catch (error) {
-      if (!(error instanceof BrowserError)) throw error;
-      failed.push(`${call.action}: ${error.message}`);
+// A form that would take what was typed where it may not go is stopped as it leaves.
+const letGo = await task.guard(browser);
+try {
+  for (;;) {
+    // The page is encrypted here before it is sent, and the reply is opened here.
+    // Each control is looked at in the live page before anything is typed into it.
+    step = await task.step(await browser.snapshot(), { look });
+    if (step.kind === 'stop') break;
+    const failed: string[] = [];
+    for (const call of step.calls) {
+      // The button that sends the form is looked at once more, just before it is pressed.
+      if (call.lookAgain && (await task.pressRefused(call, look))) continue;
+      try {
+        await browser.call(call.tool, call.arguments);
+      } catch (error) {
+        if (!(error instanceof BrowserError)) throw error;
+        failed.push(`${call.action}: ${error.message}`);
+      }
     }
+    await task.browserErrors(failed);
   }
-  await task.browserErrors(failed);
+} finally {
+  await letGo();
 }
 ```
 
@@ -254,14 +272,14 @@ const found = await client.tacet.fast.find(text);
 console.log(found.redacted);
 ```
 
-`client.heron.fast` and `client.cascade.fast` are the other two. Tacet, Heron and their fast ones share this device's keys, so turning to one costs no new set-up. The two Cascades read a text differently, so teach your labels to the one you sort with.
+`client.heron.fast` and `client.cascade.fast` are the other two. Tacet, Heron, Cascade and their fast ones share this device's keys, so turning to one needs no new key upload. The first use of each model still downloads its files. The two Cascades read a text differently, so teach your labels to the one you sort with.
 
 ## Your own `fetch`
 
 ```ts
 // Sends one request and returns the answer, whatever its status.
 const send: typeof fetch = (input, init) => fetch(input, init);
-const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console, fetch: send });
+const client = new BlindAPI({ baseUrl: 'https://api.example', fetch: send });
 ```
 
 ## What stays on your device
@@ -273,6 +291,10 @@ const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console, f
 Your saved details are used here: the service answers with the name of one, and your device looks it up and types it into the site you're on. What a site itself shows on its page is part of the page.
 
 Several programs on one computer may use the same folder at once, Node programs, the `blindapi` command and the Python package together: the device keeps count of what each key has sent, and the count is changed under a lock, so every program's requests are counted. Tabs of one origin in a browser count the same way, in one transaction of the storage. Keep a folder on one computer.
+
+## Room on the disk
+
+Before a model's files are downloaded or keys are made, the client looks at how much is free where it keeps its things, and stops there if that is too little: a model's files take some tens of megabytes. In a browser it goes by the browser's own estimate for your site. The keys that are uploaded are never on your disk.
 
 ## In a browser
 
@@ -295,12 +317,12 @@ With that in place the key is another origin's: a script on your main site, what
 
 ## Errors
 
-Every error of the service or of a request is a `BlindAPIError`; a wrong argument, or a package file that can't be loaded, throws an ordinary `Error`. `RefusedError` carries the service's `code`, which is what a program reads; `NotSignedInError`, `NotSetUpError`, `UnreachableError` and `ServerError` say what to do next by their names. `CapacityError`, a kind of `ServerError`, means the service had no machine for your session and stopped looking: what was uploaded is still there, so try again after a while. `KeyRetiredError` means this device stopped using one of its secret keys in the middle of a request: the next request makes a new one first, by itself, and is then answered. What a device can refuse by itself, such as a text too long or labels it was never taught, is refused before it is sent and before a session is opened (the first use of a model sets the device up first).
+Every error of the service or of a request is a `BlindAPIError`; a wrong argument, or a package file that can't be loaded, throws an ordinary `Error`. What the browser could not do is a `BrowserError`, and a check on what leaves it that can't be set up or kept is a `NotGuardedError`; neither is a `BlindAPIError`. `RefusedError` carries the service's `code`, which is what a program reads; `NotSignedInError`, `NotSetUpError`, `UnreachableError` and `ServerError` say what to do next by their names. `CapacityError`, a kind of `ServerError`, means the service had no machine for your session and stopped looking: what was uploaded is still there, so try again after a while. `KeyRetiredError` means this device stopped using one of its secret keys in the middle of a request: the next request makes a new one first, by itself, and is then answered. What a device can refuse by itself, such as a text too long or labels it was never taught, is refused before it is sent and before a session is opened (the first use of a model sets the device up first).
 
 ## The source
 
-Everything this package does on your device can be read. The package holds its TypeScript source in `src`, beside the compiled files with their source maps. The WebAssembly module is compiled from Rust; `wasm/SOURCE.md` names the commit and says how to build it. All of it is at [github.com/blindapi/blindapi-client/tree/v0.1.0a4](https://github.com/blindapi/blindapi-client/tree/v0.1.0a4). What you may do with the source is in `LICENSE`.
+Everything this package does on your device can be read. The package holds its TypeScript source in `src`, beside the compiled files with their source maps. The WebAssembly module is compiled from Rust; `wasm/SOURCE.md` names the commit and says how to build it. All of it is at [github.com/blindapi/blindapi-client/tree/v0.1.0a5](https://github.com/blindapi/blindapi-client/tree/v0.1.0a5). What you may do with the source is in `LICENSE`.
 
 ## Changes
 
-What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a4/CHANGELOG.md).
+What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a5/CHANGELOG.md).

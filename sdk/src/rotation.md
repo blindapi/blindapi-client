@@ -4,13 +4,13 @@ For a person who has not seen the code. The code is `rotation.rs` beside this pa
 
 ## What it is
 
-A device has a secret key and a much larger set of public keys made from it, which it uploads once. The service computes with the public keys and never has the secret one. A device uses one secret key for a limited number of requests, and stops using it early if three replies under it could not be read. Renewal is what happens around those two limits, so that a person using the device never meets them as something that stopped working: a new secret key is made on the device, its public keys are uploaded, the service and the device change over, and the old key is deleted.
+A device has a secret key and a much larger set of public keys made from it, which it uploads. The service computes with the public keys and never has the secret one. A device uses one secret key for a limited number of requests, and stops using it early if three replies under it could not be read. Renewal is what happens around those two limits, so that a person using the device never meets them as something that stopped working: a new secret key is made on the device, its public keys are uploaded, the service and the device change over, and the old secret key is deleted. What was counted under it stays, so that the count can never begin again.
 
 "Test" below means an automated test in this repository. The name in brackets is the test's, in the file named beside it (under `sdk/tests/` unless it says otherwise).
 
 ## The promises
 
-**1. The two limits hold, whatever the service says.** A key sends at most 10,000 requests, or 2,500 for Amber, and nothing after three unreadable replies. A service that offers higher limits, stalls or refuses the new keys changes nothing: the old key stops where it always would. (`budget.rs`: `a_key_sends_its_budget_of_pages_and_not_one_more`, `nothing_a_server_sends_raises_a_limit_or_resets_a_count`; `rotation.rs`: `a_server_that_stalls_neither_holds_a_renewal_back_nor_stretches_the_old_key`)
+**1. The two limits hold, whatever the service says.** A key sends at most 10,000 pages, or 2,500 for Amber, and nothing that asks for a reply after three unreadable ones. A page is what the service sees as one: a page of a form, or a window of a text, so that a long text counts several. (With one exception, which is off unless a program asks for it: a form task whose traffic has one shape still sends its last padding pages under the old key, and their replies are never opened.) A service that offers higher limits, stalls or refuses the new keys changes nothing: the old key stops where it always would. (`budget.rs`: `a_key_sends_its_budget_of_pages_and_not_one_more`, `nothing_a_server_sends_raises_a_limit_or_resets_a_count`; `rotation.rs`: `a_server_that_stalls_neither_holds_a_renewal_back_nor_stretches_the_old_key`)
 
 **2. The work goes on while the next key is prepared.** At three quarters of the limit the next key is made and its keys are uploaded, while requests go on under the old one. (`rotation.rs`: `a_key_is_renewed_before_its_pages_run_out_while_it_goes_on_working`)
 
@@ -31,6 +31,8 @@ A device has a secret key and a much larger set of public keys made from it, whi
 **10. Nothing is sent again because a reply could not be read.** A request that was on its way at the moment of the change is sent once more under the new key, and the device decides that from its own notes. A reply that arrived and could not be read is dropped. (`rotation.rs`: `a_request_on_its_way_at_the_switch_is_sent_once_more_under_the_new_key`, `nothing_is_sent_again_unless_the_key_was_changed_and_then_once`)
 
 **11. Folders and programs of the earlier versions are handled.** An old folder keeps its key and its count. An old program still running on the same folder stops by itself. (`two_programs.rs`: `a_program_of_an_earlier_version_stops_and_spends_no_other_keys_budget`, `a_key_replaced_by_an_earlier_version_is_noticed_by_a_program_that_runs`)
+
+**12. Keys the service no longer has are replaced, and not without end.** The service keeps uploaded keys for a limited time, and their owner can delete them. The next request then makes a new secret key, says why, uploads its keys and goes through; the old key sends nothing more, and its count stays where it was. A service that goes on saying that the keys are gone gets them at most three times in 30 days for each kind of key. After that the device sends no more of them for this reason by itself and tells the person to run the set-up. This limit is about keys that the service no longer has: a key that stops at one of its two limits (above) is replaced as often as that happens, also where three replies could not be read. (`keys_gone.rs`, all of it)
 
 ## What is not tested, or not checked by anyone else
 

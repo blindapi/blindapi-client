@@ -13,7 +13,7 @@ use blindapi::tally::key_id;
 use blindapi::{Class, Core, Device, Error, Progress, Renewal, Renewed, Retired, Session, Stop, Store, Tally, Task, FAILED_REPLIES, PAGE_BUDGET, RELEASE_BUDGET};
 use support::bench::{answerer, Bench};
 use support::fake::{self, Fake};
-use support::shared::{Between, Shared};
+use support::shared::{Between, Shared, GOING};
 use support::{count_name, form, looked, pages, secret_name, text, vault};
 
 type Shares<'a> = Device<&'a Fake, Shared>;
@@ -546,7 +546,7 @@ fn a_request_on_its_way_at_the_switch_is_sent_once_more_under_the_new_key() {
                 if stopped {
                     // As far as asking for the switch, and no further: the writes up to there
                     // are the note, and the note that it is about to be asked.
-                    two.store.writes_left.set(Some(2));
+                    two.store.writes_left.set(Some(GOING + 2));
                 }
                 let ended = renew(&mut other, true, |_| {}).0;
                 two.store.writes_left.set(None);
@@ -653,7 +653,7 @@ fn a_request_after_a_switch_nobody_noted_goes_under_the_key_the_service_has() {
             if made {
                 // The note, and the note that it is about to be asked; the third write, that it
                 // was made, finds no room.
-                two.store.writes_left.set(Some(2));
+                two.store.writes_left.set(Some(GOING + 2));
             } else if standby {
                 fake.state.borrow_mut().knobs.lose_promote = true;
             } else {

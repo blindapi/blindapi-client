@@ -60,6 +60,10 @@ impl Store for Shared {
     }
 }
 
+/// The writes that a renewal begins with, before its own: that keys are about to go, and how many
+/// bytes (`sdk/src/gone.rs`).
+pub const GOING: usize = 2;
+
 /// A program's own handle on the shared store, with something that happens just before one
 /// of its steps on a thing whose name begins so.
 type Then<'a> = Box<dyn FnMut() + 'a>;
@@ -135,6 +139,46 @@ impl Transport for &Between<'_> {
         if self.times.get() > 0 && request.url.contains(self.at) {
             self.times.set(self.times.get() - 1);
             (self.meanwhile.borrow_mut())();
+        }
+        self.fake.send(request)
+    }
+}
+
+/// The service, reached by a program beside which another does its work just before the
+/// request with this number, counted from 0.
+pub struct Before<'a> {
+    fake: &'a Fake,
+    left: Cell<usize>,
+    meanwhile: RefCell<Option<Box<dyn FnOnce() + 'a>>>,
+}
+
+impl<'a> Before<'a> {
+    pub fn new(fake: &'a Fake) -> Before<'a> {
+        Before { fake, left: Cell::new(usize::MAX), meanwhile: RefCell::new(None) }
+    }
+
+    /// `work` is done before the request `number`, counted from 0 from here on.
+    pub fn request(&self, number: usize, work: impl FnOnce() + 'a) {
+        *self.meanwhile.borrow_mut() = Some(Box::new(work));
+        self.left.set(number);
+    }
+
+    /// Whether there was no such request.
+    pub fn never_got_there(&self) -> bool {
+        self.meanwhile.borrow().is_some()
+    }
+}
+
+impl Transport for &Before<'_> {
+    fn send(&self, request: Request) -> Result<Response, String> {
+        match self.left.get() {
+            0 => {
+                let meanwhile = self.meanwhile.borrow_mut().take();
+                if let Some(work) = meanwhile {
+                    work();
+                }
+            }
+            left => self.left.set(left - 1),
         }
         self.fake.send(request)
     }

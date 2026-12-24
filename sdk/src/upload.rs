@@ -1,8 +1,10 @@
 //! A device's keys on their way to the backend: the bundle in parts, an upload cut short
 //! carried on, and for a release that takes its keys in two uploads the rest of them. The other half of [`Core`]'s first run.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::sync_channel;
 
@@ -11,7 +13,7 @@ use blindapi_crypto::{Chain, KeyMaker, Secret, Seeds};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::api::{Api, Release};
+use crate::api::{Api, NoKeys, Release};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::blocking::finished;
 use crate::class::Class;
@@ -22,6 +24,7 @@ use crate::parts::{hex, Making, Part, PartMaker, PartOrder, Parts};
 use crate::rotation::another_program;
 use crate::store::{self, AsyncStore};
 use crate::transport::AsyncTransport;
+use crate::wire::Arrived;
 
 /// How sending the rest of a bundle's keys came out ([`Core::send_rest`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -35,8 +38,9 @@ pub enum RestOutcome {
     /// was deleted). Nothing more is sent; a new set-up makes this device's keys the
     /// account's again.
     Gone,
-    /// A rest arrived twice and the service could not use it either time. The device goes on with the first part and does not try a third time by
-    /// itself ([`Core::send_rest_again`] does, when a person asks).
+    /// The service could not use the rest twice, or it was sent as often as a device does so by
+    /// itself and has not got there. The device goes on with the first part and sends no more of it
+    /// by itself ([`Core::send_rest_again`] does, when a person asks).
     Refused,
     /// The bundle has a rest for another chain, named here: another model's. It is left
     /// alone.
@@ -92,6 +96,15 @@ pub(crate) struct Upload {
     pub(crate) seeds: u32,
 }
 
+/// What a set-up found or did about its bundle ([`Core::bundle`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bundled {
+    /// The service holds this device's keys.
+    There,
+    /// It held them and has none of this class now, and what it says of why.
+    Gone(NoKeys),
+}
+
 /// The upload of the rest of a bundle's keys, kept with its own root
 /// ([`store::REST_ROOT`]) as a bundle's upload is.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -113,7 +126,20 @@ struct RestNote {
     /// ([`Core::rest_waiting`]). A note of a version before this one does not say.
     #[serde(default)]
     over: String,
+    /// How often this device began a rest of this bundle by itself, and how many bytes went for
+    /// them.
+    #[serde(default)]
+    begun: u32,
+    #[serde(default)]
+    bytes: u64,
 }
+
+/// How often a device begins the rest of one bundle by itself, and how much of it it sends in all, as
+/// a multiple of its size: what a service loses or never says has arrived is not sent without end
+/// ([`crate::gone`] has the like for the bundles). This holds when programs don't overlap: of two
+/// that send the rest at the same moment, one can write its count over the other's.
+const RESTS: u32 = 3;
+const RESTS_SENT: u64 = 3;
 
 /// What is being sent: a bundle's parts, or the parts of its rest.
 pub(crate) struct Job<'a> {
@@ -125,15 +151,38 @@ pub(crate) struct Job<'a> {
     pub(crate) chain: &'a Chain,
     /// For a rest: the file whose keys the bundle already brought.
     pub(crate) first: Option<&'a Chain>,
+    /// How many bytes may go a second time, for links that work no longer.
+    pub(crate) spare: AtomicU64,
 }
 
-/// The bytes that `arrived` parts come to, of `parts` parts of `part_size` that make
-/// `size` bytes: the last part is the short one.
-fn bytes_of(arrived: &[u32], parts: u32, part_size: u64, size: u64) -> u64 {
-    let whole = arrived.len() as u64 * part_size;
-    match arrived.contains(&parts) {
-        true => whole - (parts as u64 * part_size - size),
-        false => whole,
+impl Job<'_> {
+    /// So many bytes are about to go a second time: whether they may.
+    fn takes(&self, bytes: u64) -> bool {
+        self.spare.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |spare| spare.checked_sub(bytes)).is_ok()
+    }
+}
+
+/// The bytes that `arrived` parts come to, of parts of `part_size` that make `size` bytes: the last
+/// one is the short one.
+fn bytes_of(arrived: &[u32], part_size: u64, size: u64) -> u64 {
+    let up_to = |parts: u32| (u64::from(parts) * part_size).min(size);
+    arrived.iter().filter(|number| **number > 0).map(|number| up_to(*number) - up_to(number - 1)).sum()
+}
+
+/// The parts that the service says have arrived, of `parts`: each once, and none that there is not.
+/// What is still to go, and how much of it is noted ([`crate::gone`]), are both worked out from
+/// these. (A receipt for a part that never went leaves the bundle short, and it is never whole.)
+pub(crate) fn receipts(arrived: &[Arrived], parts: u32) -> Vec<u32> {
+    let there: BTreeSet<u32> = arrived.iter().map(|part| part.number).filter(|number| (1..=parts).contains(number)).collect();
+    there.into_iter().collect()
+}
+
+/// How the service cuts so many bytes of keys: into parts of one size, of which the last may be
+/// shorter. An error for any other cut.
+pub(crate) fn cut(size: u64, part_size: u64, parts: u32) -> Result<(u64, u32), Error> {
+    match part_size > 0 && size.div_ceil(part_size) == u64::from(parts) {
+        true => Ok((part_size, parts)),
+        false => Err(Error::Backend(format!("{parts} parts of {part_size} bytes are not the {size} bytes of the keys"))),
     }
 }
 
@@ -281,7 +330,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         while !out.is_empty() {
             let (number, made) = next_of(&mut out).await;
             let bytes = made.map_err(|why| Error::Unusable(format!("a part of the keys was not made: {why}")))?;
-            if bytes.len() as u64 != bytes_of(&[number], job.parts, job.part_size, job.size) {
+            if bytes.len() as u64 != bytes_of(&[number], job.part_size, job.size) {
                 return Err(Error::Unusable("a part of the keys came back in another size than it has".into()));
             }
             out.extend(left.next().map(|number| (number, maker.make(order(number)))));
@@ -320,6 +369,12 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         }))
     }
 
+    /// Whether every key of the class's bundle was sent at some time, as this device noted.
+    pub(crate) async fn sent_whole(&self, class: Class) -> Result<bool, Error> {
+        let noted = self.store.get(&store::of_class(class, store::UPLOAD)).await.map_err(Error::Store)?;
+        Ok(noted.and_then(|text| serde_json::from_slice::<Upload>(&text).ok()).is_some_and(|upload| upload.done))
+    }
+
     /// Make sure the service holds this device's key bundle for the release: nothing to
     /// do when it does, the missing parts of an upload cut short when there is one, a new
     /// bundle otherwise. Each part is sent while the next is being made, so making the
@@ -328,6 +383,9 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// With `first`, the release's first file, a new bundle is that file's keys: an
     /// ordinary bundle, ready by itself. A bundle this device already sent for either
     /// file is the release's bundle and is left as it is.
+    ///
+    /// A bundle that was sent whole and that the service has no more is not sent again:
+    /// [`Bundled::Gone`], and nothing is made or sent.
     ///
     /// The key is looked at again before the new bundle is registered, before its note is
     /// written and before it is completed: another program may be renewing it, and the
@@ -340,10 +398,10 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         first: Option<&Chain>,
         secret: &Secret,
         tell: &mut impl FnMut(Progress),
-    ) -> Result<(), Error> {
+    ) -> Result<Bundled, Error> {
         if !whole.raw.is_empty() {
             return Err(Error::Unusable(
-                "the release's chain asks for keys that only the server's library makes".into(),
+                "the release's chain asks for keys this library doesn't make".into(),
             ));
         }
         let files: Vec<&Chain> = [Some(whole), first].into_iter().flatten().collect();
@@ -353,19 +411,11 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         // The file the noted bundle was made for; a new one is for the first if there is one.
         let made_for = |upload: &Upload| files.iter().copied().find(|chain| chain.id() == upload.params_sha256);
         let chain = first.unwrap_or(whole);
-        let current = match self
-            .api
-            .current_bundle_of(class.name())
-            .ask(&self.transport).await
-        {
-            Ok(bundle) => Some(bundle),
-            Err(Error::NotFound) => None,
-            Err(other) => return Err(other),
-        };
+        let current = self.api.bundle_or_why(class.name()).ask(&self.transport).await?;
         // The service already holds the bundle this device made for this class and chain.
         // The device knows its own by the id it noted for this class, whatever class the
         // service says a bundle is: another class's bundle is never taken for this one's.
-        if let (Some(upload), Some(current)) = (&noted, &current) {
+        if let (Some(upload), Ok(current)) = (&noted, &current) {
             if current.id == upload.bundle && current.chain == upload.params_sha256 {
                 self.store.remove(&root_name).await.map_err(Error::Store)?;
                 if !upload.done || upload.digest.is_none() {
@@ -375,8 +425,13 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                         ..upload.clone()
                     }).await?;
                 }
-                return Ok(());
+                return Ok(Bundled::There);
             }
+        }
+        // The service had every key of it, and has none of this class now: the next ones are of
+        // a new secret key ([`crate::gone`]).
+        if let (Some(true), Err(why)) = (noted.as_ref().map(|upload| upload.done), current) {
+            return Ok(Bundled::Gone(why));
         }
         // An upload cut short carries on, if the service still has it and the root that
         // makes its parts again is here.
@@ -395,12 +450,15 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             if let (Some(held), Some(chain)) = (held, made_for(&upload)) {
                 let arrived: Vec<u32> = match held.state.as_str() {
                     "ready" => (1..=upload.parts).collect(),
-                    _ => held.arrived.iter().map(|part| part.number).collect(),
+                    _ => receipts(&held.arrived, upload.parts),
                 };
-                return self.send_bundle(class, &upload, chain, secret, &root, arrived, None, tell).await;
+                return self.send_bundle(class, &upload, chain, secret, &root, arrived, None, tell).await.map(|()| Bundled::There);
             }
         }
         self.still_in_use(class, chain, secret).await?;
+        // Where there was one before, this is not the first time these keys go.
+        let none_before = self.store.get(&store::of_class(class, store::UPLOAD)).await.map_err(Error::Store)?.is_none();
+        self.begins_sending(class, none_before).await?;
         // A new bundle, from a new root. What is left of an earlier one goes first, its
         // rest's root with it: a root is for one bundle.
         for name in [store::UPLOAD, store::ROOT, store::REST, store::REST_ROOT] {
@@ -428,13 +486,14 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         if let Some(replaces) = &registered.replaces {
             tell(Progress::Replaces(replaces.clone()));
         }
+        let (part_size, parts) = cut(keys.0, registered.part_size, registered.parts)?;
         let upload = Upload {
             release: release.name.clone(),
             params_sha256: chain.id().to_string(),
             bundle: registered.id,
             size: keys.0,
-            part_size: registered.part_size.max(1),
-            parts: registered.parts,
+            part_size,
+            parts,
             done: false,
             digest: None,
             seeds: SEEDS,
@@ -454,7 +513,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             Vec::new(),
             Some(keys.1),
             tell,
-        ).await
+        ).await.map(|()| Bundled::There)
     }
 
     /// Whether `secret` is still the key the store has for the class and the chain.
@@ -486,8 +545,9 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             parts: upload.parts,
             chain,
             first: None,
+            spare: AtomicU64::new(0),
         };
-        self.send_parts(&job, secret, root, arrived, keys, tell).await?;
+        self.send_within_bounds(class, &job, secret, root, arrived, keys, tell).await?;
         self.still_in_use(class, chain, secret).await?;
         let digest = self.completed(&upload.bundle).await?;
         self.still_in_use(class, chain, secret).await?;
@@ -509,6 +569,42 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             Err(refused) if whole_already(&refused) => Ok(self.api.bundle(bundle).ask(&self.transport).await?.digest),
             Err(other) => Err(other),
         }
+    }
+
+    /// The same for a bundle's own parts, within what a device sends by itself ([`crate::gone`]): what
+    /// is about to go is noted before, and what did not go after all is taken off again. (The part
+    /// that was on its way counts as gone: only the service knows.)
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_within_bounds(
+        &mut self,
+        class: Class,
+        job: &Job<'_>,
+        secret: &Secret,
+        root: &[u8; 32],
+        arrived: Vec<u32>,
+        keys: Option<usize>,
+        tell: &mut impl FnMut(Progress),
+    ) -> Result<(), Error> {
+        let mut there = bytes_of(&arrived, job.part_size, job.size);
+        let spare = self.goes_on_sending(class, job.size.saturating_sub(there), job.size).await?;
+        job.spare.store(spare, Ordering::Relaxed);
+        let ended = self
+            .send_parts(job, secret, root, arrived, keys, &mut |progress| {
+                if let Progress::Uploading { sent, .. } = &progress {
+                    there = *sent;
+                }
+                tell(progress)
+            })
+            .await;
+        let twice = spare - job.spare.load(Ordering::Relaxed);
+        let not_gone = match ended.is_err() {
+            true => job.size.saturating_sub(there).saturating_sub(job.part_size),
+            false => 0,
+        };
+        if (not_gone, twice) != (0, 0) {
+            self.went(class, not_gone, twice).await?;
+        }
+        ended
     }
 
     /// Make and send every part of `job` that has not `arrived`. Completing is the caller's.
@@ -546,7 +642,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let rest = job.first.is_some();
         let sent = |arrived: &[u32]| {
             let (sent, of) = (
-                bytes_of(arrived, job.parts, job.part_size, job.size),
+                bytes_of(arrived, job.part_size, job.size),
                 job.size,
             );
             match rest {
@@ -585,7 +681,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             let secret = Secret::from_bytes(&Zeroizing::new(secret.to_bytes()), job.chain.n).map_err(Error::Unusable)?;
             let (root, wanted) = (Zeroizing::new(*root), wanted.clone());
             let maker = std::thread::spawn(move || {
-                let job = Job { bundle: &bundle, size, part_size, parts: count, chain: &chain, first: first.as_ref() };
+                let job = Job { bundle: &bundle, size, part_size, parts: count, chain: &chain, first: first.as_ref(), spare: AtomicU64::new(0) };
                 // Handing a part on waits for nothing but the sender's own pace.
                 finished(make_parts(&job, &secret, *root, &wanted, &mut async |made| hand_on.send(made).is_ok()));
             });
@@ -638,8 +734,8 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         };
         let link = asked(&self.api).ask(&self.transport).await?.into_iter().next().ok_or_else(none)?;
         match self.api.store(&link.upload, part.bytes.clone())?.ask(&self.transport).await {
-            // The link no longer works: one fresh one.
-            Err(Error::Refused(_)) => {
+            // The link no longer works: one fresh one, while there are bytes to spare for that.
+            Err(Error::Refused(_)) if job.takes(part.bytes.len() as u64) => {
                 let link = asked(&self.api).ask(&self.transport).await?.into_iter().next().ok_or_else(none)?;
                 self.api.store(&link.upload, part.bytes)?.ask(&self.transport).await?
             }
@@ -659,7 +755,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     ///
     /// Safe to call again at any time, from any run of the program: what has arrived is
     /// not sent again ([`RestOutcome::Arrived`] with no upload when all of it has), and an
-    /// upload cut short carries on with the parts still missing. It stops for good when
+    /// upload cut short carries on with the parts still missing, within bounds. It stops for good when
     /// the bundle is no longer the account's ([`RestOutcome::Gone`]). A rest the server
     /// could not use is made anew and sent once more; after a second such refusal nothing
     /// more is sent by this call ([`RestOutcome::Refused`]), since each try is an upload
@@ -668,13 +764,13 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// It works from what the set-up kept and asks the service for no release: both files
     /// are read from the store and held to the library's list again.
     pub async fn send_rest(&mut self, tell: impl FnMut(Progress)) -> Result<RestOutcome, Error> {
-        self.rest(false, logs::said(tell, true)).await
+        self.rest(false, logs::said(tell, true, self.shown.clone())).await
     }
 
     /// The same, when a person asks for it: a rest is made and sent again even after two
     /// were refused.
     pub async fn send_rest_again(&mut self, tell: impl FnMut(Progress)) -> Result<RestOutcome, Error> {
-        self.rest(true, logs::said(tell, true)).await
+        self.rest(true, logs::said(tell, true, self.shown.clone())).await
     }
 
     async fn rest_note(&self, class: Class, bundle: &str) -> Result<RestNote, Error> {
@@ -690,6 +786,16 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let text = serde_json::to_vec(note).expect("plain data");
         let name = store::of_class(class, store::REST);
         self.store.put(&name, &text).await.map_err(Error::Store)
+    }
+
+    /// How many bytes went for the rests of this bundle. (Another program may have changed the key
+    /// meanwhile: the note of the next bundle's rest is not this one's to write.)
+    async fn rest_bytes(&mut self, class: Class, bundle: &str, bytes: u64) -> Result<(), Error> {
+        let mut note = |kept: Option<&[u8]>| match kept.and_then(|kept| serde_json::from_slice::<RestNote>(kept).ok()) {
+            Some(there) if there.bundle == bundle => serde_json::to_vec(&RestNote { bytes, ..there }).expect("plain data"),
+            _ => kept.unwrap_or_default().to_vec(),
+        };
+        self.store.update(&store::of_class(class, store::REST), &mut note).await.map_err(Error::Store)
     }
 
     /// One of the release's files as the set-up kept it, held to the library's list again
@@ -871,7 +977,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                         == (rest.size, rest.parts, held.part_size)
                         && note.seeds == SEEDS;
                     if let (true, Some(root)) = (same, self.root(root_name).await?) {
-                        let arrived = rest.arrived.iter().map(|part| part.number).collect();
+                        let arrived = receipts(&rest.arrived, rest.parts);
                         carry_on = Some((root, arrived));
                     }
                 }
@@ -885,6 +991,9 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             let (root, arrived): (_, Vec<u32>) = match carry_on {
                 Some(kept) => kept,
                 None => {
+                    if note.begun >= RESTS && !asked {
+                        return Ok(RestOutcome::Refused);
+                    }
                     // A new rest, from a new root of its own. Never the bundle's root, and
                     // never a root an earlier rest was made from.
                     self.store.remove(root_name).await.map_err(Error::Store)?;
@@ -918,13 +1027,16 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                     let parts = registered.rest.as_ref().map(|rest| rest.parts).ok_or_else(|| {
                         Error::Backend("a rest was registered and the bundle shows none".into())
                     })?;
+                    let (part_size, parts) = cut(size, registered.part_size, parts)?;
                     note = RestNote {
                         size,
-                        part_size: registered.part_size.max(1),
+                        part_size,
                         parts,
                         counted: false,
                         seeds: SEEDS,
                         over: String::new(),
+                        begun: if asked { 1 } else { note.begun + 1 },
+                        bytes: if asked { 0 } else { note.bytes },
                         ..note
                     };
                     // The root before the note, as for a bundle.
@@ -935,6 +1047,16 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                     (root, Vec::new())
                 }
             };
+            // Noted before it goes, and what did not go taken off again, as for a bundle.
+            let mut there = bytes_of(&arrived, note.part_size, note.size);
+            let missing = note.size.saturating_sub(there);
+            let before = if asked { 0 } else { note.bytes };
+            let left = note.size.saturating_mul(RESTS_SENT).checked_sub(before.saturating_add(missing));
+            let spare = match left {
+                _ if asked => u64::MAX,
+                Some(left) => left,
+                None => return Ok(RestOutcome::Refused),
+            };
             let job = Job {
                 bundle: &upload.bundle,
                 size: note.size,
@@ -942,8 +1064,26 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 parts: note.parts,
                 chain: &whole,
                 first: Some(&first),
+                spare: AtomicU64::new(spare),
             };
-            let sent = match self.send_parts(&job, &secret, &root, arrived, None, &mut tell).await {
+            self.rest_bytes(class, job.bundle, before + missing).await?;
+            let gone = self
+                .send_parts(&job, &secret, &root, arrived, None, &mut |progress| {
+                    if let Progress::Rest { sent, .. } = &progress {
+                        there = *sent;
+                    }
+                    tell(progress)
+                })
+                .await;
+            let twice = spare - job.spare.load(Ordering::Relaxed);
+            let not_gone = match gone.is_err() {
+                true => job.size.saturating_sub(there).saturating_sub(job.part_size),
+                false => 0,
+            };
+            if (not_gone, twice) != (0, 0) {
+                self.rest_bytes(class, job.bundle, before + missing.saturating_sub(not_gone) + twice).await?;
+            }
+            let sent = match gone {
                 Ok(()) => self.api.complete_rest(&upload.bundle).ask(&self.transport).await,
                 Err(failed) => Err(failed),
             };
@@ -991,7 +1131,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let upload = upload.and_then(|text| serde_json::from_slice::<Upload>(&text).ok());
         let rest = current.rest.as_ref();
         let arrived: Vec<u32> = rest
-            .map(|rest| rest.arrived.iter().map(|part| part.number).collect())
+            .map(|rest| receipts(&rest.arrived, rest.parts))
             .unwrap_or_default();
         Ok(Some(Held {
             mine: upload.is_some_and(|upload| upload.bundle == current.id),
@@ -999,7 +1139,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             rest_state: rest.map(|rest| rest.state.clone()),
             rest_sent: match rest {
                 Some(rest) if rest.state == "ready" => rest.size,
-                Some(rest) => bytes_of(&arrived, rest.parts, current.part_size, rest.size),
+                Some(rest) => bytes_of(&arrived, current.part_size, rest.size),
                 None => 0,
             },
             rest_size: rest.map_or(0, |rest| rest.size),

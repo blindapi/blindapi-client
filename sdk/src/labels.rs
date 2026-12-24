@@ -11,8 +11,9 @@ use zeroize::Zeroize;
 
 use crate::api::Session;
 use crate::class::Class;
-use crate::device::Core;
+use crate::device::{Asking, Core};
 use crate::error::Error;
+use crate::shown::Doing;
 use crate::store::{self, AsyncStore};
 use crate::tally;
 use crate::text::TextProgress;
@@ -197,16 +198,20 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         loop {
             let loaded = self.loaded.as_ref().expect("loaded by the caller");
             let keys = loaded.encoder()?;
-            // A label is decided under the key of `vectors`; a model whose vectors leave the
+            // A label is decided under the key of `spans`; a model whose vectors leave the
             // device has another key and another call ([`crate::embed`]).
-            Class::Vectors.only(keys.class(), "a text's label")?;
+            Class::Spans.only(keys.class(), "a text's label")?;
             let rows = usize::try_from(loaded.kept.limits.page_ciphertexts).unwrap_or(usize::MAX);
             let Some((sealed, texts)) = task.next(keys, rows)? else {
                 return Ok(());
             };
             let counted = tally::pages(&mut self.store, &loaded.counted_as, texts).await;
             let sent = match counted {
-                Ok(()) => self.exchange(session, sealed, &task.on_its_way(one)).await,
+                Ok(()) => {
+                    let (done, out) = task.out();
+                    let doing = if asked.is_some() { Doing::Label } else { Doing::Teaching };
+                    self.asks(session, sealed, Asking { what: &task.on_its_way(one), doing, done, out, of: task.parts() }).await
+                }
                 Err(refused) => Err(refused),
             };
             let reply = match sent {

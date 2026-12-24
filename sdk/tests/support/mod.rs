@@ -9,6 +9,7 @@ pub mod fake;
 /// What the page half's tests and these share: a model file with more said in it.
 #[path = "../../../page/tests/support/mod.rs"]
 pub mod model_support;
+pub mod screen;
 pub mod shared;
 pub mod texts;
 
@@ -16,7 +17,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use blindapi::page::vault::Vault;
-use blindapi::Recorded;
+use blindapi::AtTheirWord;
 use serde_json::Value;
 
 /// The page half's fixtures: pages with what the reference makes of them.
@@ -82,14 +83,21 @@ pub fn vault(page: &Value) -> Vault {
 
 /// What the probe recorded of a fixture page's controls. (The pages were recorded before the probe said whether a control is a plain one,
 /// which all of theirs are: they are the browser's own buttons and boxes.)
-pub fn looked(page: &Value) -> Recorded {
+pub fn looked(page: &Value) -> AtTheirWord {
     let facts: HashMap<String, String> = page["facts"]
         .as_object()
         .unwrap()
         .iter()
         .map(|(id, result)| (id.clone(), result.as_str().unwrap().replacen("\"visible\":", "\"plain\": true, \"visible\":", 1)))
         .collect();
-    Recorded(facts)
+    AtTheirWord(facts)
+}
+
+/// Where a control is, as an honest page's look says it: for the driver's word in a test.
+pub fn there(look: &str) -> Option<Vec<String>> {
+    let mut facts = blindapi::page::facts::Facts::none();
+    facts.read("e1", look);
+    Some(vec![facts.of("e1")?.origin.clone()])
 }
 
 /// A made-up chain at the ring the model's rows need, as small as a page allows: 27-bit

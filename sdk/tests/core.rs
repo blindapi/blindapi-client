@@ -97,13 +97,17 @@ impl AsyncStore for Slow {
 
 /// A look at the page that has to be waited for, as a browser's probe does: what the
 /// saved probe results say, after a wait, and which controls were looked at, in order.
-struct Probe(blindapi::Recorded, Log);
+struct Probe(blindapi::AtTheirWord, Log);
 
 impl blindapi::AsyncLook for Probe {
     async fn at(&mut self, control: &blindapi::page::snapshot::Element) -> Option<String> {
         Wait(false).await;
         self.1.borrow_mut().push(format!("looked at {}", control.id));
         blindapi::Look::at(&mut self.0, control)
+    }
+
+    fn frames(&mut self, control: &blindapi::page::snapshot::Element) -> Option<Vec<String>> {
+        blindapi::Look::frames(&mut self.0, control)
     }
 }
 
@@ -223,7 +227,7 @@ fn the_calls_driven_as_futures_do_what_the_blocking_device_does_and_count_before
     bench.fake.state.borrow_mut().knobs.no_new_bundles = true;
     let refused_after = matches!(step(&mut device, false).0, Err(Error::KeyRetired(_)));
     let asked: Vec<String> = log.borrow()[mark..].iter().filter(|line| line.starts_with("asked")).cloned().collect();
-    assert_eq!(asked, ["asked GET api/blindapi/release/?model=scribe", "asked POST api/blindapi/bundles/"], "the next key's bundle, refused, and no page");
+    assert_eq!(asked, ["asked GET api/blindapi/release/?model=scribe&class=actions", "asked POST api/blindapi/bundles/"], "the next key's bundle, refused, and no page");
     let memory = &device.store().0;
     let count = of_any_key(Store::get(memory, &count_name(memory, &bench.params)).unwrap().as_deref());
     let as_futures = Did { first, dropped, refused_after, kept: memory.names().iter().map(|name| without_a_key(name)).collect(), count };

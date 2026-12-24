@@ -7,14 +7,35 @@
 // `step` is one turn of it for a caller that drives the browser itself.
 
 import type * as Module from '../wasm/blindapi_wasm.js';
-import { UnusableError, module } from './errors.js';
+import { RefusedError, UnusableError, module } from './errors.js';
 import { Model } from './sessions.js';
+import type { Wasm } from './native.js';
 import type { Session, Surroundings } from './sessions.js';
 
-/** The browser could not carry out a call. Its first line is told to the model at the next
- * step, and the task goes on. */
+/** The browser could not do something. Where it is a call, the model is told at the next step and
+ * the task goes on.
+ *
+ * The Playwright adapter and `ScribeTask.run` throw it with a sentence of this library's for the
+ * kind of trouble, and with nothing of the browser driver's own error: that may repeat what was
+ * typed. */
 export class BrowserError extends Error {
   override name = 'BrowserError';
+}
+
+/** The hold on the browser's requests (`Browser.guard`) could not be put on, or not be kept on,
+ * and the task is over before anything more is typed. It is no `BrowserError` on purpose: a loop
+ * that tells the model of those and goes on does not go on after this. */
+export class NotGuardedError extends Error {
+  override name = 'NotGuardedError';
+}
+
+/** @internal A browser driver's error as one that may be shown: which kind of trouble it was, in
+ * the library's words, as a `kind` unless it was one of ours before. Nothing of the driver's is
+ * kept, neither its text nor the error itself. */
+export function browserError(wasm: Wasm, failure: unknown, kind: typeof BrowserError | typeof NotGuardedError = BrowserError): Error {
+  const [name, message] = failure instanceof Error ? [failure.name, failure.message] : ['', String(failure)];
+  const ours = [NotGuardedError, BrowserError].find((ours) => failure instanceof ours);
+  return new (failure instanceof NotGuardedError ? NotGuardedError : kind)(wasm.trouble(ours ? message : `${name}: ${message}`));
 }
 
 /** What a run says when it cannot read the page it is to begin with. */
@@ -26,19 +47,59 @@ export interface Browser {
   /** The page as text: its address and its accessibility tree with a reference on every
    * element (the text of Playwright MCP's `browser_snapshot`). */
   snapshot(): Promise<string>;
-  /** Run `script` (a function of one element, as JavaScript source) on the element `target`
-   * refers to and give its result as JSON text, or `undefined` if the element cannot be
-   * reached. */
-  probe(target: string, script: string): Promise<string | undefined>;
-  /** Carry out one call (a tool of Playwright MCP by name, with its arguments). Throws
-   * `BrowserError` when the browser could not. */
+  /**
+   * Run `script` (a function of one element, as JavaScript source) on the element `target`
+   * refers to. Resolves to `Looked`: its result as JSON text, and where the element is, as the
+   * browser's driver knows it. A text alone is a look without the second, and no login and no
+   * card is used then; `undefined` is an element that cannot be reached.
+   */
+  probe(target: string, script: string): Promise<string | Looked | undefined>;
+  /** Carry out one call (a tool of Playwright MCP by name, with its arguments), on the very
+   * element that `probe` was last asked about for its target, and on none that came in its place.
+   * A text is written into that element and never typed through the page's keyboard, which goes
+   * to whatever has the focus.
+   * Throws `BrowserError` when the browser could not. */
   call(tool: string, args: Record<string, unknown>): Promise<void>;
+  /**
+   * Stop the page's requests that would take something typed to a place it may not go, for as
+   * long as the task runs: a second hold on that, after the look at the button, and one that
+   * goes by the request itself whatever the page's markup said.
+   *
+   * `refused` is asked of every request that takes the page, or a frame or a window of it,
+   * somewhere, and gives the reason it may not go, or `undefined`. Resolves to what takes the
+   * hold off again. A browser that cannot stop a request leaves this out. Where the hold cannot
+   * be put on, or a later `call` finds that it cannot be kept, that throws `NotGuardedError`.
+   */
+  guard?(refused: LeaveRefused): Promise<() => Promise<void>>;
+}
+
+/** A request of the browser's that goes somewhere: its address, and what it sends if anything. */
+export interface Leaving {
+  url: string;
+  contentType?: string;
+  body?: Uint8Array;
+}
+
+/** Why a request may not go, or `undefined` if it may. */
+export type LeaveRefused = (request: Leaving) => string | undefined;
+
+/** What a look at one control gives. */
+export interface Looked {
+  /** What the script said, as JSON text. It runs in the page, which can answer in its place. */
+  answer: string;
+  /**
+   * Where the element is: the address of the document it is in, then of the frame around that,
+   * and so on, with the page's own address last. They are the browser driver's to say, by a
+   * handle on that very element, and never taken from what a page says or from `answer`. A
+   * frame's document that its parent is kept from is `'null'`, whatever its address.
+   */
+  frames: string[];
 }
 
 /** Looks at one control of the page: given the browser's reference for it and the probe (a
- * function of one element, as JavaScript source), runs the probe on that element and gives
- * the result as JSON text, or `undefined` if it could not. `Browser.probe` is one. */
-export type Look = (target: string, script: string) => Promise<string | undefined>;
+ * function of one element, as JavaScript source), runs the probe on that element and gives what
+ * `Browser.probe` does, which is one. */
+export type Look = (target: string, script: string) => Promise<string | Looked | undefined>;
 
 /**
  * The values a task may type, and the sites each saved login belongs to.
@@ -48,7 +109,7 @@ export type Look = (target: string, script: string) => Promise<string | undefine
  * ['acme.example'] }` lets `login.acme.*` be used on `acme.example` and hosts under it, and
  * nowhere else.
  *
- * The vault never leaves the device, and its values show in no log.
+ * Its values show in no log.
  */
 export class Vault {
   readonly #values: [string, string][];
@@ -73,11 +134,11 @@ export class Vault {
   }
 
   toString(): string {
-    return `Vault(${this.#values.length} entries)`;
+    return `Vault(${this.size} entries)`;
   }
 
   toJSON(): { entries: number } {
-    return { entries: this.#values.length };
+    return { entries: this.size };
   }
 
   [Symbol.for('nodejs.util.inspect.custom')](): string {
@@ -152,6 +213,12 @@ export interface ScribeResult {
   heldBack: HeldBack[];
   /** What the browser could not carry out, one line a failed call. */
   browserErrors: string[];
+  /** What the task did that nobody asked for, a sentence each: a form or a link it stopped as
+   * it left. */
+  notes: string[];
+  /** What lay over what was to be pressed, in a sentence, where something did: the likely
+   * reason a task got no further. */
+  inTheWay?: string;
 }
 
 export interface TaskOptions {
@@ -179,11 +246,6 @@ function stepOf(json: string): Step {
   if (given.stop) return { kind: 'stop', reason: given.stop, heldBack };
   const calls = (given.calls ?? []).map((call) => new Call(call.action, call.tool, call.arguments, call.look_again ?? false));
   return { kind: 'act', calls, heldBack };
-}
-
-function firstLine(error: Error): string {
-  const lines = error.message.split('\n').map((line) => line.trim());
-  return (lines.find((line) => line) ?? error.name).slice(0, 160);
 }
 
 /** One thing the user asked for, as a loop of steps on a page. */
@@ -231,24 +293,47 @@ export class ScribeTask {
    * `snapshot` is the page as text (see `Browser.snapshot`). `look` looks at a control of
    * the live page (see `Look`); it is called for every control once the reply has come, just
    * before acting. `facts` is the same taken earlier, by the control's short id, for a saved
-   * snapshot. A control nobody looked at is refused.
+   * snapshot. A control nobody looked at is refused, and no login and no card is used where the
+   * look does not say which frames the control is in (`Looked`).
    *
    * Resolves to an `Act` (make its calls in the browser, asking `pressRefused` before each
-   * with `lookAgain`, tell `browserErrors` what failed, take a new snapshot and step again) or a `Stop`. A network or server failure rejects.
+   * with `lookAgain`, tell `browserErrors` what failed, take a new
+   * snapshot and step again) or a `Stop`. A network or server failure rejects. A session that
+   * the task opened itself and that is over by now is asked for anew, once.
    */
-  async step(snapshot: string, options: { look?: Look; facts?: Record<string, string> } = {}): Promise<Step> {
+  step(snapshot: string, options: { look?: Look; facts?: Record<string, string | Looked> } = {}): Promise<Step> {
+    return this.#around.devices.during(() => this.#step(snapshot, options));
+  }
+
+  async #step(snapshot: string, options: { look?: Look; facts?: Record<string, string | Looked> }): Promise<Step> {
     if (options.look && options.facts) throw new UnusableError('give look or facts, not both');
+    const task = await this.#task();
     // Nothing has to be set up first: a device never set up for the model is set up now.
     await this.#around.firstRun(this.#scribe.model);
-    const session = await this.session();
-    const task = await this.#task();
+    const own = this.#options.session === undefined;
     const script = (await this.#around.devices.wasm()).probe();
     const { look, facts } = options;
     // The whole step is the library's: the page read and sealed, counted under its key,
     // sent, its reply opened and judged, and every control looked at once the reply has
     // come, whether or not it opened. What is given here is how a control is looked at.
     const looked = look ? (target: string) => look(target, script) : (_target: string, id: string) => facts?.[id];
-    return stepOf(await this.#scribe.stepped(session, task, snapshot, looked));
+    const go = async () => stepOf(await this.#scribe.stepped(await this.session(), task, snapshot, looked));
+    return go().catch((failure: unknown) => {
+      if (!own || !(failure instanceof RefusedError) || failure.code !== 'session_not_ready') throw failure;
+      this.#session = undefined;
+      return go();
+    });
+  }
+
+  /**
+   * For a loop of your own: stop what would take something typed to a place it may not go
+   * (`Browser.guard`). Resolves to what takes the hold off again, which is to be called when the
+   * loop is over. `run` does this by itself. On a browser that cannot do it, nothing happens.
+   */
+  async guard(browser: Browser): Promise<() => Promise<void>> {
+    const task = await this.#task();
+    const off = await this.#browsed(async () => browser.guard?.((request) => task.leaveRefused(request.url, request.contentType, request.body)), NotGuardedError);
+    return async () => void (off && (await this.#browsed(off)));
   }
 
   /**
@@ -259,39 +344,69 @@ export class ScribeTask {
   async pressRefused(call: Call, look: Look): Promise<HeldBack | undefined> {
     const task = await this.#task();
     const script = (await this.#around.devices.wasm()).probe();
-    const why = task.pressRefused(call.action, await look(String(call.arguments.target), script));
+    const looked = await look(String(call.arguments.target), script);
+    const { answer, frames } = typeof looked === 'object' ? looked : { answer: looked, frames: undefined };
+    const why = task.pressRefused(call.action, answer, frames);
     return why === undefined ? undefined : { action: call.action, why };
   }
 
   /** What the browser said went wrong with the calls of the step just made, one text a
-   * failed call. The model reads them at the next step. */
-  async browserErrors(errors: string[]): Promise<void> {
-    (await this.#task()).browserErrors(errors);
+   * failed call: the call's `action`, a colon and the error. The model reads which kind of
+   * trouble each was, and nothing of the browser driver's words. Resolves to what it reads, a
+   * line for each, which is what to show or log. */
+  async browserErrors(errors: string[]): Promise<string[]> {
+    return (await this.#task()).browserErrors(errors);
   }
 
   /** Run the task on a browser until it stops. A page that is closed, or cannot be read,
    * throws `BrowserError` before a session is asked for. */
-  async run(browser: Browser): Promise<ScribeResult> {
+  run(browser: Browser): Promise<ScribeResult> {
+    return this.#around.devices.during(() => this.#run(browser));
+  }
+
+  async #run(browser: Browser): Promise<ScribeResult> {
     // Read first: a session may start a machine, which takes minutes, and this page is what
     // it would be for.
     let snapshot: string;
     try {
       snapshot = await browser.snapshot();
-    } catch (cause) {
-      throw new BrowserError(UNREADABLE, { cause });
+    } catch {
+      // (Not why: the driver's error may have in it what the page has.)
+      throw new BrowserError(UNREADABLE);
     }
     await this.session();
+    // From before the first thing is typed until the task is over.
+    const letGo = await this.guard(browser);
+    try {
+      return await this.#loop(browser, snapshot);
+    } finally {
+      await letGo();
+    }
+  }
+
+  async #loop(browser: Browser, snapshot: string): Promise<ScribeResult> {
     const heldBack = new Map<string, HeldBack>();
     const hold = (items: HeldBack[]) => items.forEach((item) => heldBack.set(`${item.action}\n${item.why}`, item));
     const browserErrors: string[] = [];
     let calls = 0;
-    const look: Look = (target, script) => browser.probe(target, script);
+    const look: Look = (target, script) => this.#browsed(() => browser.probe(target, script));
     for (;;) {
       const step = await this.step(snapshot, { look });
       hold(step.heldBack);
       if (step.kind === 'stop') {
         const pages = await this.pagesSent();
-        return { stop: step, done: step.reason === 'done', pages, calls, heldBack: [...heldBack.values()], browserErrors };
+        const task = await this.#task();
+        const inTheWay = task.inTheWay();
+        return {
+          stop: step,
+          done: step.reason === 'done',
+          pages,
+          calls,
+          heldBack: [...heldBack.values()],
+          browserErrors,
+          notes: task.notes(),
+          ...(inTheWay === undefined ? {} : { inTheWay }),
+        };
       }
       const errors: string[] = [];
       for (const call of step.calls) {
@@ -303,17 +418,26 @@ export class ScribeTask {
           }
         }
         try {
-          await browser.call(call.tool, call.arguments);
+          await this.#browsed(() => browser.call(call.tool, call.arguments));
           calls += 1;
         } catch (failure) {
+          // (Without its hold the task is over: `NotGuardedError`.)
           if (!(failure instanceof BrowserError)) throw failure;
           // The model reads what went wrong and tries again.
-          errors.push(`${call.action}: ${firstLine(failure)}`);
+          errors.push(`${call.action}: ${failure.message}`);
         }
       }
-      browserErrors.push(...errors);
-      await this.browserErrors(errors);
-      snapshot = await browser.snapshot();
+      browserErrors.push(...(await this.browserErrors(errors)));
+      snapshot = await this.#browsed(() => browser.snapshot());
+    }
+  }
+
+  /** Something the browser is asked for: what its driver throws goes no further than here. */
+  async #browsed<T>(work: () => Promise<T>, kind?: typeof NotGuardedError): Promise<T> {
+    try {
+      return await work();
+    } catch (failure) {
+      throw browserError(await this.#around.devices.wasm(), failure, kind);
     }
   }
 
@@ -353,7 +477,7 @@ export class Scribe extends Model {
     session: Session,
     task: Module.Form,
     snapshot: string,
-    look: (target: string, id: string) => string | undefined | Promise<string | undefined>,
+    look: (target: string, id: string) => ReturnType<Look> | string | Looked | undefined,
   ): Promise<string> {
     return this.request<string>((device) => device.step(session.json(), task, snapshot, look));
   }

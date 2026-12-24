@@ -30,7 +30,9 @@ export interface Taught {
   /** Texts whose reply could not be used. They taught nothing. Do not teach again because
    * of them. */
   dropped: number;
-  /** Texts longer than the model reads, taught from their beginning alone. */
+  /** How many texts were longer than the model reads and taught from their beginning alone. */
+  textsCutShort: number;
+  /** @deprecated The old name of `textsCutShort`, kept for one version. */
   cutShort: number;
   /** Whether the device now holds the labels. False when some label was left with no text
    * at all; whatever was held under the name before is then still there. */
@@ -78,21 +80,23 @@ export class Cascade extends Model {
    * Resolves to a `Taught`. Read `taught.kept`: when a label was left with no text whose
    * reply could be used, nothing is kept. A set kept under the name before is replaced only
    * by a whole new one. Fewer than two labels, a label twice, or a label with neither a
-   * description nor an example throws `UnusableError` before a session is asked for or anything
-   * is sent. A network or
+   * description nor an example throws `UnusableError` before a session is asked for or any of
+   * them is sent (the first use of the model sets the device up first). A network or
    * server failure rejects, and the labels may be taught again after it.
    */
-  async teach(
+  teach(
     name: string,
     labels: Label[],
     options: { onProgress?: (progress: TextProgress) => void; session?: Session } = {},
   ): Promise<Taught> {
-    const given = JSON.stringify(
-      labels.map((label) => ({ label: label.label, description: label.description ?? '', examples: label.examples ?? [] })),
-    );
-    const session = options.session ?? (await this.checked((device) => device.checkTeach(name, given)));
-    const taught = JSON.parse(await this.request<string>((device) => device.teach(session.json(), name, given, hearing(options.onProgress)))) as { labels: string[]; taught: number[]; dropped: number; cut_short: number; kept: boolean };
-    return { labels: taught.labels, taught: taught.taught, dropped: taught.dropped, cutShort: taught.cut_short, kept: taught.kept };
+    return this.during(async () => {
+      const given = JSON.stringify(
+        labels.map((label) => ({ label: label.label, description: label.description ?? '', examples: label.examples ?? [] })),
+      );
+      const session = options.session ?? (await this.checked((device) => device.checkTeach(name, given)));
+      const taught = JSON.parse(await this.request<string>((device) => device.teach(session.json(), name, given, hearing(this.around.devices, options.onProgress)))) as { labels: string[]; taught: number[]; dropped: number; cut_short: number; kept: boolean };
+      return { labels: taught.labels, taught: taught.taught, dropped: taught.dropped, textsCutShort: taught.cut_short, cutShort: taught.cut_short, kept: taught.kept };
+    });
   }
 
   /**
@@ -105,17 +109,19 @@ export class Cascade extends Model {
    * changed. Labels that were never taught, or were taught with the other of the two models,
    * throw `NotSetUpError` before a session is asked for or anything is sent.
    */
-  async classify(name: string, text: string, options: { most?: number; session?: Session } = {}): Promise<Sorted | undefined> {
-    // A text that got no label before is known here: no session, and so no machine, for it.
-    const known =
-      !options.session &&
-      (await this.looked<boolean>(
-        (device) => device.knownToHaveNoLabel(name, text),
-        async () => (await this.labels(name)) === undefined,
-      ));
-    if (known) return undefined;
-    const session = options.session ?? (await this.session());
-    return sortedOf(await this.request((device) => device.classify(session.json(), name, text, options.most ?? 1)));
+  classify(name: string, text: string, options: { most?: number; session?: Session } = {}): Promise<Sorted | undefined> {
+    return this.during(async () => {
+      // A text that got no label before is known here: no session, and so no machine, for it.
+      const known =
+        !options.session &&
+        (await this.looked<boolean>(
+          (device) => device.knownToHaveNoLabel(name, text),
+          async () => (await this.labels(name)) === undefined,
+        ));
+      if (known) return undefined;
+      const session = options.session ?? (await this.session());
+      return sortedOf(await this.request((device) => device.classify(session.json(), name, text, options.most ?? 1)));
+    });
   }
 
   /**
@@ -127,9 +133,11 @@ export class Cascade extends Model {
    * until this device's key has been changed, and then sends the text again by itself. Any
    * other text throws `UnusableError`. The rest is as in `classify`.
    */
-  async classifyAgainByHand(name: string, text: string, options: { most?: number; session?: Session } = {}): Promise<Sorted | undefined> {
-    const session = options.session ?? (await this.again((device) => device.checkClassifyAgain(name, text)));
-    return sortedOf(await this.request((device) => device.classifyAgainByHand(session.json(), name, text, options.most ?? 1)));
+  classifyAgainByHand(name: string, text: string, options: { most?: number; session?: Session } = {}): Promise<Sorted | undefined> {
+    return this.during(async () => {
+      const session = options.session ?? (await this.again((device) => device.checkClassifyAgain(name, text)));
+      return sortedOf(await this.request((device) => device.classifyAgainByHand(session.json(), name, text, options.most ?? 1)));
+    });
   }
 
   /** The labels taught as `name`, in the order they were given, or `undefined` when none

@@ -7,6 +7,8 @@ use std::fmt;
 
 use serde::Deserialize;
 
+use crate::shown::took;
+
 /// A storage link: one request, with exactly this method, address and headers and no
 /// account's token, moves one object. Its address is the whole permission, so `Debug`
 /// leaves it out.
@@ -49,13 +51,13 @@ pub struct Release {
     /// The model without its number, as calls name it: `tacet`.
     pub model: String,
     /// The class of secret key the service has the model in (`actions`, `spans`,
-    /// `vectors`): its bookkeeping, which says which of an account's bundles the model's
+    /// `embeddings`): its bookkeeping, which says which of an account's bundles the model's
     /// sessions run on. A device takes its class from its own table
     /// ([`crate::class::Class`]) and refuses a release that states another.
     #[serde(default)]
     pub class: Option<String>,
-    /// The chain it is on: the SHA-256 of its `params.txt`. Models on one chain take the
-    /// same key bundle.
+    /// The chain it is on: the SHA-256 of its `params.txt`. Models of one class on one chain
+    /// take the same key bundle.
     pub chain: String,
     pub params: ReleaseFile,
     pub client_model: ReleaseFile,
@@ -93,7 +95,7 @@ pub struct Bundle {
     #[serde(default)]
     pub class: Option<String>,
     /// The chain its keys are for: the SHA-256 of that chain's `params.txt`. Every model
-    /// on the chain takes it.
+    /// of its class on the chain takes it.
     pub chain: String,
     pub size: u64,
     pub part_size: u64,
@@ -105,8 +107,8 @@ pub struct Bundle {
     #[serde(default)]
     pub arrived: Vec<Arrived>,
     /// While it is being uploaded: the account's ready bundle, which completing this one
-    /// replaces. An account has one, so these are another device's keys, or this
-    /// device's for another chain.
+    /// replaces. An account has one a class, so these are another device's keys for the class,
+    /// or this device's for another chain.
     #[serde(default)]
     pub replaces: Option<String>,
     /// On the answer that completes it: the bundle it replaced.
@@ -268,6 +270,9 @@ pub struct Session {
     /// Set by the library on a session it opened because this device's key had just changed:
     /// what is waited for then is the new key.
     pub switching: bool,
+    /// Set by the library where the estimate is longer than one it has said already for this
+    /// session: a time that goes up reads as a fault, so that is said in words.
+    pub slower: bool,
 }
 
 /// A session as it arrives: more or less of it, from a service that is older or newer than
@@ -340,6 +345,7 @@ impl From<SessionAsSent> for Session {
             under_way,
             explain_wait: false,
             switching: false,
+            slower: false,
         }
     }
 }
@@ -368,6 +374,11 @@ const MINUTES: f64 = 120.0;
 impl Session {
     pub fn is_ready(&self) -> bool {
         self.state == SessionState::Ready
+    }
+
+    /// On its way, and past the wait for a machine as far as the library can tell.
+    pub(crate) fn is_under_way(&self) -> bool {
+        self.under_way || (self.state == SessionState::Queued && self.reason.is_some_and(|reason| reason != Reason::Capacity))
     }
 
     /// Over, one way or the other; a new one may be asked for.
@@ -422,12 +433,12 @@ impl Session {
         }
     }
 
-    fn on_enterprise(&self) -> bool {
+    pub(crate) fn on_enterprise(&self) -> bool {
         self.plan.as_deref() == Some("enterprise")
     }
 
     /// Why a session waits, ended or failed, in a sentence, where there is one for it.
-    fn why(&self) -> Option<&'static str> {
+    pub(crate) fn why(&self) -> Option<&'static str> {
         Some(match (self.state, self.reason?) {
             (SessionState::Queued, Reason::Capacity) => SHORT,
             (SessionState::Ended | SessionState::Failed, Reason::Capacity) => STAYED_SHORT,
@@ -435,8 +446,8 @@ impl Session {
                 Reason::Idle => "The session ended after a few minutes without a request.",
                 Reason::EndedByAccount => "The session was ended from this account.",
                 Reason::KeysReplaced => "The session ended because other keys of this account replaced the ones it used.",
-                Reason::KeysRemoved => "The session ended because this account's keys were removed.",
-                Reason::KeysExpired => "The session ended because the service has deleted this account's keys, which it keeps for a limited time. The set-up sends them again.",
+                Reason::KeysRemoved => "The session ended because this account's keys were deleted. The next request makes and sends new ones.",
+                Reason::KeysExpired => "The session ended because the service has deleted this account's keys, which it keeps for a limited time. The next request makes and sends new ones.",
                 Reason::AccessRemoved => "The session ended because this account no longer has access to BlindAPI.",
                 Reason::AccountLimit => "The session ended because this account reached its limit.",
                 Reason::Capacity | Reason::Service => OUR_SIDE,
@@ -454,9 +465,15 @@ impl Session {
         }
     }
 
-    /// Whether it is over because the service was short of capacity.
-    pub(crate) fn found_no_machine(&self) -> bool {
-        self.is_over() && self.reason == Some(Reason::Capacity)
+    /// What is waited for, for a line that says only that it goes on, after so many seconds.
+    pub(crate) fn still(&self, waited: f64) -> String {
+        let what = match self.state {
+            _ if self.switching => "waiting for the service to take up the new key",
+            _ if self.is_under_way() => "getting your session ready",
+            SessionState::Queued => "waiting for a machine",
+            _ => "starting a machine",
+        };
+        format!("still {what}, {} so far", took(waited))
     }
 
     fn state_line(&self) -> String {
@@ -477,7 +494,10 @@ impl Session {
         }
         .to_string();
         if let (Some(seconds), false) = (self.estimate, self.is_ready()) {
-            text.push_str(&to_go(seconds));
+            match self.slower {
+                true => text.push_str(", slower than usual"),
+                false => text.push_str(&to_go(seconds)),
+            }
         }
         text
     }
@@ -508,8 +528,8 @@ pub struct PageRecord {
     /// does not say.
     #[serde(default)]
     pub compute_seconds: Option<f64>,
-    /// The streams the page's ciphertexts carried (a stream is
-    /// 64 tokens of a page or one window of a text, and a ciphertext carries one or two);
+    /// The streams the page's ciphertexts carried (a stream is 64 tokens, of a page or of a
+    /// text's window, and a ciphertext carries one or two);
     /// `None` until the page is done, and from a service that does not count them.
     #[serde(default)]
     pub streams: Option<u64>,

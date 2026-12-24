@@ -18,7 +18,7 @@ use blindapi::{Class, Core, Device, Error, Renewed, Retired, Session, Stop, Stor
 use serde_json::Value;
 use support::bench::{answerer, model_bytes, Bench};
 use support::fake::{self, Fake};
-use support::shared::{program, renewed_by_another, Between, Hooked, Shared};
+use support::shared::{program, renewed_by_another, Between, Hooked, Shared, GOING};
 use support::{count_name, earlier_count_name, form, looked, pages, secret_name, text, vault};
 
 const NOTE: &str = "actions-rotation.json";
@@ -548,7 +548,7 @@ fn an_answer_about_one_renewal_switches_no_other() {
     answerer_by_the_store(&bench, &shared);
     due(&shared, &bench.params);
     // A renewal stopped after it asked for the switch.
-    shared.writes_left.set(Some(2));
+    shared.writes_left.set(Some(GOING + 2));
     assert!(program(fake, &shared, None).renew(true, |_| {}).is_err());
     shared.writes_left.set(None);
     assert_eq!(note(&shared).unwrap()["asked"], true);
@@ -591,7 +591,7 @@ fn a_set_up_after_a_switch_nobody_noted_settles_it() {
     let first = key(&shared, &bench.params).unwrap();
     due(&shared, &bench.params);
     let old_bundle = fake.current_id();
-    shared.writes_left.set(Some(2));
+    shared.writes_left.set(Some(GOING + 2));
     assert!(program(fake, &shared, None).renew(true, |_| {}).is_err());
     shared.writes_left.set(None);
     let new_bundle = fake.current_id();
@@ -690,7 +690,7 @@ fn a_switch_puts_its_key_in_the_place_of_no_other() {
     program(fake, &shared, None).set_up(|_| {}).unwrap();
     due(&shared, &bench.params);
     // Stopped after it noted that the server had made its switch.
-    shared.writes_left.set(Some(3));
+    shared.writes_left.set(Some(GOING + 3));
     assert!(program(fake, &shared, None).renew(true, |_| {}).is_err());
     shared.writes_left.set(None);
     assert_eq!(note(&shared).unwrap()["switched"], true);

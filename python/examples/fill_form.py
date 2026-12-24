@@ -1,13 +1,9 @@
-import logging
 import os
 
 from playwright.sync_api import sync_playwright
 
 from blindapi import BlindAPI, Vault
 from blindapi.playwright import PlaywrightBrowser
-
-# Show what the client is doing as it works. Without this line the library logs nothing.
-logging.basicConfig(level=logging.INFO)
 
 # This device is signed in already: `blindapi sign-in` in a terminal, or client.sign_in().
 client = BlindAPI("https://api.example")

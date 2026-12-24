@@ -27,6 +27,28 @@ export interface Store {
    * is a store with one user, and the library then reads and writes.
    */
   update?(name: string, change: (kept: Uint8Array | undefined) => Uint8Array | undefined): Promise<void>;
+  /** How much more the store can hold, or `undefined` where it cannot say. The library asks
+   * before it downloads a model's files or makes keys, and stops there where there is too
+   * little. */
+  room?(): Promise<Room | undefined>;
+}
+
+/** What a store can still hold. */
+export interface Room {
+  /** Bytes that can still be written there. */
+  free: number;
+  /** Where that is, for a person: a folder, or the browser's storage. */
+  place: string;
+  /** How a person has things kept elsewhere, in a sentence, if there is a setting for it. */
+  setting?: string;
+}
+
+/** What went wrong while something was being kept in `place`: a full disk in words of its own.
+ * Nothing half written is left behind. */
+export function notKept(failure: unknown, place: string): unknown {
+  const { code, name } = (failure ?? {}) as { code?: unknown; name?: unknown };
+  if (!['ENOSPC', 'EDQUOT', 'EFBIG'].includes(String(code)) && name !== 'QuotaExceededError') return failure;
+  return new StoreError(`there is no space left for ${place}. What was half written is gone; make some space, and try again`, { cause: failure });
 }
 
 /** A store in memory, for a device that keeps nothing between runs: its keys are made again every time. */

@@ -4,7 +4,7 @@ description = "BlindAPI client: private inference on encrypted data, with the ke
 readme = "README.md"
 requires-python = ">=3.9"
 # The package's own version, apart from the Rust crates'. A version number can never be used again on PyPI, even for a file that was removed.
-version = "0.1.0a4"
+version = "0.1.0a5"
 # The licence is our own text (LICENSE). Both files are copied in from the repository's root
 # when a package is built, so that it carries them.
 license = "LicenseRef-BlindAPI-Client"
@@ -28,7 +28,7 @@ dependencies = []
 Homepage = "https://blindapi.ai"
 Documentation = "https://blindapi.ai/docs"
 # The very source a package is built from. ci/build-release.sh adds the commit in its own copy.
-Source = "https://github.com/blindapi/blindapi-client/tree/v0.1.0a4"
+Source = "https://github.com/blindapi/blindapi-client/tree/v0.1.0a5"
 
 [project.scripts]
 # The command a terminal gets: the Rust library's own program, inside the extension.
@@ -36,12 +36,12 @@ blindapi = "blindapi._cli:main"
 
 [project.optional-dependencies]
 # For blindapi.playwright, the adapter that runs a task on a Playwright page.
-playwright = ["playwright>=1.56"]
+playwright = ["playwright>=1.59"]
 
 [dependency-groups]
 # The tests run on Python 3.10 on: the pytest that still takes 3.9 has a known flaw in how
 # it makes temporary folders.
-dev = ["pytest>=9.0.3; python_version >= '3.10'", "playwright>=1.56"]
+dev = ["pytest>=9.0.3; python_version >= '3.10'", "playwright>=1.59"]
 
 [build-system]
 requires = ["maturin>=1.9.4,<2"]

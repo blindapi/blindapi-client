@@ -9,6 +9,7 @@ mod support;
 
 use blindapi::crypto::{Chain, KeyMaker, Secret, Seeds};
 use blindapi::store::{self, Memory};
+use blindapi::transport::{Method, Request, Response, Transport};
 use blindapi::{Device, Error, Progress, RestOutcome, Step, Store, Task};
 use serde_json::Value;
 use support::bench::Bench;
@@ -644,6 +645,33 @@ fn a_device_knows_by_itself_whether_the_rest_is_still_to_send() {
     assert_eq!(device.rest_waiting(), Ok(false));
 }
 
+/// The keys are deleted on the service while their rest is on its way, and another program
+/// makes new ones (`gone.rs`): nothing more is sent of the old key's, by itself, and the rest
+/// of the new key's goes up after it.
+#[test]
+fn a_rest_whose_keys_are_gone_is_sent_no_further() {
+    use support::shared::{program, Between, Shared};
+    let (bench, _) = bench();
+    let shared = Shared::default();
+    program(&bench.fake, &shared, None).set_up(|_| {}).unwrap();
+    let old = shared.get(&support::secret_name(&bench.params)).unwrap();
+    let between = Between::new(&bench.fake, "/rest/parts/", || {
+        bench.fake.drop_keys(Some("deleted"));
+        let mut other = program(&bench.fake, &shared, None);
+        assert_eq!(other.mend("no_bundle"), Ok(blindapi::Mend::SendKeys));
+        other.set_up_by_itself(|_| {}).unwrap();
+    });
+    between.times.set(1);
+    let mut slow = Device::new(fake::BASE, &between, shared.clone()).unwrap();
+    slow.sign(blindapi::Token::new(fake::TOKEN));
+    assert_eq!(slow.send_rest(|_| {}), Ok(RestOutcome::Gone));
+    assert!(bench.fake.state.borrow().rest_parts_received.is_empty(), "no part of the old key's went after that");
+    assert!(shared.get(&support::secret_name(&bench.params)).unwrap() != old);
+    let mut next = program(&bench.fake, &shared, None);
+    assert_eq!((next.rest_waiting(), next.send_rest(|_| {})), (Ok(true), Ok(RestOutcome::Arrived)));
+    assert!(next.keys_held().unwrap().unwrap().whole);
+}
+
 /// Another program changes the key while the rest of the old bundle is on its way, and has
 /// begun the new one's rest by then: the slower program ends, and leaves that to be carried on.
 #[test]
@@ -683,4 +711,93 @@ fn a_rest_that_ends_with_its_bundle_leaves_the_next_ones_alone() {
     }
     assert!(bench.fake.rest().unwrap() == (expected, true));
     assert_eq!(program(&bench.fake, &shared, None).rest_waiting(), Ok(false));
+}
+
+/// The service that says each time that none of the rest has arrived, gives one receipt as often as
+/// there are parts, refuses each part once, or loses the rest when a part does not arrive: by itself
+/// a device begins three for a bundle, and sends no more of them than three times its size. By hand
+/// it may be asked for again.
+#[test]
+fn a_rest_that_never_arrives_is_not_sent_without_end() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum How {
+        Nothing,
+        OneReceipt,
+        RefusesOnce,
+        Loses,
+    }
+    struct NothingThere<'a>(&'a Fake, &'a std::cell::Cell<usize>, How, std::cell::RefCell<std::collections::BTreeSet<String>>);
+    impl Transport for NothingThere<'_> {
+        fn send(&self, request: Request) -> Result<Response, String> {
+            let read = request.method == Method::Get && request.url.contains("/bundles/");
+            if request.method == Method::Put {
+                self.1.set(self.1.get() + request.body.as_ref().map_or(0, Vec::len));
+                if self.2 == How::RefusesOnce && !self.3.borrow_mut().remove(&request.url) {
+                    self.3.borrow_mut().insert(request.url);
+                    return Ok(Response { status: 403, headers: Vec::new(), body: Vec::new() });
+                }
+            }
+            if request.url.ends_with("/rest/complete/") {
+                return Err("no answer".into());
+            }
+            let mut answer = self.0.send(request)?;
+            if read {
+                let mut said: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+                if let Some(there) = said["rest"]["arrived"].as_array().cloned() {
+                    let first = there.first().filter(|_| self.2 == How::OneReceipt);
+                    said["rest"]["arrived"] = first.map_or(Vec::new(), |first| vec![first.clone(); 9]).into();
+                    answer.body = serde_json::to_vec(&said).unwrap();
+                }
+            }
+            Ok(answer)
+        }
+    }
+    for how in [How::Nothing, How::OneReceipt, How::RefusesOnce, How::Loses] {
+        let loses = how == How::Loses;
+        let (bench, _) = bench();
+        let mut memory = Memory::new();
+        signed_in(&bench.fake, &mut memory).set_up(|_| {}).unwrap();
+        let mark = bench.fake.log().len();
+        let went = std::cell::Cell::new(0);
+        let begun = || bench.fake.since(mark).iter().filter(|call| call.starts_with("POST") && call.ends_with("/rest/")).count();
+        let (mut runs, mut size) = (0, 0);
+        while signed_in(&bench.fake, &mut memory).rest_waiting().unwrap() {
+            runs += 1;
+            assert!(runs < 20);
+            bench.fake.state.borrow_mut().knobs.lose_rest_part = loses.then_some(3);
+            let mut device = Device::new(fake::BASE, NothingThere(&bench.fake, &went, how, Default::default()), &mut memory).unwrap();
+            device.sign(blindapi::Token::new(fake::TOKEN));
+            let ended = device.send_rest(|progress| {
+                if let Progress::Rest { of, .. } = progress {
+                    size = of as usize;
+                }
+            });
+            assert!(matches!(&ended, Err(_) | Ok(RestOutcome::Refused)), "{ended:?}");
+            if loses {
+                bench.fake.give_up_rest();
+            }
+        }
+        assert!(begun() <= 3 && went.get() <= 3 * size && runs >= 2, "{how:?}: begun {}, {} of {size} bytes, {runs} runs", begun(), went.get());
+        // Asked for by hand.
+        bench.fake.state.borrow_mut().knobs.lose_rest_part = None;
+        let mut device = signed_in(&bench.fake, &mut memory);
+        assert_eq!(device.send_rest_again(|_| {}).unwrap(), RestOutcome::Arrived);
+    }
+}
+
+/// A service that cuts the keys into parts which do not make them: nothing goes.
+#[test]
+fn a_cut_that_does_not_add_up_is_refused() {
+    for (parts, part_size) in [(1, 1), (1000, 1 << 20), (0, 1 << 20), (3, 0)] {
+        let bench = Bench::new();
+        *bench.fake.state.borrow_mut().rewrite.borrow_mut() = Some(Box::new(move |body| {
+            if body.get("part_size").is_some() {
+                (body["parts"], body["part_size"]) = (parts.into(), part_size.into());
+            }
+        }));
+        let mut memory = Memory::new();
+        let refused = signed_in(&bench.fake, &mut memory).set_up(|_| {});
+        assert!(matches!(&refused, Err(Error::Backend(why)) if why.contains("bytes of the keys")), "{refused:?}");
+        assert!(!bench.fake.log().iter().any(|call| call.contains("blobs/PUT")));
+    }
 }

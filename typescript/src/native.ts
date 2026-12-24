@@ -17,6 +17,7 @@
 import type * as Module from '../wasm/blindapi_wasm.js';
 import { fromModule } from './errors.js';
 import type { KeyWorkers } from './key-workers.js';
+import type { Live } from './live.js';
 import { Log } from './log.js';
 import type { Store } from './store.js';
 
@@ -28,6 +29,13 @@ export type LoadWasm = () => Promise<Wasm>;
 /** And whether there is something beside the client to make a device's keys with. */
 export type LendWorkers = () => Promise<KeyWorkers | undefined>;
 
+/** The display of the program's work, where one is to be drawn. */
+export type Shows = (wasm: Wasm) => Live | undefined;
+
+/** Where a device's work is shown: as the step that is running, for one a caller waits for; as
+ * a line under it, for one that works beside the caller's calls; or nowhere. */
+export type Shown = 'running' | 'beside' | 'nowhere';
+
 type Send = (
   method: string,
   url: string,
@@ -35,6 +43,7 @@ type Send = (
   body: Uint8Array | undefined,
   timeoutSeconds: number,
   again: boolean,
+  mostBytes: number,
 ) => Promise<{ status: number; headers: [string, string][]; body: Uint8Array }>;
 
 /** Whether a request failed because the other side had closed the connection, as Node's
@@ -44,13 +53,43 @@ function closed(failure: unknown): boolean {
   return code === 'ECONNRESET' || code === 'EPIPE' || code === 'UND_ERR_SOCKET';
 }
 
+/** An answer that goes on past what the library takes. */
+class AnswerTooLargeError extends Error {
+  override name = 'AnswerTooLargeError';
+}
+
+/** What an answer holds, counted as it arrives: past `most` bytes nothing more is read. */
+async function read(response: Response, most: number): Promise<Uint8Array> {
+  const pieces: Uint8Array[] = [];
+  let size = 0;
+  const arriving = response.body?.getReader();
+  while (arriving) {
+    const { done, value } = await arriving.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > most) {
+      await arriving.cancel().catch(() => undefined);
+      throw new AnswerTooLargeError();
+    }
+    pieces.push(value);
+  }
+  if (pieces.length === 1) return pieces[0]!;
+  const whole = new Uint8Array(size);
+  let at = 0;
+  for (const piece of pieces) {
+    whole.set(piece, at);
+    at += piece.byteLength;
+  }
+  return whole;
+}
+
 /** One request, sent exactly as the library made it: no redirect followed, nothing of the
  * page's own added (no cookie, no cache), and the answer handed back whatever its status. A
  * request that gets no answer rejects, and the library names it without its address. One the
  * library says may go `again` is sent once more when its connection turned out to be closed:
  * a server closes a kept-open one when it likes, and a program that was busy has not seen it. */
 function sender(fetch: typeof globalThis.fetch, log: Log): Send {
-  return async (method, url, headers, body, timeoutSeconds, again) => {
+  return async (method, url, headers, body, timeoutSeconds, again, mostBytes) => {
     const once = () =>
       fetch(url, {
         method,
@@ -68,7 +107,7 @@ function sender(fetch: typeof globalThis.fetch, log: Log): Send {
       await new Promise((resolve) => setTimeout(resolve, 0));
       return once();
     });
-    return { status: response.status, headers: [...response.headers], body: new Uint8Array(await response.arrayBuffer()) };
+    return { status: response.status, headers: [...response.headers], body: await read(response, mostBytes) };
   };
 }
 
@@ -93,8 +132,11 @@ export class Devices {
   readonly #send: Send;
   readonly #keysAtOnce: boolean;
   readonly #workers?: LendWorkers;
+  readonly #shows?: Shows;
+  #live?: Live;
   #token?: string;
   #wasm?: Promise<Wasm>;
+  #loaded?: Wasm;
   readonly #devices = new Map<string, Module.Device>();
   readonly #lanes = new Map<string, Promise<unknown>>();
 
@@ -107,6 +149,7 @@ export class Devices {
     keysAtOnce: boolean,
     log = new Log(),
     workers?: LendWorkers,
+    shows?: Shows,
   ) {
     this.base = base;
     this.store = store;
@@ -115,6 +158,7 @@ export class Devices {
     this.#send = sender(fetch, log);
     this.#token = token;
     this.#keysAtOnce = keysAtOnce;
+    this.#shows = shows;
     // Asked once a key bundle, by the library.
     this.#workers =
       workers &&
@@ -128,10 +172,43 @@ export class Devices {
   /** The module, read at the first use; the library's lines go to the client's logger. */
   wasm(): Promise<Wasm> {
     this.#wasm ??= this.#load().then((wasm) => {
+      this.#loaded = wasm;
       this.log.attach(wasm);
+      this.#live = this.#shows?.(wasm);
       return wasm;
     });
     return this.#wasm;
+  }
+
+  /** The display of this client's work, if one is drawn. Whether it is, is the library's to
+   * say. */
+  async live(): Promise<Live | undefined> {
+    if (this.#shows) await this.wasm();
+    return this.#live;
+  }
+
+  /** The program is ending now, and keys were still on their way: said where the client shows
+   * or logs what it does, and nowhere else. (There is no waiting for anything any more.) */
+  cutShort(): void {
+    const line = this.#loaded?.cutShort();
+    if (line === undefined) return;
+    this.log.say('info', 'blindapi.setup', line);
+    this.#live?.say(line);
+  }
+
+  /** A call of the caller's from its start to its end: what it does is shown meanwhile. */
+  async during<T>(work: () => Promise<T>): Promise<T> {
+    const live = await this.live();
+    return live ? live.during(work) : work();
+  }
+
+  /** A callback of the caller's, before which the display is taken off the screen: it may
+   * write something. */
+  settled<Given extends unknown[]>(callback: (...given: Given) => void): (...given: Given) => void {
+    return (...given) => {
+      this.#live?.settle();
+      callback(...given);
+    };
   }
 
   /**
@@ -191,8 +268,9 @@ export class Devices {
    * One call of a model's device, made after the calls asked of it before: a device does
    * one thing at a time. `lane` names a second device for the same model, for what must not
    * wait behind the model's own calls (the rest of the keys on its way, the account's calls).
+   * `shown` is where this call's work is shown.
    */
-  run<T>(model: string, work: (device: Module.Device) => Promise<T>, lane = model): Promise<T> {
+  run<T>(model: string, work: (device: Module.Device) => Promise<T>, lane = model, shown: Shown = 'running'): Promise<T> {
     const turn = async (): Promise<T> => {
       const wasm = await this.wasm();
       await this.account();
@@ -205,6 +283,10 @@ export class Devices {
         }
         if (this.#token !== undefined) device.sign(this.#token);
         this.#devices.set(lane, device);
+      }
+      if (this.#live) {
+        if (shown === 'nowhere') device.showNowhere();
+        else device.showOn(this.#live.shown, shown === 'beside');
       }
       try {
         return await work(device);

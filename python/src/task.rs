@@ -2,13 +2,15 @@
 //! Python hands them over.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::thread::ThreadId;
+use std::time::Duration;
 
 use blindapi::page::rules::Group;
 use blindapi::page::snapshot::Element;
 use blindapi::page::vault::Vault;
 use blindapi::Look;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::surroundings::Stopped;
@@ -29,16 +31,47 @@ pub fn check_vault(values: Vec<(String, String)>) -> PyResult<()> {
     vault(values, HashMap::new()).map(|_| ())
 }
 
+/// Whether a request of the browser's may go (`blindapi::Leaving`): a thing of its own beside
+/// the task, since a browser may ask in the middle of a step, which holds the task.
+#[pyclass(frozen, module = "blindapi._native")]
+pub struct Leaving {
+    inner: blindapi::Leaving,
+}
+
+#[pymethods]
+impl Leaving {
+    #[pyo3(signature = (url, kind=None, body=None))]
+    fn may_leave(&self, url: &str, kind: Option<&str>, body: Option<&[u8]>) -> bool {
+        self.inner.may_leave(url, kind, body).is_ok()
+    }
+}
+
 /// One thing the user asked for, as the library's own `Task`: it decides on the device
 /// when a page is sent and when the task is over.
 #[pyclass(frozen, module = "blindapi._native")]
 pub struct Task {
     pub inner: Arc<Mutex<blindapi::Task>>,
+    /// The thread a step is running on, which holds the task all the while.
+    pub stepping: Arc<Mutex<Option<ThreadId>>>,
 }
 
 impl Task {
-    fn locked(&self) -> std::sync::MutexGuard<'_, blindapi::Task> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The task, once nobody else has it. The interpreter is let go meanwhile: whoever has it
+    /// may need it to come to an end. A look that asks the task it is a look for would wait on
+    /// itself, and is refused.
+    fn locked(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, blindapi::Task>> {
+        loop {
+            match self.inner.try_lock() {
+                Ok(task) => return Ok(task),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            let stepping = *self.stepping.lock().unwrap_or_else(PoisonError::into_inner);
+            if stepping == Some(std::thread::current().id()) {
+                return Err(PyRuntimeError::new_err("the task was asked from inside a look of its own step"));
+            }
+            py.detach(|| std::thread::sleep(Duration::from_millis(1)));
+        }
     }
 }
 
@@ -73,44 +106,82 @@ impl Task {
         }
         Ok(Task {
             inner: Arc::new(Mutex::new(task)),
+            stepping: Arc::default(),
         })
     }
 
     /// The kinds of vault value the task may use.
-    fn allowed(&self) -> Vec<&'static str> {
-        let task = self.locked();
-        task.scope().groups().map(|group| group.name()).collect()
+    fn allowed(&self, py: Python<'_>) -> PyResult<Vec<&'static str>> {
+        let task = self.locked(py)?;
+        Ok(task.scope().groups().map(|group| group.name()).collect())
     }
 
     /// Before a press that sends a form is made: why it must not be, from what the probe says
     /// of its control now (`None` where it could not be looked at), or `None` if it may be.
-    fn press_refused(&self, action: &str, looked: Option<&str>) -> Option<String> {
-        self.locked().may_press(action, looked).err().map(|refusal| refusal.reason().to_string())
+    fn press_refused(&self, py: Python<'_>, action: &str, looked: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+        let (looked, frames) = said_of(looked)?;
+        Ok(self.locked(py)?.may_press(action, looked.as_deref(), frames).err().map(|refusal| refusal.reason().to_string()))
     }
 
-    /// What the browser said went wrong with the calls of the step just made.
-    fn browser_errors(&self, errors: Vec<String>) {
-        self.locked().browser_errors(errors);
+    /// What the browser asks before a request leaves, at any time.
+    fn leaving(&self, py: Python<'_>) -> PyResult<Leaving> {
+        Ok(Leaving { inner: self.locked(py)?.leaving() })
+    }
+
+    /// What the task stopped on its way, a sentence each.
+    fn notes(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        Ok(self.locked(py)?.notes().to_vec())
+    }
+
+    /// What lay over what was to be pressed, as a sentence.
+    fn in_the_way(&self, py: Python<'_>) -> PyResult<Option<&'static str>> {
+        Ok(self.locked(py)?.in_the_way())
+    }
+
+    /// What the browser said went wrong with the calls of the step just made, the whole of it;
+    /// gives back what is kept of each, with no value of the vault's in it.
+    fn browser_errors(&self, py: Python<'_>, errors: Vec<String>) -> PyResult<Vec<String>> {
+        Ok(self.locked(py)?.browser_errors(errors))
     }
 
     /// What the model said at the last step that opened, as `(labels, actions)`. It stays
     /// on the device.
-    fn said(&self) -> Option<(Vec<String>, Vec<String>)> {
-        let task = self.locked();
-        let said = task.said()?;
-        let actions = said.actions.iter().map(|action| action.line()).collect();
-        Some((said.labels.clone(), actions))
+    fn said(&self, py: Python<'_>) -> PyResult<Option<(Vec<String>, Vec<String>)>> {
+        let task = self.locked(py)?;
+        Ok(task.said().map(|said| (said.labels.clone(), said.actions.iter().map(|action| action.line()).collect())))
     }
 
     /// Why the task has stopped, as JSON (the library's own `Stop::json`), or `None`
     /// while it runs.
-    fn stopped(&self) -> Option<String> {
-        self.locked().stopped().map(|stop| stop.json().to_string())
+    fn stopped(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        Ok(self.locked(py)?.stopped().map(|stop| stop.json().to_string()))
     }
 
     /// Pages sent for this task so far.
-    fn sent(&self) -> usize {
-        self.locked().sent()
+    fn sent(&self, py: Python<'_>) -> PyResult<usize> {
+        Ok(self.locked(py)?.sent())
+    }
+}
+
+/// What was said of a control: the probe's answer, or `None` where it was not looked at, and the
+/// frames it is in where the answer is one that has them from the browser's driver
+/// (`blindapi.scribe.Looked`).
+pub fn said_of(looked: &Bound<'_, PyAny>) -> PyResult<(Option<String>, Option<Vec<String>>)> {
+    let said = looked.extract::<Option<String>>()?;
+    let frames = looked.getattr("frames").ok().and_then(|frames| frames.extract::<Vec<String>>().ok());
+    Ok((said, frames))
+}
+
+/// What was said of each control earlier, by its id: for a saved snapshot.
+pub struct Earlier(pub HashMap<String, (Option<String>, Option<Vec<String>>)>);
+
+impl Look for Earlier {
+    fn at(&mut self, control: &Element) -> Option<String> {
+        self.0.get(&control.id)?.0.clone()
+    }
+
+    fn frames(&mut self, control: &Element) -> Option<Vec<String>> {
+        self.0.get(&control.id)?.1.clone()
     }
 }
 
@@ -120,19 +191,25 @@ impl Task {
 pub struct PyLook {
     pub look: Py<PyAny>,
     pub stopped: Stopped,
+    /// Of the control that was looked at last.
+    pub frames: Option<Vec<String>>,
 }
 
 impl Look for PyLook {
     fn at(&mut self, control: &Element) -> Option<String> {
+        self.frames = None;
         if self.stopped.is_set() {
             return None;
         }
         Python::attach(|py| {
-            let said = self
-                .look
-                .call1(py, (&control.target, &control.id))
-                .and_then(|said| said.extract::<Option<String>>(py).map_err(PyErr::from));
-            self.stopped.unless(said).flatten()
+            let said = self.look.call1(py, (&control.target, &control.id)).and_then(|said| said_of(said.bind(py)));
+            let (said, frames) = self.stopped.unless(said)?;
+            self.frames = frames;
+            said
         })
+    }
+
+    fn frames(&mut self, _: &Element) -> Option<Vec<String>> {
+        self.frames.take()
     }
 }

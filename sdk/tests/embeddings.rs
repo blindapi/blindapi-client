@@ -156,14 +156,14 @@ fn the_embeddings_key_has_the_smaller_budget_and_a_failed_reply_releases_nothing
 #[test]
 fn only_ambers_key_and_a_file_that_states_its_rule_release_a_vector() {
     // Cascade's device, whose vectors stay: no vector leaves it, and nothing is sent to
-    // find that out. Its key is the class `vectors`'s.
+    // find that out. Its key is the class `spans`'s.
     let cascade = Bench::new("p64");
     let mut memory = Memory::new();
     let mut device = cascade.device(&mut memory);
     let session = device.session(|_| {}).unwrap();
     let mark = cascade.fake.log().len();
     let refused = device.embed(&session, "a text");
-    assert!(matches!(&refused, Err(Error::Unusable(why)) if why.contains("`embeddings`") && why.contains("`vectors`")), "{refused:?}");
+    assert!(matches!(&refused, Err(Error::Unusable(why)) if why.contains("`embeddings`") && why.contains("`spans`")), "{refused:?}");
     assert!(!cascade.fake.since(mark).iter().any(|call| call.contains("pages")));
     drop(device);
 
@@ -171,9 +171,12 @@ fn only_ambers_key_and_a_file_that_states_its_rule_release_a_vector() {
     let bench = amber();
     let mut memory = Memory::new();
     let mut device = bench.device(&mut memory);
+    // (Known before a session is asked for.)
+    assert!(matches!(device.check_teach("support", &bench.labels()), Err(Error::Unusable(why)) if why.contains("`spans`")));
+    assert!(matches!(device.check_classify("support", "a text"), Err(Error::Unusable(why)) if why.contains("`spans`")));
     let session = device.session(|_| {}).unwrap();
     let mark = bench.fake.log().len();
-    assert!(matches!(device.teach(&session, "support", &bench.labels(), |_| {}), Err(Error::Unusable(why)) if why.contains("`vectors`")));
+    assert!(matches!(device.teach(&session, "support", &bench.labels(), |_| {}), Err(Error::Unusable(why)) if why.contains("`spans`")));
     assert!(!bench.fake.since(mark).iter().any(|call| call.contains("pages")));
     drop(device);
 

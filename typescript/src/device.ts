@@ -3,7 +3,7 @@
 // models they are made for, and the rest of the keys going up beside the device's work.
 
 import { BlindAPIError, KeyRetiredError, NotFoundError, NotSetUpError, NotSignedInError, UnusableError } from './errors.js';
-import type { Devices } from './native.js';
+import type { Devices, Shown } from './native.js';
 
 /** The models this library has, by the names the service's calls give them. The fast one of a
  * job is a model of its own name, beside the accurate one in its namespace. */
@@ -42,15 +42,17 @@ type Stage =
    * key is used for: why, the upload (`done` of `total` bytes), and that the device is on
    * it. It happens beside the device's work and needs nothing. */
   | { stage: 'renewal'; done?: number; total?: number }
-  /** The device's secret key was retired and is used for nothing more; `name` says why. A
+  /** The device's secret key was retired and is used for nothing more; `name` says why (the
+   * service no longer has the keys made from it, for one). A
    * new key is made and its keys sent, which is what follows. */
   | { stage: 'key_retired'; name: string };
 
 /**
  * How sending the rest of the device's keys came out: `arrived`; `not_needed` (the keys
  * went in one upload); `gone` (the account's keys are no longer this device's, and nothing
- * more is sent); `refused` (the service could not use the rest twice;
- * `sendRest({ again: true })` tries once more); `taken` (the keys have a rest for
+ * more is sent); `refused` (the service could not use the rest twice, or three tries never got
+ * there, and the device tries no more by itself; `sendRest({ again: true })` is for a person to
+ * try once more); `taken` (the keys have a rest for
  * another model's parameters, named in `detail`).
  */
 export interface RestResult {
@@ -179,7 +181,7 @@ export class Device {
       rest?: 'background' | 'wait' | 'later';
     } = {},
   ): Promise<void> {
-    await this.#setUp(options, true);
+    await this.#devices.during(() => this.#setUp(options, true));
   }
 
   /** The models this device was set up for. */
@@ -197,12 +199,10 @@ export class Device {
     return has;
   }
 
-  /** `setUp`; without `watchRest` the rest of the keys is told of twice (`quietly`), and
-   * `byItself` is for one nobody asked for, which changes no encoder. */
+  /** `setUp`; without `watchRest` the rest of the keys is told of twice (`quietly`). */
   async #setUp(
     options: { onProgress?: (progress: SetupProgress) => void; models?: string[]; rest?: 'background' | 'wait' | 'later' },
     watchRest: boolean,
-    byItself = false,
   ): Promise<void> {
     const devices = this.#devices;
     // Before anything is asked, made or kept: keys are for an account.
@@ -216,15 +216,15 @@ export class Device {
     if (!wanted.length) {
       throw new UnusableError("this device is not set up for any model yet: name the ones to set it up for, such as device.setUp({ models: ['tacet'] })");
     }
-    const tell = options.onProgress ? told(options.onProgress) : undefined;
-    for (const model of wanted) await devices.run(model, (device) => device.setUp(tell, byItself));
+    const tell = options.onProgress && this.#told(options.onProgress);
+    for (const model of wanted) await devices.run(model, (device) => device.setUp(tell, false));
     this.#setUpFor = [...new Set([...this.#setUpFor, ...wanted])];
     if (options.rest === 'later') {
       for (const model of wanted) await devices.run(model, (device) => device.putRestOff());
       return;
     }
     const watched = options.onProgress && !watchRest ? quietly(options.onProgress) : options.onProgress;
-    const upload = this.#inBackground(watched, false);
+    const upload = this.#inBackground(watched, false, undefined, false, options.rest === 'wait' ? 'running' : 'beside');
     if (options.rest === 'wait') {
       const settled = await upload;
       if (settled.outcome === 'failed') throw settled.error;
@@ -235,22 +235,20 @@ export class Device {
    * What a model's first request does on a device that was never set up for it: the set-up,
    * for that model alone, with the client's `onSetUp` hearing its progress. Nothing when the
    * device is set up. A key that was retired is renewed here, before a session is asked for,
-   * so that no machine is started with keys that are used for nothing more. `again` runs the
-   * set-up on a device that was set up: the service has moved the model on since.
+   * so that no machine is started with keys that are used for nothing more.
    *
    * @internal
    */
-  firstRun(model: string, again = false): Promise<void> {
-    const run = async () => {
+  firstRun(model: string): Promise<void> {
+    return this.#inTurn(async () => {
       const devices = this.#devices;
       try {
         await devices.run(model, (device) => device.release());
-        if (again) await this.#setUp({ onProgress: this.#onSetUp, models: [model] }, false, true);
         return;
       } catch (failure) {
         if (failure instanceof KeyRetiredError) {
-          const tell = this.#onSetUp && told(this.#onSetUp);
-          await this.#renewing(model, tell, true);
+          const tell = this.#onSetUp && this.#told(this.#onSetUp);
+          await this.#renewing(model, tell, true, 'running');
           void this.#inBackground(this.#onSetUp && quietly(this.#onSetUp), false, model);
           return;
         }
@@ -263,16 +261,44 @@ export class Device {
       // The request's answer comes first; the rest of the keys is told of twice. Each stage
       // is in the log, in the library's own words.
       await this.#setUp({ onProgress: this.#onSetUp, models: [model] }, false);
-    };
-    // One at a time: two first requests set a device up once.
+    });
+  }
+
+  /**
+   * What a refused session asks of the device, and whether to ask for the session once more:
+   * keys the service no longer has, or has none of for the release it is on now, are made and
+   * sent, and `onSetUp` hears why before it begins. All of it is the library's: when, of which
+   * key, and how often a device does it by itself.
+   *
+   * @internal
+   */
+  mended(model: string, code: string): Promise<boolean> {
+    return this.#inTurn(async () => {
+      const tell = this.#onSetUp && this.#told(this.#onSetUp);
+      const mend = await this.#devices.run(model, async (device) => {
+        const mend = (await device.mend(code)) as 'not' | 'ask_again' | 'send_keys';
+        if (mend === 'send_keys') await device.setUp(tell, true);
+        return mend;
+      });
+      if (mend === 'send_keys') {
+        this.#setUpFor = [...new Set([...this.#setUpFor, model])];
+        void this.#inBackground(this.#onSetUp && quietly(this.#onSetUp), false, model);
+      }
+      return mend !== 'not';
+    });
+  }
+
+  /** One at a time: two first requests set a device up once, and two that were refused for the
+   * same reason send its keys once. */
+  #inTurn<T>(run: () => Promise<T>): Promise<T> {
     const done = this.#firstRuns.then(run, run);
     this.#firstRuns = done.catch(() => undefined);
     return done;
   }
 
   /** One renewal, on a device object of its own, so that the model's requests do not wait. */
-  #renewing(model: string, tell: ReturnType<typeof told> | undefined, atOnce: boolean): Promise<boolean> {
-    return this.#devices.run(model, (device) => device.renew(tell, atOnce) as Promise<boolean>, `rest:${model}`);
+  #renewing(model: string, tell: ReturnType<typeof told> | undefined, atOnce: boolean, shown: Shown): Promise<boolean> {
+    return this.#devices.run(model, (device) => device.renew(tell, atOnce) as Promise<boolean>, `rest:${model}`, shown);
   }
 
   /**
@@ -349,9 +375,15 @@ export class Device {
   async renew(options: { onProgress?: (progress: SetupProgress) => void; model?: string; atOnce?: boolean } = {}): Promise<boolean> {
     await this.rest;
     const model = this.#of(options.model);
-    const renewed = await this.#renewing(model, options.onProgress && told(options.onProgress), options.atOnce ?? false);
+    const tell = options.onProgress && this.#told(options.onProgress);
+    const renewed = await this.#devices.during(() => this.#renewing(model, tell, options.atOnce ?? false, 'running'));
     if (renewed) void this.#inBackground(options.onProgress && quietly(options.onProgress), false, model);
     return renewed;
+  }
+
+  /** A caller's callback as the library tells it, which may write something. */
+  #told(tell: (progress: SetupProgress) => void): ReturnType<typeof told> {
+    return this.#devices.settled(told(tell));
   }
 
   #of(model: string | undefined): string {
@@ -362,16 +394,16 @@ export class Device {
 
   /** What goes up beside the device's work, as a promise that never rejects, kept as `rest`:
    * the rest of the keys, for `only` one model or for every one set up here, and first, with
-   * `renew`, that model's next key. */
-  #inBackground(onProgress: ((progress: SetupProgress) => void) | undefined, again: boolean, only?: string, renew = false): Promise<RestSettled> {
+   * `renew`, that model's next key. `shown` is `running` where a caller waits for it. */
+  #inBackground(onProgress: ((progress: SetupProgress) => void) | undefined, again: boolean, only?: string, renew = false, shown: Shown = 'beside'): Promise<RestSettled> {
     const earlier = this.rest;
     const upload = (async (): Promise<RestSettled> => {
       // One at a time: a second upload of the same rest would only abandon the first.
       await earlier;
       this.#busy = true;
       try {
-        if (only !== undefined && renew) await this.#renewing(only, onProgress && told(onProgress), false);
-        return await this.#restOfAll(onProgress, again, only);
+        if (only !== undefined && renew) await this.#renewing(only, onProgress && this.#told(onProgress), false, shown);
+        return await this.#restOfAll(onProgress, again, shown, only);
       } catch (error) {
         return { outcome: 'failed', error };
       } finally {
@@ -383,12 +415,12 @@ export class Device {
     return upload;
   }
 
-  async #restOfAll(onProgress: ((progress: SetupProgress) => void) | undefined, again: boolean, only?: string): Promise<RestResult> {
+  async #restOfAll(onProgress: ((progress: SetupProgress) => void) | undefined, again: boolean, shown: Shown, only?: string): Promise<RestResult> {
     const results: RestResult[] = [];
     // The models this client set up; in a program that set none up, the ones set up before.
     const named = only !== undefined || this.#setUpFor.length > 0;
     const sent = new Set<string>();
-    const tell = onProgress ? told(onProgress) : undefined;
+    const tell = onProgress && this.#told(onProgress);
     let notSetUp: unknown;
     for (const model of only !== undefined ? [only] : named ? this.#setUpFor : MODELS) {
       try {
@@ -403,6 +435,7 @@ export class Device {
             return found;
           },
           `rest:${model}`,
+          shown,
         );
         if (!outcomeOf) continue;
         const [outcome, detail] = outcomeOf;
@@ -422,11 +455,11 @@ export class Device {
    *
    * `setUp` does this by itself; this is for a device set up with `rest: 'later'`, for
    * carrying on after a connection was lost, and with `again` for trying once more after
-   * the service could not use the rest twice. What has arrived is never sent again. It
+   * the device has given up by itself (`refused`). What has arrived is never sent again. It
    * rejects with what stopped it.
    */
   async sendRest(options: { onProgress?: (progress: SetupProgress) => void; again?: boolean } = {}): Promise<RestResult> {
-    const settled = await this.#inBackground(options.onProgress, options.again ?? false);
+    const settled = await this.#devices.during(() => this.#inBackground(options.onProgress, options.again ?? false, undefined, false, 'running'));
     if (settled.outcome === 'failed') throw settled.error;
     return settled;
   }

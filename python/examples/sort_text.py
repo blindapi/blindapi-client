@@ -1,11 +1,7 @@
-import logging
 import sys
 
 from blindapi import BlindAPI
 from blindapi.cascade import Label
-
-# Show what the client is doing as it works. Without this line the library logs nothing.
-logging.basicConfig(level=logging.INFO)
 
 # This device is signed in already: `blindapi sign-in` in a terminal, or client.sign_in().
 client = BlindAPI("https://api.example")

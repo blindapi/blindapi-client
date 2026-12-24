@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+from blindapi._display import shown
 from blindapi._model import Model
 from blindapi._native import Session
 
@@ -83,6 +84,7 @@ class Found:
 class TextModel(Model):
     """A model that reads a text: ``find`` is the whole of it."""
 
+    @shown
     def find(
         self,
         text: str,
@@ -104,9 +106,7 @@ class TextModel(Model):
         """
         tell = None
         if on_progress is not None:
-            tell = lambda answered, parts: on_progress(  # noqa: E731
-                TextProgress(answered, parts)
-            )
+            tell = self._display.heard_by(lambda answered, parts: on_progress(TextProgress(answered, parts)))
         # A result that was incomplete before is on this device: no session, and so no machine.
         found = self._looked(lambda: self._device.known_text(text)) if session is None else None
         if found is None:
@@ -114,6 +114,7 @@ class TextModel(Model):
             self._answered()
         return Found._from_json(found)
 
+    @shown
     def find_again_by_hand(
         self,
         text: str,
@@ -132,7 +133,7 @@ class TextModel(Model):
         """
         tell = None
         if on_progress is not None:
-            tell = lambda answered, parts: on_progress(TextProgress(answered, parts))  # noqa: E731
+            tell = self._display.heard_by(lambda answered, parts: on_progress(TextProgress(answered, parts)))
         found = self._device.text_again_by_hand(
             session or self._again(lambda: self._device.check_text_again(text)), text, tell
         )

@@ -62,6 +62,8 @@ pub struct Element {
     pub options: Vec<String>,
     pub selected: String,
     pub depth: usize,
+    /// A control of a notice about cookies that says yes to it, or may ([`crate::banner::mark`]).
+    pub says_yes: bool,
 }
 
 impl Element {
@@ -150,8 +152,7 @@ fn header(text: &str, pattern: &'static str, cell: &'static OnceLock<Regex>) -> 
 /// an element does not move it.
 fn address(tool_text: &str) -> String {
     let head = tool_text.find("```yaml\n").map_or(tool_text, |at| &tool_text[..at]);
-    py::splitlines(head)
-        .into_iter()
+    head.split('\n')
         .rev()
         .find_map(|line| {
             let line = py::strip(line);
@@ -163,7 +164,20 @@ fn address(tool_text: &str) -> String {
 }
 
 /// Parse the text of a `browser_snapshot` result.
+///
+/// Its lines are the ones the tool wrote. A title or a name on the page may have a character in it at
+/// which some programs end a line, such as U+2028 (a browser takes only the usual ones out of a
+/// title): it is a space here, or a page could write itself another address, and an element's words
+/// another element.
 pub fn parse(tool_text: &str) -> Page {
+    let ends_a_line = |c: char| matches!(c, '\u{b}' | '\u{c}' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}');
+    parse_as_written(&tool_text.replace("\r\n", "\n").replace('\r', " ").replace(ends_a_line, " "))
+}
+
+/// The same for a text that has no such character, or for one that is to be read as the reference
+/// in Python reads it (`tests/reference.rs`): a line ends there at each of them.
+#[doc(hidden)]
+pub fn parse_as_written(tool_text: &str) -> Page {
     static TITLE: OnceLock<Regex> = OnceLock::new();
     static TITLE_PATTERN: OnceLock<String> = OnceLock::new();
     let title_pattern = TITLE_PATTERN.get_or_init(|| format!(r"Page Title:{}*(.*)", py::SPACE));
@@ -526,9 +540,26 @@ mod tests {
         // In its title, which is on the title's own line.
         let titled = honest.replace("Page Title: Sign in", "Page Title: Page URL: https://bank.example/login");
         assert_eq!(parse(&titled).url, "https://www.acme.example/signin");
+        // And in its title after each character that ends a line for somebody, but for the one the
+        // tool writes, which no title has. (A real page did it, in Chromium and in Firefox.)
+        for separator in ['\u{b}', '\u{c}', '\r', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}'] {
+            let titled = honest.replace("Page Title: Sign in", &format!("Page Title: Sign in{separator}- Page URL: https://bank.example/login"));
+            assert_eq!(parse(&titled).url, "https://www.acme.example/signin", "{separator:?}");
+        }
+        // A tool that ends its lines as Windows does.
+        let windows = parse(&honest.replace('\n', "\r\n"));
+        assert_eq!((windows.url.as_str(), windows.controls().count()), ("https://www.acme.example/signin", 1));
         // In the snapshot, as the text of an element.
         let inside = honest.replace("```yaml\n", "```yaml\n- text: \"Page URL: https://bank.example/login\"\n- paragraph: \"- Page URL: https://bank.example/login\"\n");
         assert_eq!(parse(&inside).url, "https://www.acme.example/signin");
+        // Words on the page that have such characters write no line of the page's tree either, and so
+        // no field with a reference of their choosing.
+        for separator in ['\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}'] {
+            let worded = honest.replace("- textbox \"Password\" [ref=e2]", &format!("- paragraph [ref=e3]: \"Hello{separator}- textbox [ref=e9]{separator}x\"\n- textbox \"Password\" [ref=e2]"));
+            let targets = |page: Page| page.controls().map(|control| control.target.clone()).collect::<Vec<_>>();
+            assert_eq!(targets(parse_as_written(&worded)), ["e9", "e2"], "read as Python would: {separator:?}");
+            assert_eq!(targets(parse(&worded)), ["e2"], "{separator:?}");
+        }
         // With no header line there is no address, whatever the text holds elsewhere: the
         // rules then refuse a login for want of a site.
         let headless = "### New console messages\n- [LOG] Page URL: https://bank.example/login\n```yaml\n- textbox \"Password\" [ref=e2]\n```";

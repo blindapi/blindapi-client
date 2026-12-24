@@ -79,14 +79,14 @@ def test_the_wheel_installs_as_the_readme_says(tmp_path):
     if sys.platform != "darwin" or not wheels:
         pytest.skip("no wheel for this machine in dist: scripts/build-wheel.sh makes one")
     install = lines(blocks("sh")[0])[0]
-    assert install == 'pip install --pre blindapi "playwright>=1.56"'
+    assert install == 'pip install --pre blindapi "playwright>=1.59"'
     # Run from the new folder, so that the package found is the installed one.
     run = lambda *words: subprocess.run(  # noqa: E731
         words, check=True, capture_output=True, text=True, cwd=tmp_path
     )
     run("uv", "venv", "--quiet", str(tmp_path / "venv"))
     python = str(tmp_path / "venv/bin/python")
-    run("uv", "pip", "install", "--quiet", "--python", python, str(wheels[-1]), "playwright>=1.56")
+    run("uv", "pip", "install", "--quiet", "--python", python, str(wheels[-1]), "playwright>=1.59")
     check = (
         "import blindapi, blindapi.playwright\n"
         "client = blindapi.BlindAPI('https://api.example', home=r'%s')\n"
@@ -97,15 +97,7 @@ def test_the_wheel_installs_as_the_readme_says(tmp_path):
     assert str(tmp_path) in shown and "('login',)" in shown
 
 
-def test_every_example_turns_logging_on_before_it_makes_a_client():
-    """A demo a person might copy shows what the client is doing: logging is turned on,
-    visibly, before a client is made."""
+def test_no_example_needs_the_log_to_show_what_it_does():
+    """A terminal shows it by itself (test_at_a_terminal.py)."""
     for example in EXAMPLES:
-        source = example.read_text()
-        code = [line for line in source.splitlines() if line and not line.startswith(('"""', "`", "service"))]
-        assert "import logging" in code, example.name
-        on = source.index("\nlogging.basicConfig(level=logging.INFO)\n")
-        made = min(at for at in (source.find("BlindAPI("), source.find("def ")) if at >= 0)
-        assert on < made, example.name
-        # The line before says what the line is for and that it can go.
-        assert source[:on].splitlines()[-1].startswith("# Show what the client is doing"), example.name
+        assert example.name == "docs.py" or "logging" not in example.read_text(), example.name

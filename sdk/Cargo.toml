@@ -13,11 +13,11 @@ default = ["native"]
 # Everything that touches the network, the file system or a terminal: the HTTP client, the
 # folder a device keeps its things in, and the command-line program. Without it the crate is
 # the core alone (requests and answers as bytes), which is what a WebAssembly build takes.
-native = ["dep:ureq", "dep:rpassword"]
+native = ["dep:ureq", "dep:rpassword", "dep:libc"]
 # For tests, never for a user: a device then also takes the made-up chains a test names
 # (`blindapi_crypto::chain::allow_made_up`) and the one the end-to-end tests share. A build
 # without it takes only the chains the library carries.
-test-only = ["blindapi-crypto/test-only"]
+test-only = ["blindapi-crypto/test-only", "blindapi-page/test-only"]
 
 [dependencies]
 blindapi-crypto = { path = "../crypto" }
@@ -30,11 +30,14 @@ sha2 = "0.10"
 zeroize = "1"
 ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
 rpassword = { version = "7", optional = true }
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 # The crate's own tests run on made-up chains.
 blindapi = { path = ".", features = ["test-only"] }
 regex = "1"
+# A terminal of the tests' own, for what the library shows at one.
+libc = "0.2"
 
 [[bin]]
 name = "blindapi"

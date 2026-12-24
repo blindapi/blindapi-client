@@ -9,8 +9,7 @@ import { PlaywrightBrowser } from 'blindapi/playwright';
 import type { Page } from 'playwright-core';
 
 export async function signIn(): Promise<BlindAPI> {
-  // The logger shows what the client is doing as it works. Without one it says nothing.
-  const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
+  const client = new BlindAPI({ baseUrl: 'https://api.example' });
   // The service gives an address and a code, which this shows. Open the address in a
   // browser, sign in there and allow the sign-in. No password is typed here.
   const signed = await client.signIn();
@@ -19,9 +18,15 @@ export async function signIn(): Promise<BlindAPI> {
 }
 
 export async function signInShown(show: (offer: SignInOffer) => void): Promise<BlindAPI> {
-  const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
+  const client = new BlindAPI({ baseUrl: 'https://api.example' });
   // A program with its own way of showing the address and the code is given them.
   await client.signIn({ onOffer: show });
+  return client;
+}
+
+export function logs(): BlindAPI {
+  // Every stage as a line of the log, in place of what a terminal shows.
+  const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
   return client;
 }
 
@@ -32,7 +37,7 @@ export function fewerLogs(): BlindAPI {
 }
 
 export function ownProgress(): BlindAPI {
-  // A program that shows progress its own way hears each stage, logger or not.
+  // A program that shows progress its own way hears each stage.
   const client = new BlindAPI({
     baseUrl: 'https://api.example',
     onSetUp: (progress) => console.log(describeProgress(progress)),
@@ -43,9 +48,8 @@ export function ownProgress(): BlindAPI {
 
 export async function setUp(): Promise<BlindAPI> {
   // This device keeps its secret key in ~/.blindapi. The key never leaves it.
-  const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
-  // Once per device, and safe to run again: it carries on where it stopped. Each stage
-  // is in the log.
+  const client = new BlindAPI({ baseUrl: 'https://api.example' });
+  // Once per device, and safe to run again: it carries on where it stopped.
   await client.device.setUp({ models: ['scribe'] });
   return client;
 }
@@ -83,23 +87,29 @@ export async function loop(task: ScribeTask, page: Page): Promise<Step> {
   const browser = new PlaywrightBrowser(page);
   const look: Look = (target, script) => browser.probe(target, script);
   let step: Step;
-  for (;;) {
-    // The page is encrypted here before it is sent, and the reply is opened here.
-    // Each control is looked at in the live page before anything is typed into it.
-    step = await task.step(await browser.snapshot(), { look });
-    if (step.kind === 'stop') break;
-    const failed: string[] = [];
-    for (const call of step.calls) {
-      // The button that sends the form is looked at once more, just before it is pressed.
-      if (call.lookAgain && (await task.pressRefused(call, look))) continue;
-      try {
-        await browser.call(call.tool, call.arguments);
-      } catch (error) {
-        if (!(error instanceof BrowserError)) throw error;
-        failed.push(`${call.action}: ${error.message}`);
+  // A form that would take what was typed where it may not go is stopped as it leaves.
+  const letGo = await task.guard(browser);
+  try {
+    for (;;) {
+      // The page is encrypted here before it is sent, and the reply is opened here.
+      // Each control is looked at in the live page before anything is typed into it.
+      step = await task.step(await browser.snapshot(), { look });
+      if (step.kind === 'stop') break;
+      const failed: string[] = [];
+      for (const call of step.calls) {
+        // The button that sends the form is looked at once more, just before it is pressed.
+        if (call.lookAgain && (await task.pressRefused(call, look))) continue;
+        try {
+          await browser.call(call.tool, call.arguments);
+        } catch (error) {
+          if (!(error instanceof BrowserError)) throw error;
+          failed.push(`${call.action}: ${error.message}`);
+        }
       }
+      await task.browserErrors(failed);
     }
-    await task.browserErrors(failed);
+  } finally {
+    await letGo();
   }
   return step;
 }
@@ -119,12 +129,12 @@ export function describe(step: Step): void {
 export function ownTransport(): BlindAPI {
   // Sends one request and returns the answer, whatever its status.
   const send: typeof fetch = (input, init) => fetch(input, init);
-  const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console, fetch: send });
+  const client = new BlindAPI({ baseUrl: 'https://api.example', fetch: send });
   return client;
 }
 
 export async function textSetUp(): Promise<BlindAPI> {
-  const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
+  const client = new BlindAPI({ baseUrl: 'https://api.example' });
   // The keys for reading text are made here and sent once.
   await client.device.setUp({ models: ['tacet'] });
   return client;
@@ -150,7 +160,7 @@ export function redact(found: Found): string {
 }
 
 export async function entitiesSetUp(): Promise<BlindAPI> {
-  const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
+  const client = new BlindAPI({ baseUrl: 'https://api.example' });
   // Heron reads text as Tacet does, and uses the same keys.
   await client.device.setUp({ models: ['heron'] });
   return client;

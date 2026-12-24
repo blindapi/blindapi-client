@@ -68,15 +68,19 @@ fn a_session_that_is_over_says_why_and_what_to_do() {
     for (kind, about) in [
         ("ended_by_account", "was ended from this account"),
         ("idle", "a few minutes without a request"),
-        ("keys_removed", "keys were removed"),
+        ("keys_removed", "keys were deleted. The next request makes and sends new ones."),
         ("keys_replaced", "replaced the ones it used"),
-        ("keys_expired", "The set-up sends them again"),
+        ("keys_expired", "The next request makes and sends new ones."),
         ("access_removed", "no longer has access"),
         ("account_limit", "reached its limit"),
     ] {
         let (said, error) = over("ended", kind);
         assert!(said.starts_with("The session ") && said.contains(about), "{said}");
-        assert_eq!(error, Error::Server(said));
+        // (One whose keys kept their time is an error the caller mends, `keys_gone.rs`.)
+        match kind {
+            "keys_expired" => assert!(matches!(&error, Error::Refused(refusal) if refusal.is("bundle_expired") && refusal.detail == said), "{error:?}"),
+            _ => assert_eq!(error, Error::Server(said)),
+        }
     }
 }
 
@@ -138,8 +142,8 @@ fn failed(code: &'static str, detail: &'static str) -> Error {
 #[test]
 fn a_wait_has_an_end_whatever_the_service_answers() {
     for (what, news, asked_at_most) in [
-        ("a state nobody knows, the same each time", json!({"state": "a_step_of_its_own", "revision": 7}), 150),
-        ("starting, the same each time", json!({"state": "starting", "revision": 7}), 150),
+        ("a state nobody knows, the same each time", json!({"state": "a_step_of_its_own", "revision": 7}), 300),
+        ("starting, the same each time", json!({"state": "starting", "revision": 7}), 300),
         ("a state nobody knows, new each time", json!({"state": "a_step_of_its_own"}), 5000),
     ] {
         let bench = Bench::new();
@@ -173,4 +177,27 @@ fn what_makes_no_sense_is_not_shown() {
     }
     let (heard, _) = asked(json!({"state": "starting", "estimate": 30, "plan": "one_of_later"}));
     assert!(heard[0].starts_with("Starting a machine for this session.") && heard[0].contains("about 30 s to go") && !heard[0].contains("plan"), "{heard:?}");
+}
+
+/// The time left is never said to go up: where the service's estimate does, the line says so in
+/// words.
+#[test]
+fn the_time_left_is_never_said_to_go_up() {
+    let bench = Bench::new();
+    let mut memory = Memory::new();
+    let device = bench.device(&mut memory);
+    let estimates = [90, 51, 147, 142, 40, 42, 10];
+    let at = std::cell::Cell::new(0);
+    *bench.fake.state.borrow_mut().rewrite.borrow_mut() = Some(Box::new(move |body| {
+        if body.get("estimate").is_some() && body.get("revision").is_some() {
+            let now = at.replace(at.get() + 1);
+            body["revision"] = (now + 1).into();
+            let state = if now < estimates.len() { "starting" } else { "ready" };
+            body.as_object_mut().unwrap().extend(json!({"state": state, "reason": "", "reason_kind": "", "estimate": estimates.get(now)}).as_object().unwrap().clone());
+        }
+    }));
+    let mut heard = Vec::new();
+    device.session(|session| heard.push(session.describe().lines().last().unwrap().to_string())).unwrap();
+    let ends: Vec<&str> = heard.iter().map(|line| line.rsplit(", ").next().unwrap()).collect();
+    assert_eq!(ends, ["about 90 s to go", "about 51 s to go", "slower than usual", "slower than usual", "about 40 s to go", "slower than usual", "about 10 s to go", "ready"]);
 }

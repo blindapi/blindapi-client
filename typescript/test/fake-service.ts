@@ -64,7 +64,15 @@ export class FakeService {
   /** A server that lies: this model's release, whichever model a device asks for. */
   releaseOf?: string;
   /** A page's ciphertexts in, its reply's out. */
-  answerer: (sent: Uint8Array) => Uint8Array = () => new Uint8Array(0);
+  answerer: (sent: Uint8Array) => Uint8Array | Promise<Uint8Array> = () => new Uint8Array(0);
+  /** The client model files of models beside `scribe` that have one of their own. */
+  files: Record<string, Uint8Array> = {};
+  /** The service gave the account's keys up, and says why (`keys`) when it is asked for them. */
+  gone?: string;
+  /** However often keys are sent, the next session finds none. */
+  alwaysGone = false;
+  /** This many requests from now on find their session over. */
+  sessionsOver = 0;
   /** Pages registered, counting every one. */
   pages = 0;
   /** A server that writes what it likes into its answers: every JSON answer of the
@@ -118,6 +126,12 @@ export class FakeService {
     this.current = { id: `bundle${++this.#made}`, chain: sha256(this.#params), size: 1, stated: new Map(), parts: new Map(), ready: true };
   }
 
+  /** The account's keys are deleted, or were kept their time. */
+  dropKeys(why: string): void {
+    this.current = undefined;
+    this.gone = why;
+  }
+
   /** The service gives up a rest that was not finished. */
   giveUpRest(): void {
     if (this.current) this.current.rest = undefined;
@@ -161,7 +175,7 @@ export class FakeService {
     };
   }
 
-  readonly fetch: typeof fetch = async (input, init) => {
+  readonly fetch: typeof globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
     const method = init?.method ?? 'GET';
     const pieces = url.pathname.split('/').filter(Boolean);
@@ -184,10 +198,10 @@ export class FakeService {
           this.#sent.set(id!, new Uint8Array(body as Uint8Array));
           return new Response(null, { status: 200 });
         }
-        return new Response(this.answerer(this.#sent.get(id!)!) as BodyInit);
+        return new Response((await this.answerer(this.#sent.get(id!)!)) as BodyInit);
       }
       if (method === 'GET') {
-        const file = { params: Buffer.from(this.#params), 'first-params': Buffer.from(this.#first ?? ''), model: this.#model }[what!];
+        const file = { params: Buffer.from(this.#params), 'first-params': Buffer.from(this.#first ?? ''), model: (id && this.files[id]) || this.#model }[what!];
         return new Response(file as BodyInit);
       }
       const held = what === 'rest' ? this.current?.rest : this.#uploading;
@@ -214,10 +228,10 @@ export class FakeService {
       return answer(200, {
         name: `${model}-1`,
         model,
-        class: this.classStated ?? { scribe: 'actions', tacet: 'spans', heron: 'spans' }[model],
+        class: this.classStated ?? { scribe: 'actions', tacet: 'spans', heron: 'spans', cascade: 'spans' }[model],
         chain: whole,
         params: file('params', this.#params),
-        client_model: file('model', this.#model),
+        client_model: file(`model/${model}`, this.files[model] ?? this.#model),
         ciphertext_bytes: null,
         limits: { bundle_bytes: 2 ** 32, page_ciphertexts: 16, page_bytes: 2 ** 28, wait_seconds: 25 },
         first: this.#first === undefined ? null : { chain: this.firstNamed ?? first, params: file('first-params', this.#first) },
@@ -225,6 +239,14 @@ export class FakeService {
     }
     const [, id, third, fourth] = call;
     if (call[0] === 'sessions') {
+      if (method === 'POST' && id === undefined) {
+        if (this.alwaysGone) this.dropKeys('expired');
+        if (!this.current?.ready) return refusal(400, 'no_bundle');
+      }
+      if (method === 'POST' && third === 'pages' && this.sessionsOver > 0) {
+        this.sessionsOver -= 1;
+        return refusal(400, 'session_not_ready');
+      }
       const session = { id: 'session1', state: 'ready', revision: 1, created_at: '2026-01-01T00:00:00Z', chain: whole };
       if (third !== 'pages') return answer(200, session);
       this.pages += 1;
@@ -245,9 +267,14 @@ export class FakeService {
       this.#uploading = { id: `bundle${++this.#made}`, chain: asked.chain, size: asked.size, stated: new Map(), parts: new Map(), ready: false };
       return answer(201, this.#json(this.#uploading));
     }
-    if (method === 'GET' && id === 'current') return this.current ? answer(200, this.#json(this.current)) : refusal(404, 'no_bundle');
+    if (method === 'GET' && id === 'current') return this.current ? answer(200, this.#json(this.current)) : answer(404, { code: 'no_bundle', detail: 'no_bundle', ...(this.gone && { keys: this.gone }) });
     const held = [this.#uploading, this.current].find((bundle) => bundle?.id === id);
     if (method === 'GET' && call.length === 2) return held ? answer(200, this.#json(held)) : refusal(404, 'not_found');
+    if (method === 'DELETE' && call.length === 2) {
+      if (!held) return refusal(404, 'not_found');
+      if (held === this.current) this.current = undefined;
+      return answer(200, {});
+    }
     const links = (of: Parts, what: string) => {
       const asked = given().parts as { number: number; sha256: string }[];
       for (const part of asked) of.stated.set(part.number, part.sha256);

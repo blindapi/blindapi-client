@@ -3,12 +3,27 @@
 //! things: a first run, a session, a step, and usage.
 //!
 //! ```no_run
-//! use blindapi::{Device, Step, Task, native::{Folder, Http}};
-//! use blindapi::page::{actions::BrowserCall, facts::PROBE, snapshot::Element};
+//! use blindapi::{browser::trouble, Device, Look, Step, Task, native::{Folder, Http}};
+//! use blindapi::page::{actions::{BrowserCall, WRITE}, facts::PROBE, snapshot::Element};
+//!
+//! /// How a control is looked at. The probe runs in the page, and a page can answer in its place,
+//! /// so where the control is comes from the driver: the addresses of its frames, from its own
+//! /// document's up to the page's (Playwright has them from the browser). Without them no login and
+//! /// no card is used.
+//! impl Look for &Browser {
+//!     fn at(&mut self, control: &Element) -> Option<String> {
+//!         self.evaluate(PROBE, &control.target).ok()
+//!     }
+//!     fn frames(&mut self, control: &Element) -> Option<Vec<String>> {
+//!         self.frames_of(&control.target).ok()
+//!     }
+//! }
 //! # struct Browser;
 //! # impl Browser {
 //! #     fn snapshot(&self) -> Result<String, String> { unimplemented!() }
 //! #     fn evaluate(&self, _function: &str, _target: &str) -> Result<String, String> { unimplemented!() }
+//! #     fn frames_of(&self, _target: &str) -> Result<Vec<String>, String> { unimplemented!() }
+//! #     fn evaluate_with(&self, _function: &str, _target: &str, _text: &str) -> Result<String, String> { unimplemented!() }
 //! #     fn call(&self, _tool: &str, _arguments: &serde_json::Value) -> Result<(), String> { unimplemented!() }
 //! # }
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -28,28 +43,37 @@
 //! let session = device.session(|s| eprintln!("{}", s.describe()))?;
 //!
 //! // A task is a loop of steps: snapshot in, checked browser calls out. `browser` is the
-//! // caller's own driver (Playwright MCP, say): it gives the page as text, runs a function
-//! // on one element, and makes a call.
+//! // caller's own driver: it gives the page as text, runs a function on one element, and makes a
+//! // call. All of a control goes by a handle on the element that was looked at.
 //! let mut task = Task::new("Sign in to my Acme account.", vault);
 //! loop {
 //!     let snapshot = browser.snapshot()?;
 //!     // Each control is looked at in the live page before anything is typed into it.
-//!     let mut look = |control: &Element| browser.evaluate(PROBE, &control.target).ok();
-//!     match device.step(&session, &mut task, &snapshot, &mut look)? {
+//!     match device.step(&session, &mut task, &snapshot, &mut &browser)? {
 //!         Step::Act(acts) => {
 //!             let mut failed = Vec::new();
 //!             for (action, call) in &acts.calls {
 //!                 // A button is looked at once more just before it is pressed: the page may
 //!                 // have changed where it goes. One that is refused is not pressed.
 //!                 if let BrowserCall::Click { target } = call {
-//!                     let now = browser.evaluate(PROBE, target).ok();
-//!                     if let Err(why) = task.may_press(&action.line(), now.as_deref()) {
+//!                     let (now, frames) = (browser.evaluate(PROBE, target).ok(), browser.frames_of(target).ok());
+//!                     if let Err(why) = task.may_press(&action.line(), now.as_deref(), frames) {
 //!                         eprintln!("not pressed: {} ({why})", action.line());
 //!                         continue;
 //!                     }
 //!                 }
-//!                 if let Err(why) = browser.call(call.tool(), &call.arguments()) {
-//!                     failed.push(format!("{}: {why}", action.line()));
+//!                 let done = match call {
+//!                     // A text is written into its element. Typed by the keyboard, it would go to
+//!                     // wherever the focus is by then, in a frame of another site too.
+//!                     BrowserCall::Type { target, text } => match browser.evaluate_with(WRITE, target, text) {
+//!                         Ok(answer) if answer == "written" => Ok(()),
+//!                         Ok(trouble) | Err(trouble) => Err(trouble),
+//!                     },
+//!                     _ => browser.call(call.tool(), &call.arguments()),
+//!                 };
+//!                 // (The driver's own words may have the value in them.)
+//!                 if let Err(why) = done {
+//!                     failed.push(format!("{}: {}", action.line(), trouble(&why)));
 //!                 }
 //!             }
 //!             for (action, why) in &acts.refused { eprintln!("held back: {} ({why})", action.line()); }
@@ -154,14 +178,22 @@
 //! a key) is there by construction.
 
 pub mod api;
+#[cfg(feature = "native")]
+pub mod ask;
 pub mod class;
 mod device;
 pub mod blocking;
+pub mod browser;
 mod check;
 pub mod embed;
 mod error;
+mod former;
+pub mod gone;
 mod incomplete;
 pub mod labels;
+pub mod leaving;
+#[cfg(feature = "native")]
+pub mod live;
 pub mod logs;
 #[cfg(feature = "native")]
 pub mod native;
@@ -171,8 +203,10 @@ mod onward;
 pub mod parts;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pace;
+pub mod room;
 pub mod rotation;
 pub mod shape;
+pub mod shown;
 pub mod signin;
 #[cfg(feature = "native")]
 pub mod program;
@@ -182,6 +216,7 @@ pub mod tally;
 pub mod task;
 pub mod text;
 pub mod transport;
+pub mod typing;
 pub mod unanswered;
 pub mod upload;
 pub mod vectors;
@@ -192,18 +227,20 @@ pub use blindapi_crypto as crypto;
 pub use blindapi_page as page;
 
 pub use api::{Session, Token, Usage};
-pub use class::Class;
+pub use class::{Class, Work};
 pub use blocking::Device;
 pub use device::{Core, Progress};
 pub use embed::{Embedding, Known};
 pub use error::Error;
+pub use gone::Mend;
 pub use step::Keys;
 pub use store::Store;
 pub use rotation::{Renewal, Renewed};
+pub use leaving::Leaving;
 pub use shape::Shape;
 pub use signin::{SignInOffer, SignedIn};
 pub use tally::{Retired, Tally, FAILED_REPLIES, PAGE_BUDGET, RELEASE_BUDGET};
-pub use task::{Acts, AsyncLook, Look, Recorded, SnapshotAlone, Step, Stop, Task};
+pub use task::{Acts, Ask, AsyncLook, Look, AtTheirWord, Recorded, SnapshotAlone, Step, Stop, Task};
 pub use text::{Found, Span, TextProgress, TextTask, Units};
 pub use transport::Transport;
 pub use upload::{Held, RestOutcome};

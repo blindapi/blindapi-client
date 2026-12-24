@@ -10,17 +10,19 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::{Api, Limits, Release, ReleaseFile, Session, Token, Usage};
+use crate::wire::{Reason, Refusal};
 use crate::api::PageState;
 use crate::wire::TOO_LONG;
-use crate::class::{Class, MODELS};
+use crate::class::{Class, Work, MODELS};
 use crate::error::Error;
 use crate::logs;
 use crate::model_files::{self, ModelFile};
 use crate::onward::file_of;
 use crate::newer::{goes_over, stays_with_its_encoder};
 use crate::rotation::{Renewal, Renewed};
+use crate::shown::{Doing, News, Shown};
 use crate::parts::{hex, Lend};
-use crate::upload::Upload;
+use crate::upload::{Bundled, Upload};
 use crate::step::{Keys, Sealed};
 use crate::vectors::EncoderKeys;
 use crate::store::{self, AsyncStore};
@@ -37,9 +39,19 @@ const LONGEST_WAIT: f64 = 60.0;
 /// When a device stops waiting for a session that neither gets ready nor ends, whatever the
 /// service says of it: after an hour where there is a clock, after so many answers in a row that
 /// say nothing new, and after so many answers in all.
-const SESSION_SECONDS: u64 = 3600;
-const SESSION_NO_NEWS: usize = 150;
+const SESSION_SECONDS: f64 = 3600.0;
+const SESSION_NO_NEWS: usize = 300;
 const SESSION_ANSWERS: usize = 5000;
+/// The longest the log says nothing of a session that is waited for, in seconds, where there is a
+/// clock: somebody who watches sees that it goes on.
+const SESSION_QUIET: f64 = 30.0;
+
+/// Seconds from some moment on.
+#[cfg(not(target_arch = "wasm32"))]
+fn seconds() -> f64 {
+    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BEGAN.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+}
 
 /// What the first run is doing, for a progress line.
 #[derive(Clone, Debug, PartialEq)]
@@ -105,6 +117,13 @@ impl Kept {
         Class::for_model(&self.model_name())
     }
 
+    /// What this release's model does, by the same table.
+    pub(crate) fn work(&self) -> Result<Work, Error> {
+        let model = self.model_name();
+        // (A model the table does not have is refused in the words for its class.)
+        Work::of(&model).ok_or_else(|| Class::for_model(&model).err().unwrap_or_else(no_tagger))
+    }
+
     pub(crate) fn model_name(&self) -> String {
         match self.model.as_str() {
             "" => self
@@ -119,7 +138,8 @@ impl Kept {
 
 /// The keys a device holds ready, by what its model does: a tagger's (a page's controls, a
 /// text's words) or an encoder's (a text's vector). Which it is follows from the model's
-/// class in the library's own table, and each is handed only to the calls of its kind.
+/// work in the library's own table ([`Work`]), and each is handed only to the calls of its
+/// kind, whatever other models share its secret key.
 pub(crate) enum Ready {
     Tagger(Keys),
     Encoder(EncoderKeys),
@@ -184,6 +204,26 @@ pub struct Core<T: AsyncTransport, S: AsyncStore> {
     moved: Option<Moved>,
     /// The key the last request was for ([`tally::key_id`]).
     last_key: Option<String>,
+    /// Who watches ([`crate::shown`]).
+    pub(crate) shown: Option<Shown>,
+    /// The time, where somebody has it ([`Core::with_clock`]).
+    clock: Option<fn() -> f64>,
+    /// When a refusal was last answered with keys to be sent, in seconds since 1970 ([`Core::mend`]),
+    /// and the same while the set-up runs that sends them by itself.
+    pub(crate) mended: Option<u64>,
+    pub(crate) by_itself: Option<u64>,
+    /// Somebody asked for the keys that are being sent ([`crate::gone`]).
+    pub(crate) asked_for: bool,
+}
+
+/// A request on its way, for the log and for whoever watches: what it is called, what it is
+/// for, and how many of its call's `of` parts are answered (`done`) and are with it (`out`).
+pub(crate) struct Asking<'a> {
+    pub(crate) what: &'a str,
+    pub(crate) doing: Doing,
+    pub(crate) done: usize,
+    pub(crate) out: usize,
+    pub(crate) of: usize,
 }
 
 /// Whether a device can do anything with this client model. A model whose vectors leave the
@@ -220,7 +260,27 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             loaded: None,
             moved: None,
             last_key: None,
+            shown: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            clock: Some(seconds),
+            #[cfg(target_arch = "wasm32")]
+            clock: None,
+            mended: None,
+            by_itself: None,
+            asked_for: false,
         })
+    }
+
+    /// The same device with a clock: seconds since 1970, or from any other fixed moment on. A build
+    /// for WebAssembly has none of its own, and without one it says nothing while a session's news
+    /// stays the same, and gives up on a session by the number of answers alone.
+    pub fn with_clock(mut self, clock: fn() -> f64) -> Core<T, S> {
+        self.clock = Some(clock);
+        self
+    }
+
+    pub(crate) fn time(&self) -> Option<f64> {
+        self.clock.map(|clock| clock())
     }
 
     /// The same device, sending every key in one upload even where a release takes them
@@ -275,6 +335,18 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             .map(|kept| kept.model_name()))
     }
 
+    /// Tell this display what the device is doing ([`crate::shown`]), or none. It is the
+    /// caller's to draw, and only while a call of theirs is running.
+    pub fn show_on(&mut self, shown: Option<Shown>) {
+        self.shown = shown;
+    }
+
+    pub(crate) fn news(&self, news: impl FnOnce() -> News) {
+        if let Some(shown) = &self.shown {
+            shown.hear(news());
+        }
+    }
+
     pub fn api(&self) -> &Api {
         &self.api
     }
@@ -315,8 +387,9 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// fetch the release's `params.txt` and client model and check them against their
     /// hashes, make a secret key if the store has none for the chain, make the key bundle
     /// and send it in parts. Safe to call at every start: it asks the service which release
-    /// is in service (a new release needs a new bundle), and an upload that was cut short
-    /// carries on with the parts still missing.
+    /// is in service (one on other parameters than the last needs a new bundle, and one on the
+    /// same parameters none: [`crate::newer`]), and an upload that was cut short carries on
+    /// with the parts still missing.
     ///
     /// The service says which chain; it does not get to choose one. A release on a chain
     /// this library does not carry ([`blindapi_crypto::chain::PINS`]) is refused before a
@@ -332,19 +405,27 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// somebody asked, and says so in a line at WARNING: earlier vectors cannot be compared
     /// with the ones made from then on ([`crate::newer`]).
     pub async fn set_up(&mut self, tell: impl FnMut(Progress)) -> Result<(), Error> {
-        self.set_up_onto(true, tell).await
+        (self.by_itself, self.asked_for) = (None, true);
+        let done = self.set_up_onto(true, tell).await;
+        self.asked_for = false;
+        done
     }
 
     /// The set-up a program runs by itself, where the service has moved the model on and
-    /// refuses this device's keys (`bundle_outdated`). The same, but that Amber stays with its
+    /// refuses this device's keys (`bundle_outdated`), or no longer has them ([`Core::mend`]
+    /// says when). The same, but that Amber stays with its
     /// encoder: where the service has only another one, that is the error, and it is for
-    /// somebody to run [`Core::set_up`].
+    /// somebody to run [`Core::set_up`]. And that it is done a few times a month at the most
+    /// ([`crate::gone`]).
     pub async fn set_up_by_itself(&mut self, tell: impl FnMut(Progress)) -> Result<(), Error> {
-        self.set_up_onto(false, tell).await
+        (self.by_itself, self.asked_for) = (self.mended.take(), false);
+        let done = self.set_up_onto(false, tell).await;
+        self.by_itself = None;
+        done
     }
 
     async fn set_up_onto(&mut self, any_encoder: bool, tell: impl FnMut(Progress)) -> Result<(), Error> {
-        let mut tell = logs::said(tell, false);
+        let mut tell = logs::said(tell, false, self.shown.clone());
         // Before anything is made or kept: keys are for an account.
         if !self.api.signed_in() {
             return Err(Error::NotSignedIn);
@@ -427,6 +508,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let secret = match self.secret(class, &chain).await? {
             Some(secret) => secret,
             None => {
+                self.enough_room(0).await?;
                 // A key of this class's own: from the system's randomness, never from
                 // another class's key.
                 let secret = Secret::fresh(chain.n);
@@ -452,13 +534,16 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 secret
             }
         };
-        self.bundle(class, &release, &chain, first.as_ref(), &secret, &mut tell).await?;
+        if let Bundled::Gone(why) = self.bundle(class, &release, &chain, first.as_ref(), &secret, &mut tell).await? {
+            return self.set_up_after_gone(class, &chain, &secret, why, any_encoder, &mut tell).await;
+        }
+        self.put_away_former(class, chain.secret_id()).await?;
         tell(Progress::Ready);
         Ok(())
     }
 
     /// A renewal that a set-up runs, told as a set-up's progress.
-    async fn renewed_by_set_up(&mut self, any_encoder: bool, tell: &mut impl FnMut(Progress)) -> Result<Renewed, Error> {
+    pub(crate) async fn renewed_by_set_up(&mut self, any_encoder: bool, tell: &mut impl FnMut(Progress)) -> Result<Renewed, Error> {
         let mut drawn = false;
         let sent = |renewal: Renewal| {
             if let Renewal::Upload(progress) = renewal {
@@ -519,6 +604,15 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         release: &Release,
         tell: &mut impl FnMut(Progress),
     ) -> Result<(Kept, Chain, Option<Chain>), Error> {
+        // Before the first of them is fetched.
+        let mut files = 0;
+        let first = release.first.as_ref().filter(|_| !self.at_once).map(|first| (store::FIRST_PARAMS, &first.params));
+        for (name, file) in [(store::PARAMS, &release.params), (store::CLIENT_MODEL, &release.client_model)].into_iter().chain(first) {
+            files += if self.there_already(name, file).await?.is_some() { 0 } else { file.size };
+        }
+        if files > 0 {
+            self.enough_room(files).await?;
+        }
         let params = self.release_file(store::PARAMS, "params.txt", &release.params, tell).await?;
         // The hash is taken from the file itself here, whatever the release said of it.
         let params = String::from_utf8(params)
@@ -594,6 +688,21 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         Ok(None)
     }
 
+    /// The store's copy of one of the release's files, in use or fetched before, if it is the one
+    /// the release names: by its hash, and not by its size.
+    async fn there_already(&self, name: &str, file: &ReleaseFile) -> Result<Option<Vec<u8>>, Error> {
+        for next in [false, true] {
+            let kept = file_of(self.model.as_deref(), name, next);
+            if self.store.size(&kept).await.map_err(Error::Store)? != Some(file.size) {
+                continue;
+            }
+            if let Some(have) = self.store.get(&kept).await.map_err(Error::Store)?.filter(|have| sha256(have) == file.sha256) {
+                return Ok(Some(have));
+            }
+        }
+        Ok(None)
+    }
+
     /// One of the release's files: the store's copy if it is the one the release names, in
     /// use or fetched before, else fetched, checked and kept beside the one in use.
     pub(crate) async fn release_file(
@@ -603,14 +712,10 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         file: &ReleaseFile,
         tell: &mut impl FnMut(Progress),
     ) -> Result<Vec<u8>, Error> {
-        let next = file_of(self.model.as_deref(), name, true);
-        for kept in [self.kept_as(name), next.clone()] {
-            if let Some(have) = self.store.get(&kept).await.map_err(Error::Store)? {
-                if sha256(&have) == file.sha256 {
-                    return Ok(have);
-                }
-            }
+        if let Some(have) = self.there_already(name, file).await? {
+            return Ok(have);
         }
+        let next = file_of(self.model.as_deref(), name, true);
         tell(Progress::Fetching(what, file.size));
         let bytes = self.api.fetch(&file.download)?.ask(&self.transport).await?;
         if bytes.len() as u64 != file.size || sha256(&bytes) != file.sha256 {
@@ -704,7 +809,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let mut classes = Vec::new();
         // A device that named no model kept its release's note under the plain name.
         let mut names = vec![store::RELEASE.to_string()];
-        names.extend(MODELS.iter().map(|(model, _)| format!("{model}-{}", store::RELEASE)));
+        names.extend(MODELS.iter().map(|(model, ..)| format!("{model}-{}", store::RELEASE)));
         for name in names {
             let noted = self.store.get(&name).await.map_err(Error::Store)?;
             classes.extend(
@@ -782,8 +887,12 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         // The class is the library's to say, from the model the note names; a device that
         // names its model is held to it.
         let class = kept.class()?;
+        let work = kept.work()?;
         if let Some(model) = &self.model {
             Class::for_model(model)?.only(class, "this device's model")?;
+            if Work::of(model) != Some(work) {
+                return Err(Error::NotSetUp(format!("the note of the release is {}'s, and this device is for {model}; run the set-up", kept.name)));
+            }
         }
         // A renewal whose switch was cut off between the server and this store is finished
         // here before anything is read: until it is, the store holds the key that was
@@ -811,11 +920,11 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         if let Some(retired) = tally.retired {
             return Err(Error::KeyRetired(retired.words()));
         }
-        // An encoder's file for the class of encoders, a tagger's for the others: each
+        // An encoder's file for the models that are one, a tagger's for the others: each
         // reader refuses the other's file, whatever the release called it.
-        let keys = match class {
-            Class::Vectors | Class::Embeddings => Ready::Encoder(EncoderKeys::on(class, chain, &model, &secret)?),
-            _ => Ready::Tagger(Keys::on(class, chain, &model, &secret)?),
+        let keys = match work.by_encoder() {
+            true => Ready::Encoder(EncoderKeys::on(class, chain, &model, &secret)?),
+            false => Ready::Tagger(Keys::on(class, chain, &model, &secret)?),
         };
         self.loaded = Some(Loaded {
             kept,
@@ -872,6 +981,10 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let class = self.loaded.as_ref().expect("just loaded").kept.class()?;
         self.settle_switch(class).await?;
         self.load().await?;
+        if self.last_key.is_none() {
+            let parameters = self.loaded.as_ref().expect("just loaded").chain().secret_id().to_string();
+            self.put_away_former(class, &parameters).await?;
+        }
         let key = self.loaded.as_ref().expect("just loaded").key.clone();
         changed |= self.last_key.as_ref().is_some_and(|last| *last != key);
         if changed {
@@ -951,7 +1064,8 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// change on the way ([`Session::describe`] words one for a person): waiting,
     /// starting, ready. A session that ends or fails on the way is [`Error::Server`], or
     /// [`Error::Capacity`] where the service was short of capacity; asking again is allowed. It
-    /// waits for an hour at the most, and then ends the session; a caller with less patience
+    /// waits for an hour at the most (where there is no clock, [`Core::with_clock`], for so many answers),
+    /// and then ends the session; a caller with less patience
     /// uses [`Core::open_session`] and [`Core::follow`] and stops when it likes.
     pub async fn session(&self, tell: impl FnMut(&Session)) -> Result<Session, Error> {
         self.session_after(false, tell).await
@@ -961,48 +1075,67 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// whose wait is worded as what it is.
     async fn session_after(&self, switching: bool, mut tell: impl FnMut(&Session)) -> Result<Session, Error> {
         let mut session = self.open_session().await?;
+        let now = || self.clock.map(|clock| clock());
+        let since = |then: Option<f64>| Some((now()? - then?).max(0.0));
+        let began = now();
         // What the wait for a machine is, is said once: with the first news that a machine
         // is being started.
         let mut explained = false;
-        #[cfg(not(target_arch = "wasm32"))]
-        let began = std::time::Instant::now();
-        let mut answers = 0;
+        let (mut said, mut said_at) = (String::new(), began);
+        // The shortest time that was said to be left.
+        let mut least = f64::INFINITY;
+        let (mut answers, mut no_news) = (0, 0);
         loop {
             session.switching = switching;
             session.explain_wait = !explained && session.cold_start().is_some();
             explained |= session.explain_wait;
-            // A record for each line: a log puts its prefix before a record, not a line.
-            for line in session.describe().lines() {
-                log::info!(target: logs::SESSION, "{line}");
+            if let Some(seconds) = session.estimate {
+                session.slower = seconds > least;
+                least = least.min(seconds);
             }
-            tell(&session);
+            // A record for each line: a log puts its prefix before a record, not a line. And none
+            // that reads as the last did.
+            let mut changed = false;
+            for line in session.describe().lines() {
+                if line != said {
+                    log::info!(target: logs::SESSION, "{line}");
+                    (said, said_at, changed) = (line.to_string(), now(), true);
+                }
+            }
+            let waits = !session.is_ready() && !session.is_over();
+            if let Some(waited) = since(began).filter(|_| waits && since(said_at).is_some_and(|quiet| quiet >= SESSION_QUIET)) {
+                log::info!(target: logs::SESSION, "{}", session.still(waited));
+                said_at = now();
+            }
+            self.news(|| News::Session(Box::new(session.clone())));
+            // (An answer that brings no news of the service's may still say another time.)
+            if changed || no_news == 0 {
+                tell(&session);
+            }
             if session.is_ready() {
                 return Ok(session);
             }
             if session.is_over() {
-                return Err(match session.found_no_machine() {
-                    true => Error::Capacity(session.why_over()),
-                    false => Error::Server(session.why_over()),
+                return Err(match session.reason {
+                    Some(Reason::Capacity) => Error::Capacity(session.why_over()),
+                    // The same as where the service refuses the session for it: the caller
+                    // sends new keys ([`Core::mend`]).
+                    Some(Reason::KeysExpired) => Error::Refused(Refusal { code: "bundle_expired".into(), detail: session.why_over() }),
+                    _ => Error::Server(session.why_over()),
                 });
             }
-            // The next news. (An answer that says it is over is news, whatever its number.)
-            let seen = session.revision;
-            for no_news in 0.. {
-                #[cfg(not(target_arch = "wasm32"))]
-                let late = began.elapsed().as_secs() >= SESSION_SECONDS;
-                #[cfg(target_arch = "wasm32")]
-                let late = false;
-                if late || no_news >= SESSION_NO_NEWS || answers >= SESSION_ANSWERS {
-                    // (Whether or not the service takes this, nothing more is asked of it.)
-                    let _ = self.api.end_session(self.session_now(&session)).ask(&self.transport).await;
-                    return Err(Error::Server(TOO_LONG.into()));
-                }
-                session = self.follow(&session).await?;
-                answers += 1;
-                if session.revision != seen || session.is_ready() || session.is_over() {
-                    break;
-                }
+            if since(began).is_some_and(|waited| waited >= SESSION_SECONDS) || no_news >= SESSION_NO_NEWS || answers >= SESSION_ANSWERS {
+                // (Whether or not the service takes this, nothing more is asked of it.)
+                let _ = self.api.end_session(self.session_now(&session)).ask(&self.transport).await;
+                return Err(Error::Server(TOO_LONG.into()));
             }
+            // No longer than until something is to be said again.
+            let longest = self.wait_seconds();
+            let wait = since(said_at).map_or(longest, |quiet| (SESSION_QUIET - quiet).ceil().clamp(1.0, longest));
+            let next = self.api.session(self.session_now(&session), wait, Some(session.revision)).ask(&self.transport).await?;
+            answers += 1;
+            no_news = if next.revision == session.revision { no_news + 1 } else { 0 };
+            session = next;
         }
     }
 
@@ -1086,7 +1219,12 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let answer = match self.page(session, &seen, task.sent()).await {
             Err(failed) => match self.changed_meanwhile(&failed, session).await? {
                 true => self.page(session, &seen, task.sent()).await?,
-                false => return Err(failed),
+                false => {
+                    if matches!(&failed, Error::Refused(refusal) if refusal.is("session_not_ready")) {
+                        task.not_taken();
+                    }
+                    return Err(failed);
+                }
             },
             answer => answer?,
         };
@@ -1109,13 +1247,27 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         // Counted under the key before it goes: a key has a budget of pages, and a retired
         // key sends nothing ([`crate::tally`]).
         tally::page(&mut self.store, &loaded.counted_as).await?;
-        let reply = self.exchange(session, sealed, &format!("page {number}")).await?;
+        let what = format!("page {number}");
+        let reply = self.asks(session, sealed, Asking { what: &what, doing: Doing::Page, done: 0, out: 1, of: 1 }).await?;
         // From here on nothing is sent, whatever the reply turns out to be.
         let answer = keys.open(seen, sent, &reply);
         // A reply that did not pass the device's checks is counted under the key. The task
         // ends as it always did for such a reply, whether or not this one retired the key.
         tally::failures(&mut self.store, &loaded.counted_as, u32::from(answer.is_none())).await?;
         Ok(answer)
+    }
+
+    /// [`Core::exchange`], with whoever watches told before it and after. What they are told
+    /// after it is that the answer has arrived: nobody has looked at it yet.
+    pub(crate) async fn asks(&self, session: &Session, sealed: Sealed, asking: Asking<'_>) -> Result<Vec<u8>, Error> {
+        let Asking { what, doing, done, out, of } = asking;
+        self.news(|| News::Asks { doing, done, of });
+        let reply = self.exchange(session, sealed, what).await;
+        self.news(|| match &reply {
+            Ok(_) => News::Answered { doing, done: out, of },
+            Err(_) => News::Lost { doing },
+        });
+        reply
     }
 
     /// A page's ciphertexts up and its reply's down: register, send, submit, wait, fetch.

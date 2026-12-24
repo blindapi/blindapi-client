@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Callable, Optional, TypeVar
 
 from blindapi import _native
+from blindapi._display import Display, shown
 from blindapi._native import Session
 from blindapi.errors import KeyRetiredError, NotSetUpError, RefusedError
 
@@ -24,6 +25,8 @@ class Model:
         answered: Optional[Callable[[str], None]] = None,
         *,
         model: Optional[str] = None,
+        mended: Optional[Callable[[str, str], bool]] = None,
+        display: Optional[Display] = None,
     ):
         if model is not None:
             self.model = model
@@ -32,6 +35,8 @@ class Model:
         self._on_session = on_session
         self._opened = opened
         self._told_answered = answered
+        self._mended = mended
+        self._display = display or Display()
 
     def _set_up_if_new(self) -> None:
         """A device that was never set up for this model is set up now, by itself: the
@@ -79,6 +84,7 @@ class Model:
         """The release of the model this device is set up for, such as ``scribe-1``."""
         return self._device.release()
 
+    @shown
     def session(
         self,
         on_update: Optional[Callable[[Session], None]] = None,
@@ -103,17 +109,16 @@ class Model:
         the first time means making this device's keys and sending them.
         """
         self._set_up_if_new()
-        tell = on_update or self._on_session
+        tell = self._display.heard_by(on_update or self._on_session)
         ask = self._device.open_session if not wait else lambda: self._device.session(tell)
         try:
             session = ask()
         except RefusedError as refused:
-            # The service has moved this kind of model on, and the keys it holds of this
-            # device are for what was before: ones that are not are sent, once, and the
-            # session is asked for again.
-            if refused.code != "bundle_outdated" or self._first_run is None:
+            # The service has no keys of this device any more, or only ones for what was before:
+            # new ones are made and sent, once, and the session is asked for again. Which
+            # refusals those are, and how often, is the library's to say.
+            if self._mended is None or not self._mended(self.model, refused.code):
                 raise
-            self._first_run(self.model, True)
             session = ask()
         # The client ends a session it opened when it is closed or the program ends.
         if self._opened is not None:

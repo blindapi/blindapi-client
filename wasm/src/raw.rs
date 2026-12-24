@@ -14,7 +14,7 @@ use blindapi::crypto::keys::{Entry, Stream};
 use blindapi::crypto::{Chain, Ciphertext, KeyMaker, Secret, Seeds};
 use blindapi::page::rules::scheme_and_host;
 use blindapi::parts::{self, Parts};
-use blindapi::task::{Next, Recorded, Seen};
+use blindapi::task::{Next, AtTheirWord, Seen};
 use blindapi::{Class, Tally};
 use js_sys::Uint8Array;
 use serde_json::Value;
@@ -125,7 +125,7 @@ impl Bundle {
         let part_size = part_size as u64;
         let chain = Box::new(Chain::pinned(params).map_err(told)?);
         if !chain.raw.is_empty() {
-            return Err(JsError::new("the chain asks for keys that only the server's library makes"));
+            return Err(JsError::new("the chain asks for keys this library doesn't make"));
         }
         let secret = Box::new(Secret::from_bytes(secret, chain.n).map_err(told)?);
         let seeds = match root {
@@ -388,7 +388,7 @@ impl Task {
         let (seen, sent) = self.seen.take().ok_or_else(|| JsError::new("no page has been read"))?;
         let answer = self.keys.open(&seen, sent, reply);
         self.failed += u32::from(answer.is_none());
-        Ok(self.task.finish(seen, answer, &mut Recorded(given)).json().to_string())
+        Ok(self.task.finish(seen, answer, &mut AtTheirWord(given)).json().to_string())
     }
 
     /// The replies that did not pass the device's checks since this was last asked: for the
@@ -596,7 +596,7 @@ pub fn count_of_a_new_key(kept: Option<Vec<u8>>) -> Counted {
 /// key, and so can have keys at all.
 #[wasm_bindgen(js_name = knownModels)]
 pub fn known_models() -> Vec<String> {
-    blindapi::class::MODELS.iter().map(|(model, _)| model.to_string()).collect()
+    blindapi::class::MODELS.iter().map(|(model, ..)| model.to_string()).collect()
 }
 
 /// The class of secret key `model` is in (`actions`, `spans`, `vectors`), by the library's

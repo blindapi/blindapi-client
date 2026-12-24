@@ -9,13 +9,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::live::Terminal;
 use crate::native::{Folder, Http};
 use crate::page::rules::Group;
 use crate::page::vault::Vault;
 use crate::text::Units;
+use zeroize::Zeroizing;
 use crate::{
-    Class, Device, Error, Known, Label, Recorded, RestOutcome, Session, SnapshotAlone,
-    Step, Stop, Store, Task, Token,
+    AtTheirWord, Device, Error, Known, Label, Mend, RestOutcome, Session, SnapshotAlone, Step,
+    Stop, Store, Task, Token, Work,
 };
 use serde_json::{json, Value};
 
@@ -40,6 +42,26 @@ macro_rules! eprintln {
     ($($words:tt)*) => { log::info!(target: PROGRAM, $($words)*) };
 }
 
+/// What the display says better, or what is nobody's business who looks at the screen (an
+/// account, a folder): not said where there is one.
+const DETAIL: &str = "blindapi::program::detail";
+macro_rules! detail {
+    ($($words:tt)*) => { log::info!(target: DETAIL, $($words)*) };
+}
+
+/// What the program was asked for, on standard output: under whatever the display has shown.
+macro_rules! println {
+    ($($words:tt)*) => {{
+        if let Some(terminal) = TERMINAL.get().and_then(Option::as_ref) {
+            terminal.settle();
+        }
+        std::println!($($words)*)
+    }};
+}
+
+/// This run's display, for the two places that write beside it.
+static TERMINAL: std::sync::OnceLock<Option<Terminal>> = std::sync::OnceLock::new();
+
 /// The same at WARNING, which `--quiet` still says: what a person should not miss.
 macro_rules! warning {
     ($($words:tt)*) => { log::warn!(target: PROGRAM, $($words)*) };
@@ -56,6 +78,8 @@ struct Args {
     options: HashMap<String, String>,
     /// The command that starts this program again ([`run`]).
     again: Vec<String>,
+    /// What shows how the work goes, at a terminal.
+    terminal: Option<Terminal>,
 }
 
 /// Send a text once more whose reply could not be used: for a person.
@@ -77,7 +101,7 @@ const FLAGS: [&str; 8] = [
     "--in-background",
 ];
 
-fn args(given: Vec<String>, again: Vec<String>) -> Result<Args, Failure> {
+fn args(given: Vec<String>, again: Vec<String>, terminal: Option<Terminal>) -> Result<Args, Failure> {
     let mut words = Vec::new();
     let mut options = HashMap::new();
     let mut given = given.into_iter();
@@ -111,6 +135,7 @@ fn args(given: Vec<String>, again: Vec<String>) -> Result<Args, Failure> {
         words,
         options,
         again,
+        terminal,
     })
 }
 
@@ -161,6 +186,12 @@ fn open_in_a_browser(address: &str) {
 
 /// A device for this folder: with the account it is signed in to, or for `backend`.
 fn device(args: &Args, backend: Option<&str>) -> Result<Device<Http, Folder>, Failure> {
+    let mut device = device_of(args, backend)?;
+    device.show_on(args.terminal.as_ref().map(|terminal| terminal.shown().clone()));
+    Ok(device)
+}
+
+fn device_of(args: &Args, backend: Option<&str>) -> Result<Device<Http, Folder>, Failure> {
     let folder = Folder::at(&args.home)?;
     let account: Option<Value> = folder
         .get(ACCOUNT)?
@@ -202,7 +233,7 @@ fn devices_set_up(args: &Args) -> Result<Vec<(String, Here)>, Failure> {
     if folder.get(crate::store::RELEASE)?.is_some() {
         found.push(("the model this folder was set up for".to_string(), device(args, None)?));
     }
-    for (model, _) in crate::class::MODELS {
+    for (model, ..) in crate::class::MODELS {
         if folder.get(&format!("{model}-{}", crate::store::RELEASE))?.is_some() {
             found.push((model.to_string(), device(args, None)?.for_model(model)));
         }
@@ -256,7 +287,7 @@ fn status_of(name: &str, device: &mut Device<Http, Folder>) -> Result<(), Failur
 fn device_for(args: &Args, usual: &str) -> Result<Device<Http, Folder>, Failure> {
     if !args.options.contains_key("--model") {
         let mut plain = device(args, None)?;
-        match plain.release().map(|name| Class::of(name) == Class::of(usual)) {
+        match plain.release().map(|name| Work::of(name) == Work::of(usual)) {
             Ok(true) => return Ok(plain),
             Err(Error::KeyRetired(_)) if !by_hand(args) => return renewed(plain),
             _ => {}
@@ -271,7 +302,7 @@ fn device_for(args: &Args, usual: &str) -> Result<Device<Http, Folder>, Failure>
         Err(Error::KeyRetired(_)) if by_hand(args) => Ok(device),
         Err(Error::KeyRetired(_)) => renewed(device),
         Err(Error::NotSetUp(_)) if !by_hand(args) => {
-            eprintln!("this folder is not set up for {model} yet: setting it up now, which happens once");
+            detail!("this folder is not set up for {model} yet: setting it up now, which happens once");
             device.set_up(|_| {})?;
             Ok(device)
         }
@@ -288,16 +319,20 @@ fn renewed(mut device: Device<Http, Folder>) -> Result<Device<Http, Folder>, Fai
 }
 
 /// A session with the device's model, noted in the folder so that `end` can end it. Where the
-/// service has moved the model on to a release this device's keys do not serve, keys that do
-/// are sent first.
+/// service has moved the model on to a release this device's keys do not serve, or no longer
+/// has them, keys are sent first ([`crate::gone`]).
 fn session(device: &mut Device<Http, Folder>) -> Result<Session, Failure> {
     // The library says each of the session's lines (`blindapi::session`).
     let session = match device.session(|_| {}) {
-        Err(Error::Refused(refusal)) if refusal.is("bundle_outdated") => {
-            eprintln!("the service has moved this kind of model to a release that needs new keys: sending them now");
-            device.set_up_by_itself(|_| {})?;
-            device.session(|_| {})?
-        }
+        Err(Error::Refused(refusal)) => match device.mend(&refusal.code)? {
+            Mend::Not => return Err(Error::Refused(refusal).into()),
+            Mend::AskAgain => device.session(|_| {})?,
+            // (Why is in the lines of the set-up.)
+            Mend::SendKeys => {
+                device.set_up_by_itself(|_| {})?;
+                device.session(|_| {})?
+            }
+        },
         session => session?,
     };
     device
@@ -399,7 +434,7 @@ fn keep_account(device: &mut Device<Http, Folder>) -> Result<(), Failure> {
     device
         .store_mut()
         .put(ACCOUNT, account.to_string().as_bytes())?;
-    eprintln!(
+    detail!(
         "signed in; the token is kept in {}",
         device.store().path().join(ACCOUNT).display()
     );
@@ -443,7 +478,7 @@ fn rest(device: &mut Device<Http, Folder>, again: bool, in_view: bool) -> Result
             "this account's keys on the backend are no longer this device's; nothing more was sent. `blindapi setup` sends this device's keys again"
         ),
         RestOutcome::Refused => warning!(
-            "the server could not use the rest of the keys twice; the device goes on with the first part. `blindapi rest --again` tries once more"
+            "the rest of the keys was sent as often as this device does so by itself, and the server has no use of it; the device goes on with the first part. `blindapi rest --again` tries once more"
         ),
         RestOutcome::Taken(chain) => warning!(
             "the keys on the backend already have a rest, for another model's chain ({}); it was left alone",
@@ -454,18 +489,22 @@ fn rest(device: &mut Device<Http, Folder>, again: bool, in_view: bool) -> Result
 }
 
 fn vault(path: &str) -> Result<Vault, Failure> {
-    let file: Value =
-        serde_json::from_slice(&std::fs::read(path).map_err(|e| format!("{path}: {e}"))?)?;
+    let read = Zeroizing::new(std::fs::read(path).map_err(|e| format!("{path}: {e}"))?);
+    let mut file: Value = serde_json::from_slice(&read)?;
     let bad = || format!("{path}: the values are a list of [key, value] pairs");
-    let mut values = Vec::new();
-    for pair in file["values"].as_array().ok_or_else(bad)? {
-        let (key, value) = (
-            pair[0].as_str().ok_or_else(bad)?,
-            pair[1].as_str().ok_or_else(bad)?,
-        );
-        values.push((key.to_string(), value.to_string()));
+    let (mut values, mut asked) = (Vec::new(), Vec::new());
+    for pair in file["values"].as_array_mut().ok_or_else(bad)? {
+        let key = pair[0].as_str().ok_or_else(bad)?.to_string();
+        // (Taken out and not copied: what is left of the file here has none of the values.)
+        match pair.get_mut(1).map(Value::take) {
+            Some(Value::String(value)) => values.push((key, value)),
+            // A password that is not in the file, and is asked for when it is to be typed.
+            Some(Value::Null) if pair.as_array().is_some_and(|pair| pair.len() == 2) => asked.push(key),
+            _ => return Err(bad().into()),
+        }
     }
-    let mut vault = Vault::new(values)?;
+    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
+    let mut vault = Vault::new(values)?.asking(&asked)?;
     for (site, domains) in file["sites"].as_object().into_iter().flatten() {
         let domains: Vec<&str> = domains
             .as_array()
@@ -497,7 +536,7 @@ fn step(args: &Args) -> Result<(), Failure> {
         Some(path) => {
             let facts: HashMap<String, String> =
                 serde_json::from_slice(&std::fs::read(path).map_err(|e| format!("{path}: {e}"))?)?;
-            device.step(&session, &mut task, &snapshot, &mut Recorded(facts))?
+            device.step(&session, &mut task, &snapshot, &mut AtTheirWord(facts))?
         }
         None => {
             eprintln!(
@@ -522,7 +561,8 @@ fn step(args: &Args) -> Result<(), Failure> {
         Step::Act(acts) => {
             println!("actions:");
             for (action, call) in &acts.calls {
-                println!("  {:<40}  {call:?}", action.line());
+                let asks = if matches!(call, crate::page::actions::BrowserCall::Ask { .. }) { ", asked for just before it is typed" } else { "" };
+                println!("  {:<40}  {call:?}{asks}", action.line());
             }
             held_back(&acts.refused);
         }
@@ -696,8 +736,9 @@ fn classify(args: &Args) -> Result<(), Failure> {
     afterwards(args, &mut device)
 }
 
-fn carried_out(given: Vec<String>, again: Vec<String>) -> Result<(), Failure> {
-    let args = args(given, again)?;
+fn carried_out(given: Vec<String>, again: Vec<String>, terminal: Option<Terminal>) -> Result<(), Failure> {
+    let args = args(given, again, terminal)?;
+    let _live = args.terminal.as_ref().map(Terminal::begin);
     match args.command.as_str() {
         "sign-up" => Err("an account is made in a browser, on the service's own pages, and the service switches it on; `blindapi sign-in --backend URL` then signs this device in".into()),
         "sign-in" => {
@@ -706,19 +747,22 @@ fn carried_out(given: Vec<String>, again: Vec<String>) -> Result<(), Failure> {
             let page = offer.address_with_code.as_deref().unwrap_or(&offer.address);
             // What a person must act on, and a code that signs a device in: said always, and
             // never as a log record a logger could keep or pass on.
+            // (The display has the address and the code.)
+            if args.terminal.is_none() {
             std::eprintln!("To sign this device in, open this page in a browser, on this computer or any other, and sign in there:\n\n    {page}\n");
             std::eprintln!("The page shows a code. Allow the sign-in only if it is this one:\n\n    {}\n", offer.code);
             if offer.address_with_code.is_none() {
                 std::eprintln!("(The page asks for the code: enter the one above.)");
             }
             std::eprintln!("No password is typed here. The code works for {} minutes; waiting for the browser...", offer.expires_in.div_ceil(60));
+            }
             if !args.options.contains_key("--no-browser") {
                 open_in_a_browser(page);
             }
             let signed_in = device.finish_sign_in(&offer, |_| {})?;
             // The service's own word for both: shown, not relied on.
             if !signed_in.account.is_empty() {
-                eprintln!("the service says this device is signed in as {}, until {}", signed_in.account, signed_in.expires_at);
+                detail!("the service says this device is signed in as {}, until {}", signed_in.account, signed_in.expires_at);
             }
             keep_account(&mut device)
         }
@@ -832,6 +876,12 @@ pub fn run(arguments: Vec<String>, again: Vec<String>) -> i32 {
         }
     };
     Stderr::install(level);
+    // The display is for a person who asked for nothing else: not where a level was named, and
+    // not where another logger than this program's writes the lines.
+    let plain = level == log::LevelFilter::Info && std::env::var_os("BLINDAPI_LOG").is_none();
+    let ours = OURS.get() == Some(&true);
+    let terminal = if plain && ours { Terminal::for_the_program() } else { None };
+    let _ = TERMINAL.set(terminal.clone());
     // A build for tests takes a made-up chain that no service runs on, and says so.
     if crate::crypto::TEST_ONLY {
         std::eprintln!("blindapi: this is a build for the library's own tests (the test-only feature), not one for a user");
@@ -841,7 +891,7 @@ pub fn run(arguments: Vec<String>, again: Vec<String>) -> i32 {
         println!("{}", usage());
         return 0;
     }
-    match carried_out(arguments, again) {
+    match carried_out(arguments, again, terminal) {
         Ok(()) => 0,
         Err(error) => {
             std::eprintln!("{error}");
@@ -913,6 +963,13 @@ impl log::Log for Stderr {
             (_, crate::logs::SESSION) => "session: ",
             _ => "",
         };
+        if let Some(terminal) = TERMINAL.get().and_then(Option::as_ref) {
+            let shows_it = [crate::logs::SETUP, crate::logs::SESSION, crate::logs::REQUEST, DETAIL].contains(&record.target());
+            if !(shows_it && record.level() == log::Level::Info) {
+                terminal.shown().say(&format!("{before}{}", record.args()));
+            }
+            return;
+        }
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr().lock(), "{before}{}", record.args());
     }

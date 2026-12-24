@@ -28,9 +28,8 @@ fn hex(bytes: &[u8]) -> String {
 fn class_of(model: &str) -> &'static str {
     match model {
         "scribe" => "actions",
-        "tacet" | "tacet-fast" | "heron" | "heron-fast" => "spans",
         "amber" => "embeddings",
-        _ => "vectors",
+        _ => "spans",
     }
 }
 
@@ -145,6 +144,14 @@ pub struct Knobs {
     pub names_release: Option<String>,
     /// A server that says a bundle was made the account's and goes on with the old one.
     pub promote_lies: bool,
+    /// Why the account has no bundle of the class in hand, as the server says it (`keys`).
+    pub no_keys: Option<&'static str>,
+    /// The code a session is refused with where there is none, instead of `no_bundle`.
+    pub none_called: Option<&'static str>,
+    /// A server that says there is none whatever it was sent.
+    pub always_gone: bool,
+    /// The next session ends for this reason while it is waited for.
+    pub ends_for: Option<&'static str>,
 }
 
 /// A sign-in from a browser, as a test wants the server to play it. As it stands: the
@@ -304,9 +311,34 @@ impl Fake {
         }
     }
 
+    /// What the account has for `class` was registered for the class `vectors`, as the
+    /// library before 0.1.0a5 did for Cascade.
+    pub fn was_for_vectors(&self, class: &str) {
+        let mut state = self.state.borrow_mut();
+        state.turn_to(class);
+        state.class = "vectors".into();
+    }
+
+    /// The ids of the bundles the account has, by their class.
+    pub fn bundles(&self) -> Vec<(String, String)> {
+        let state = self.state.borrow();
+        let own = [&state.uploading, &state.current, &state.standby].into_iter().flatten().map(|bundle| (state.class.clone(), bundle.id.clone()));
+        let shelved = state.shelved.iter().flat_map(|(class, held)| [&held.0, &held.1].into_iter().flatten().map(|bundle| (class.clone(), bundle.id.clone())));
+        own.chain(shelved).collect()
+    }
+
     /// The account's bundle is deleted.
     pub fn delete_bundle(&self) {
         self.state.borrow_mut().current = None;
+    }
+
+    /// The same, with what the server says of why from then on. A session with it is over.
+    pub fn drop_keys(&self, why: Option<&'static str>) {
+        self.delete_bundle();
+        let mut state = self.state.borrow_mut();
+        state.knobs.no_keys = why;
+        state.session = None;
+        state.pages.iter_mut().for_each(|page| page.ended = true);
     }
 
     /// Another device's keys take the place of the account's bundle.
@@ -338,6 +370,17 @@ impl Fake {
     /// The chain the account's ready bundle was registered for.
     pub fn current_chain(&self) -> Option<String> {
         Some(self.state.borrow().current.as_ref()?.chain.clone())
+    }
+
+    /// How large the account's bundle is.
+    pub fn current_size(&self) -> Option<u64> {
+        Some(self.bundle()?.len() as u64)
+    }
+
+    /// The bundle that is on its way is lost: whoever asks for it is told that there is none.
+    pub fn forget_uploading(&self) {
+        let mut state = self.state.borrow_mut();
+        (state.uploading, state.standby) = (None, None);
     }
 
     pub fn current_id(&self) -> Option<String> {
@@ -525,8 +568,24 @@ impl State {
         [&self.current, &self.standby].into_iter().flatten().any(|bundle| bundle.id == id)
     }
 
+    /// There is no bundle, and why, where this server says why.
+    fn no_bundle(&self, status: u16, code: &str) -> Response {
+        let mut body = json!({"code": code, "detail": "There is no key bundle."});
+        if let Some(why) = self.knobs.no_keys {
+            body["keys"] = json!(why);
+        }
+        answer(status, body)
+    }
+
     fn session_json(&self) -> Value {
         let (id, asked) = self.session.clone().unwrap();
+        if let (Some(reason), 1..) = (self.knobs.ends_for, asked) {
+            return json!({
+                "id": id, "release": self.session_release, "state": "ended", "revision": asked + 1, "step": "", "progress": null,
+                "chain": null, "reason": "its_own", "detail": "", "reason_kind": reason, "estimate": null,
+                "created_at": "2026-01-01T00:00:00Z", "ready_at": null, "idle_ends_at": null, "ended_at": null,
+            });
+        }
         let (state, step, progress, estimate) = match asked {
             0 => ("queued", "", Value::Null, Value::Null),
             1 => (
@@ -638,6 +697,21 @@ impl Fake {
             .trim_matches('/')
             .split('/')
             .collect();
+        // A client that names no class for a model whose class has changed, or the old one, is
+        // told to update, before anything is said or done for it.
+        let named = |name: &str| match body.get(name).and_then(Value::as_str) {
+            Some(value) => Some(value.to_string()),
+            None => path.split_once('?').and_then(|(_, query)| query.split('&').find_map(|part| part.strip_prefix(&format!("{name}=")).map(str::to_string))),
+        };
+        if let (["api", "blindapi", "release" | "sessions" | "bundles"], Some(model)) = (&pieces[..], named("model")) {
+            let class = named("class");
+            if model.starts_with("cascade") && class.as_deref().is_none_or(|class| class == "vectors") {
+                return Ok(refusal(400, "update_needed", "Cascade now uses the same key as Tacet and Heron. Update blindapi to 0.1.0a5 or later."));
+            }
+            if class.is_some_and(|class| class != class_of(&model)) && pieces[2] != "bundles" {
+                return Ok(refusal(400, "wrong_class", "The class named is not the class of the model named."));
+            }
+        }
         // The bundles a request is about are one class's: the class it names, the class of
         // the model it names, or the class of the bundle whose id it carries.
         let asked_class = match pieces[..] {
@@ -802,7 +876,7 @@ impl Fake {
         }
         if call == ["release"] {
             // A caller that names a model gets it only if it is in service here.
-            let named = path.split_once("?model=").map(|(_, model)| model.to_string());
+            let named = path.split_once("?model=").map(|(_, model)| model.split('&').next().unwrap().to_string());
             let model = named.unwrap_or_else(|| state.model_name());
             let model = state.knobs.release_of.clone().unwrap_or(model);
             let Some((release, model_file)) = state.in_service(&model) else {
@@ -911,9 +985,9 @@ impl Fake {
             }
             (Method::Get, ["bundles", "current"]) => {
                 state.find_unusable();
-                match &state.current {
+                match state.current.as_ref().filter(|_| !state.knobs.always_gone) {
                     Some(bundle) => answer(200, state.bundle_json(bundle)),
-                    None => refusal(404, "no_bundle", "No key bundle has been uploaded."),
+                    None => state.no_bundle(404, "no_bundle"),
                 }
             }
             (Method::Post, ["bundles", id, "rest"]) => {
@@ -1034,6 +1108,17 @@ impl Fake {
                 bundle.rest = None;
                 answer(200, json!({"message": "The rest was given up."}))
             }
+            (Method::Delete, ["bundles", id]) => {
+                let state = &mut *state;
+                let held = [&mut state.uploading, &mut state.current, &mut state.standby];
+                match held.into_iter().find(|held| held.as_ref().is_some_and(|b| b.id == *id)) {
+                    Some(held) => {
+                        *held = None;
+                        answer(200, json!({"message": "The bundle was removed."}))
+                    }
+                    None => refusal(404, "not_found", "Not found."),
+                }
+            }
             (Method::Get, ["bundles", id]) => {
                 state.find_unusable();
                 if let Some(standing) = state.standby.as_mut().filter(|b| b.id == *id) {
@@ -1131,8 +1216,8 @@ impl Fake {
                 }
             }
             (Method::Post, ["sessions"]) => {
-                let Some(current) = &state.current else {
-                    return Ok(refusal(400, "no_bundle", "Upload a key bundle first."));
+                let Some(current) = state.current.as_ref().filter(|_| !state.knobs.always_gone) else {
+                    return Ok(state.no_bundle(400, state.knobs.none_called.unwrap_or("no_bundle")));
                 };
                 let named = body.get("model").and_then(Value::as_str);
                 if named.is_some_and(|model| state.in_service(model).is_none()) {
@@ -1171,7 +1256,7 @@ impl Fake {
                 let (current, asked) = state.session.clone().unwrap();
                 assert_eq!(*id, current);
                 assert!(
-                    path.contains("wait=25"),
+                    path.contains("wait=") && !path.contains("wait=0"),
                     "a session is waited for, not asked after in a loop: {path}"
                 );
                 if asked < 4 {

@@ -20,7 +20,10 @@
 //!    else's words.
 //! 6. A saved login is used only on the site it was saved for, and no vault value at all
 //!    goes onto a page served over plain http, into a frame served so, or into a form that
-//!    posts so, or whose address the browser cannot read.
+//!    posts so, or whose address the browser cannot read. Nothing is typed, ticked or pressed in a
+//!    frame that is not of the page's origin, itself or one around it. Where a control is, the
+//!    browser's driver says and not the page ([`DomFacts::frames`]); where it does not say, no
+//!    login and no card is used.
 //!
 //!    Once a value was typed on a site, by this step or any before it, a button is pressed only
 //!    where the device can tell what the press does: a plain button or link ([`DomFacts::plain`],
@@ -47,7 +50,8 @@
 //! 11. At most one button is pressed, a button of the form that was filled, and not one
 //!     that shows the password. A step that was to type or choose values and had every one
 //!     of them refused presses nothing: there is no form that was filled, and what the
-//!     button would send is a form the step was stopped from filling. A step that fills
+//!     button would send is a form the step was stopped from filling. Nothing of a notice about
+//!     cookies is pressed or ticked that says yes to it, or may ([`crate::banner`]). A step that fills
 //!     nothing presses a button only of a form the task filled in the step before, or of
 //!     the page's one form: a reply that asks for nothing but a press does not get any
 //!     form's button pressed.
@@ -66,11 +70,18 @@
 //!   form and no button. So a value is typed only where the site itself may have it.
 //! * It can change where a form goes after the last look: in the press itself, or between the
 //!   look and the press, which are two calls of the browser's.
-//! * It can lie to the look, which runs in the page.
+//! * It can lie to the look, which runs in the page, about anything but which site a control is on:
+//!   whether a person can see it, what kind of field it is, where its form goes. What it gets by that
+//!   is what the site could have had by asking for it, with nothing said to the person.
+//! * A site is told by its address. A page that a site serves for somebody else under its own address
+//!   counts as that site's, also where the answer's header puts it in a sandbox and the browser holds
+//!   it apart: a driver has no call that says so. (In a frame it is refused: the page around it cannot
+//!   reach it, and the driver sees that.)
 //! * A site can pass on what it was sent, or answer the form with a redirect that does.
 //! * A form that names no method is sent by the page's script on many an honest page. Where
 //!   there is none, the browser puts what is in it, a password too, into the address of the
-//!   form's own site. The device cannot tell the two apart, and lets such a form be sent.
+//!   form's own site. The device cannot tell the two apart when it looks at the button. A driver that asks
+//!   [`may_leave`] stops such a form as it leaves.
 //!
 //! What is looked for is markup that sends a form elsewhere than it seems to, whoever put it
 //! there: a button with an address of its own, a button tied to another form (`form=`: it is
@@ -82,6 +93,7 @@
 
 use crate::actions::Action;
 use crate::facts::{DomFacts, Facts};
+use crate::leaving::{Carried, Written};
 use crate::snapshot::{self, Element, Page};
 use crate::vault::{self, Vault};
 
@@ -273,6 +285,10 @@ pub enum Refusal {
     SentInTheOpen,
     /// Something was typed, and the device cannot tell what pressing this would do.
     NotPlain,
+    /// The control is in a frame that is not of the page's origin, itself or one around it.
+    OtherFrame,
+    /// The driver of the browser does not say which frame a login's or the card's field is in.
+    PlaceNotSaid,
     /// The browser itself cannot read the address the form goes to.
     UnreadAddress,
     NotEncrypted,
@@ -290,6 +306,8 @@ pub enum Refusal {
     /// A press alone, on a form the task has filled nothing in, on a page with other forms.
     NotTheTasksForm,
     ShowsThePassword,
+    /// A control of a notice about cookies that says yes to it, or may.
+    SaysYesForYou,
     /// Every value the step was to put into the form was refused.
     NothingFilled,
     NotAnAction,
@@ -311,8 +329,10 @@ impl Refusal {
             Refusal::CardNotAllowed => "the card is used only where the program allows it (the option `allow`, with `card`)",
             Refusal::SentElsewhere => "the button would send the form to another site",
             Refusal::NotPlain => "the device cannot tell what pressing this would do",
+            Refusal::OtherFrame => "the control is in a frame of another site than the page's",
+            Refusal::PlaceNotSaid => "the browser driver does not say which site's frame the control is in, and without that no login and no card is used",
             Refusal::UnreadAddress => "the address the form goes to cannot be read",
-            Refusal::SentInTheOpen => "the button would put the secret into the page's address",
+            Refusal::SentInTheOpen => "the secret would be put into the page's address",
             Refusal::WrongSite => "the login was saved for another site",
             Refusal::NotEncrypted => "the page would send this without encryption",
             Refusal::WrongKind => "the field is not of this secret's kind",
@@ -326,6 +346,7 @@ impl Refusal {
             Refusal::NotTheFormsButton => "the button is not the filled form's",
             Refusal::NotTheTasksForm => "the task has filled nothing in this button's form",
             Refusal::ShowsThePassword => "the button shows the password",
+            Refusal::SaysYesForYou => "this may accept cookies for you, which is left to you",
             Refusal::NothingFilled => "nothing the step was to fill the form with passed",
             Refusal::NotAnAction => "not an action the device carries out",
         }
@@ -403,7 +424,28 @@ impl Filled {
         if now.form != press.form {
             return Err(Refusal::NotTheFormsButton);
         }
+        placed(&self.url, now, press.keys.iter())?;
         may_send(&press.keys, vault, now)
+    }
+
+    /// Whether the button of a notice that lies over a page on `host` may be pressed ([`banner`]):
+    /// one that a person can see, that is a plain button, and by which nothing the task has typed
+    /// on the site goes where it may not.
+    ///
+    /// [`banner`]: crate::banner
+    pub fn may_clear(&self, host: &str, vault: &Vault, now: Option<&DomFacts>) -> Result<(), Refusal> {
+        let now = now.ok_or(Refusal::NotLookedAt)?;
+        if !now.visible {
+            return Err(Refusal::Hidden);
+        }
+        if now.disabled {
+            return Err(Refusal::SwitchedOff);
+        }
+        if !now.plain || now.tag == "a" {
+            return Err(Refusal::NotPlain);
+        }
+        let typed: Vec<String> = self.typed.iter().filter(|(on, _)| on == host).map(|(_, key)| key.clone()).collect();
+        may_send(&typed, vault, now)
     }
 
     /// Whether a form of the page at `url`, in the forms `named` and with the fields
@@ -433,11 +475,37 @@ pub fn scheme_and_host(url: &str) -> Option<(String, String)> {
     (!host.is_empty()).then(|| (scheme.to_lowercase(), host.to_lowercase()))
 }
 
+/// The origin of an address: its scheme, its host and its port. `None` for one that has none (a
+/// frame without an address, or `null`).
+fn origin(url: &str) -> Option<(String, String, String)> {
+    let (scheme, host) = scheme_and_host(url).filter(|(scheme, _)| matches!(scheme.as_str(), "https" | "http"))?;
+    let authority = url.split_once("://")?.1.split(['/', '\\', '?', '#']).next()?.rsplit('@').next()?;
+    let after = authority.rsplit_once(']').map_or(authority, |(_, after)| after);
+    let port = after.rsplit_once(':').map_or("", |(_, port)| port);
+    let usual = if scheme == "https" { "443" } else { "80" };
+    Some((scheme, host, if port.is_empty() { usual.to_string() } else { port.to_string() }))
+}
+
+/// Whether a control may be used for `keys` where it is, on the page at `url`: every frame from its
+/// own up to the page has to be of the page's origin, by what the browser's driver says. A frame of
+/// another site is another site, whatever the page around it is, and whatever it says of itself.
+fn placed(url: &str, facts: &DomFacts, mut keys: impl Iterator<Item = impl AsRef<str>>) -> Result<(), Refusal> {
+    match &facts.frames {
+        Some(frames) => match origin(url).is_some() && !frames.is_empty() && frames.iter().all(|frame| origin(frame) == origin(url)) {
+            true => Ok(()),
+            false => Err(Refusal::OtherFrame),
+        },
+        None if keys.any(|key| key.as_ref().starts_with("login.") || key.as_ref().starts_with("card.")) => Err(Refusal::PlaceNotSaid),
+        None => Ok(()),
+    }
+}
+
 fn loopback(host: &str) -> bool {
     host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
-fn is_secret(key: &str) -> bool {
+/// A password, the card's number and its code.
+pub(crate) fn is_secret(key: &str) -> bool {
     key.ends_with(".password") && key.starts_with("login.")
         || key == "card.number"
         || key == "card.cvc"
@@ -742,14 +810,66 @@ fn may_send(keys: &[String], vault: &Vault, button: &DomFacts) -> Result<(), Ref
     // A form may go to another host, as many a checkout does, and is looked at for that when
     // something is typed into it. A button that takes it to a third one was not. (One host lies
     // within another, or both within what one login was saved for.)
-    let host = |place: &str| scheme_and_host(place).map(|(_, host)| host.strip_prefix("www.").unwrap_or(&host).to_string());
-    let one_login = |a: &str, b: &str| vault.site_of(a).is_some_and(|site| vault.site_of(b) == Some(site));
-    let near = |a: &str, b: &str| vault::host_within(a, b) || vault::host_within(b, a) || one_login(a, b);
-    let known = [host(&button.origin), host(&button.action)];
-    match host(place).filter(|_| button.names) {
-        Some(own) if !known.iter().flatten().any(|known| near(&own, known)) => Err(Refusal::SentElsewhere),
-        _ => Ok(()),
+    let known = [&button.origin, &button.action];
+    match button.names && scheme_and_host(place).is_some() && !known.iter().any(|known| near(vault, place, known)) {
+        true => Err(Refusal::SentElsewhere),
+        false => Ok(()),
     }
+}
+
+/// Whether two addresses are of one site: one host lies within the other, or both within what one
+/// login was saved for.
+fn near(vault: &Vault, one: &str, other: &str) -> bool {
+    let host = |place: &str| scheme_and_host(place).map(|(_, host)| host.strip_prefix("www.").unwrap_or(&host).to_string());
+    let (Some(one), Some(other)) = (host(one), host(other)) else { return false };
+    vault::host_within(&one, &other) || vault::host_within(&other, &one) || vault.site_of(&one).is_some_and(|site| vault.site_of(&other) == Some(site))
+}
+
+/// Something the task typed, for [`may_leave`].
+#[derive(Clone, Copy, Debug)]
+pub struct Typed<'a> {
+    /// The vault's key.
+    pub key: &'a str,
+    pub value: &'a str,
+    /// The addresses it was typed for: the page's, the field's own document's, where its form goes
+    /// and where the buttons go that were pressed since. Empty where nobody knows.
+    pub places: &'a [String],
+}
+
+impl<'a> From<(&'a str, &'a str)> for Typed<'a> {
+    fn from((key, value): (&'a str, &'a str)) -> Typed<'a> {
+        Typed { key, value, places: &[] }
+    }
+}
+
+/// Whether a request that takes the page somewhere may go, by the values it takes along
+/// ([`Carried`]). `typed` is what was typed so far on whichever page, by the vault's keys, and
+/// `sites` a vault that says where each login may be. Everything goes where typing it may, and a
+/// secret is in no address at all. What was never typed is no matter of this. (Of a saved login
+/// the user name too: it goes where its password goes.) The card's number and its code go to the
+/// sites they were typed for and to no other; the number is known by its digits, however a page
+/// writes it.
+pub fn may_leave<'a, T: Into<Typed<'a>>>(typed: impl IntoIterator<Item = T>, sites: &Vault, url: &str, kind: Option<&str>, body: Option<&[u8]>) -> Result<(), Refusal> {
+    let carried = Carried::of(url, kind, body);
+    for Typed { key, value, places } in typed.into_iter().map(Into::into) {
+        let has = |all: &[Written]| all.iter().any(|one| one.is(value) || key == "card.number" && one.is_number(value));
+        let open = has(&carried.address);
+        if value.is_empty() || !(open || has(&carried.body)) {
+            continue;
+        }
+        if open && is_secret(key) {
+            return Err(Refusal::SentInTheOpen);
+        }
+        let card = is_secret(key) && vault::login_site(key).is_none();
+        if card && !places.is_empty() && !places.iter().any(|place| near(sites, url, place)) {
+            return Err(Refusal::SentElsewhere);
+        }
+        may_have(key, sites, url, false).map_err(|refusal| match refusal {
+            Refusal::WrongSite => Refusal::SentElsewhere,
+            other => other,
+        })?;
+    }
+    Ok(())
 }
 
 /// The host of a page's address; empty where it has none.
@@ -814,6 +934,9 @@ impl Step<'_> {
             Some(f) if f.disabled => return Err(Refusal::SwitchedOff),
             _ => {}
         }
+        if let Some(facts) = facts {
+            placed(&page.url, facts, action.key().into_iter())?;
+        }
         Ok((el, facts, index))
     }
 
@@ -849,7 +972,7 @@ impl Step<'_> {
         }
         let key = action.key().ok_or(Refusal::NotAVaultValue)?;
         let vault = self.case.vault;
-        if vault.get(key).is_none() {
+        if !vault.has(key) {
             return Err(Refusal::NoVaultEntry);
         }
         match group(key) {
@@ -901,6 +1024,9 @@ impl Step<'_> {
         if el.role != "checkbox" || facts.is_some_and(|f| f.kind != "checkbox") {
             return Err(Refusal::WrongControl);
         }
+        if el.says_yes {
+            return Err(Refusal::SaysYesForYou);
+        }
         let name = el.name.trim().to_lowercase();
         if name.is_empty() {
             return Err(Refusal::UnnamedBox);
@@ -931,6 +1057,9 @@ impl Step<'_> {
         }
         if shows_the_password(&el.name) {
             return Err(Refusal::ShowsThePassword);
+        }
+        if el.says_yes {
+            return Err(Refusal::SaysYesForYou);
         }
         if self.press.is_some() {
             return Err(Refusal::SecondSubmit);
@@ -993,6 +1122,7 @@ impl Step<'_> {
         keys.sort_unstable();
         keys.dedup();
         if let Some(facts) = facts {
+            placed(&page.url, facts, keys.iter())?;
             may_send(&keys, self.case.vault, facts)?;
         }
         self.press = Some(Press { control: action.control.clone(), form: facts.and_then(|f| f.form.clone()), keys });

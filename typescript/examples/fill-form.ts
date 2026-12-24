@@ -2,9 +2,8 @@ import { BlindAPI, Vault } from 'blindapi';
 import { PlaywrightBrowser } from 'blindapi/playwright';
 import { chromium } from 'playwright';
 
-// The logger shows what the client is doing as it works. Without one it says nothing.
 // This device is signed in already: client.signIn(), or the blindapi command's sign-in.
-const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
+const client = new BlindAPI({ baseUrl: 'https://api.example' });
 const vault = new Vault(
   {
     'login.parcelly.email': 'maya.okafor@example.com',

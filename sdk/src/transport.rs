@@ -54,6 +54,10 @@ impl fmt::Debug for Request {
     }
 }
 
+/// The most an answer may weigh, in bytes: above any page's reply and any model file. A
+/// transport stops reading there, and the request got no answer.
+pub const ANSWER_BYTES: u64 = 1 << 30;
+
 #[derive(Clone, PartialEq)]
 pub struct Response {
     pub status: u16,

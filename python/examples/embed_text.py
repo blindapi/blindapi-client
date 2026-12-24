@@ -1,10 +1,6 @@
-import logging
 import sys
 
 from blindapi import BlindAPI
-
-# Show what the client is doing as it works. Without this line the library logs nothing.
-logging.basicConfig(level=logging.INFO)
 
 texts = [
     "Why is there an extra charge on my card?",

@@ -17,7 +17,7 @@ class Vault:
     ``{"acme": ["acme.example"]}`` lets ``login.acme.*`` be used on ``acme.example`` and
     hosts under it, and nowhere else.
 
-    The vault never leaves the device, and its values are in no ``repr``.
+    Its values are in no ``repr``.
     """
 
     def __init__(

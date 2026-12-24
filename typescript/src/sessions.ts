@@ -17,6 +17,7 @@ interface SessionJson {
   words: string;
   cold_start?: string | null;
   explains_wait?: boolean;
+  slower?: boolean;
 }
 
 /** A session as the service last described it: a machine that is ready for this account's
@@ -45,6 +46,9 @@ export class Session {
   readonly coldStart?: string;
   /** Whether this is the news with which `describe()` says what the wait is. */
   readonly explainsWait: boolean;
+  /** Whether `estimate` is longer than one the service gave for this session before, which
+   * `describe()` says in words. */
+  readonly slower: boolean;
   readonly #words: string;
   readonly #json: string;
 
@@ -63,6 +67,7 @@ export class Session {
     this.release = given.release ?? undefined;
     this.coldStart = given.cold_start ?? undefined;
     this.explainsWait = given.explains_wait ?? false;
+    this.slower = given.slower ?? false;
     this.#words = given.words;
     this.#json = json;
   }
@@ -186,7 +191,10 @@ export class Sessions {
 export interface Surroundings {
   devices: Devices;
   /** Set a device up for a model at its first request, if it never was. */
-  firstRun(model: string, again?: boolean): Promise<void>;
+  firstRun(model: string): Promise<void>;
+  /** After a session was refused with this code: whether to ask for it once more, once the
+   * device has done what there was to do (keys the service no longer has are sent anew). */
+  mended(model: string, code: string): Promise<boolean>;
   /** Hears of every change of a session a request opens for itself. */
   onSession?: (session: Session) => void;
   /** Told of a session a request opened, which the client ends when it is closed. */
@@ -211,6 +219,11 @@ export class Model {
   /** @internal One call of this model's device, after the calls made of it before. */
   protected device<T>(work: Parameters<Devices['run']>[1]): Promise<T> {
     return this.around.devices.run(this.model, work) as Promise<T>;
+  }
+
+  /** @internal A call of the caller's, whose work is shown while it runs. */
+  protected during<T>(work: () => Promise<T>): Promise<T> {
+    return this.around.devices.during(work);
   }
 
   /** @internal One request of this model's: when it was answered, the device looks after its
@@ -272,22 +285,27 @@ export class Model {
    *
    * Nothing has to be set up first: on a device that was never set up for this model this
    * runs the set-up itself (the client's `onSetUp` hears its progress), which the first time
-   * means making this device's keys and sending them.
+   * means making this device's keys and sending them. Where the service no longer has the keys
+   * it had (they were deleted, or were kept their time), new ones are made and sent, which is
+   * told in the same way, the reason first; a device does that a few times a month at most.
    */
-  async session(options: { onUpdate?: (session: Session) => void; wait?: boolean } = {}): Promise<Session> {
+  session(options: { onUpdate?: (session: Session) => void; wait?: boolean } = {}): Promise<Session> {
+    return this.during(() => this.#session(options));
+  }
+
+  async #session(options: { onUpdate?: (session: Session) => void; wait?: boolean }): Promise<Session> {
     await this.around.firstRun(this.model);
     const tell = options.onUpdate ?? this.around.onSession;
-    const hear = tell && ((json: string) => tell(new Session(json)));
+    const hear = tell && this.around.devices.settled((json: string) => tell(new Session(json)));
     const ask = () => this.device<string>((device) => (options.wait === false ? device.openSession() : device.session(hear)));
     let given: string;
     try {
       given = await ask();
     } catch (failure) {
-      // The service has moved this kind of model on, and the keys it holds of this device
-      // are for what was before: ones that are not are sent, once, and the session is asked
-      // for again.
-      if (!(failure instanceof RefusedError) || failure.code !== 'bundle_outdated') throw failure;
-      await this.around.firstRun(this.model, true);
+      // The service has moved this kind of model on, or no longer has this device's keys. What
+      // there is to do about it, and how often, is the library's to say; a second refusal is
+      // the caller's.
+      if (!(failure instanceof RefusedError) || !(await this.around.mended(this.model, failure.code))) throw failure;
       given = await ask();
     }
     const session = new Session(given);

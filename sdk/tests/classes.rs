@@ -94,7 +94,7 @@ fn a_classes_keys_seal_and_open_for_that_class_alone() {
     }
     assert!(actions.open_rows(Class::Actions, sent, &reply).is_some());
     assert!(actions.open_rows(Class::Spans, sent, &reply).is_none());
-    assert!(actions.open_rows(Class::Vectors, sent, &reply).is_none());
+    assert!(actions.open_rows(Class::Embeddings, sent, &reply).is_none());
     assert!(spans.open_rows(Class::Actions, sent, &reply).is_none());
     assert!(spans.open(&seen, sent, &reply).is_none());
     // And ciphertexts under the form model's key handed back as the reply to a text (what a

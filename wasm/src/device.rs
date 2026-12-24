@@ -17,12 +17,12 @@ use std::rc::Rc;
 
 use blindapi::api::{PageState, SessionState};
 use blindapi::page::snapshot::Element;
-use blindapi::store::AsyncStore;
+use blindapi::store::{AsyncStore, Room};
 use blindapi::task::AsyncLook;
 use blindapi::text::Units;
-use blindapi::transport::{AsyncTransport, Request, Response};
+use blindapi::transport::{AsyncTransport, Request, Response, ANSWER_BYTES};
 use blindapi::wire::PageRecord;
-use blindapi::{Class, Core, Error, Known, Label, Progress, Renewal, Renewed, RestOutcome, SetUpLines, Token};
+use blindapi::{Class, Core, Error, Known, Label, Mend, Progress, Renewal, Renewed, RestOutcome, SetUpLines, Token};
 use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
 use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
@@ -30,6 +30,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{future_to_promise, JsFuture};
 use zeroize::Zeroize;
 
+use crate::display::Display;
+use crate::form::Form;
 use crate::thrown;
 
 /// What a failure of the page's own (a request that got no answer, storage that threw) is
@@ -73,8 +75,9 @@ impl Stopped {
 }
 
 /// The page's way of sending a request: a function called with `(method, url, headers, body,
-/// timeoutSeconds, again)`, `headers` an array of `[name, value]`, that resolves to `{status,
-/// headers, body}` whatever the status and rejects when the request got no answer. It
+/// timeoutSeconds, again, mostBytes)`, `headers` an array of `[name, value]`, that resolves to
+/// `{status, headers, body}` whatever the status and rejects when the request got no answer, or
+/// one of more than `mostBytes`, which it stops reading there. It
 /// follows no redirect and adds nothing of its own. `again` says that the request may be sent
 /// once more if its connection was closed before any of an answer came ([`Request::again`]).
 struct Wire {
@@ -99,6 +102,7 @@ impl AsyncTransport for Wire {
         };
         let given = Array::of5(&method.into(), &request.url.as_str().into(), &headers, &body, &request.timeout_seconds.into());
         given.push(&request.again.into());
+        given.push(&(ANSWER_BYTES as f64).into());
         let promised = self.send.apply(&JsValue::NULL, &given).map_err(unanswered)?;
         let answer = JsFuture::from(Promise::resolve(&promised)).await.map_err(unanswered)?;
         let part = |name: &str| Reflect::get(&answer, &name.into()).unwrap_or(JsValue::UNDEFINED);
@@ -119,7 +123,8 @@ impl AsyncTransport for Wire {
 }
 
 /// Where the page keeps a device's things: an object with `get(name)`, `put(name, bytes)`,
-/// `putNew(name, bytes)` and `remove(name)`, each a promise. It hands out copies and keeps
+/// `putNew(name, bytes)` and `remove(name)`, each a promise, and `room()` where it can say how
+/// much more it holds (`{free, place, setting}`, or nothing). It hands out copies and keeps
 /// copies: what passes here is wiped on this side and on the page's once it has been taken.
 ///
 /// A store that several pages or programs may use at once also has `update(name, change)`:
@@ -239,6 +244,19 @@ impl AsyncStore for Kept {
             }
         }
     }
+
+    /// What the page's store says it can still hold (`room`), where it has that and can say.
+    async fn room(&self) -> Option<Room> {
+        let has = Reflect::get(&self.store, &"room".into()).is_ok_and(|found| found.is_function());
+        // (One that cannot say is no reason to stop: what does not fit is an error when it is kept.)
+        let said = if has { self.ask("room", &Array::new()).await.ok()? } else { return None };
+        let part = |name: &str| Reflect::get(&said, &name.into()).ok();
+        Some(Room {
+            free: part("free")?.as_f64()? as u64,
+            place: part("place")?.as_string()?,
+            setting: part("setting").and_then(|setting| setting.as_string()),
+        })
+    }
 }
 
 fn session_state(state: SessionState) -> &'static str {
@@ -271,6 +289,7 @@ fn session_json(session: &blindapi::Session) -> String {
         "words": session.describe(),
         "cold_start": session.cold_start(),
         "explains_wait": session.explain_wait && session.cold_start().is_some(),
+        "slower": session.slower,
     })
     .to_string()
 }
@@ -333,18 +352,28 @@ fn page_record(page: &PageRecord) -> Value {
 
 /// The page's look at one control: a function called with `(target, id)`, the browser's
 /// reference for the control and the short name the model sees it by, that resolves to what
-/// the probe ([`crate::probe`]) said of it, as JSON text, or to nothing where it could not
-/// look. The core awaits it for every control of the page once the reply has come, whether
+/// the probe ([`crate::probe`]) said of it, to nothing where it could not look, or to `{answer,
+/// frames}`: the same text, and beside it what the browser's driver says of where the control is
+/// ([`AsyncLook::frames`]). (Beside it and never in it: the text is the page's.) The core awaits it for every control of the page once the reply has come, whether
 /// or not the reply opened. A look that throws has looked at nothing: the control is
 /// refused, no further control is looked at, and what it threw is the caller's once the
 /// step is over.
 struct Looks {
     look: Function,
     stopped: Stopped,
+    /// Of the control that was looked at last.
+    frames: Option<Vec<String>>,
+}
+
+/// A look's `frames`: a list of texts, or nothing.
+fn frames_of(looked: &JsValue) -> Option<Vec<String>> {
+    let frames: Array = Reflect::get(looked, &"frames".into()).ok()?.dyn_into().ok()?;
+    frames.iter().map(|frame| frame.as_string()).collect()
 }
 
 impl AsyncLook for Looks {
     async fn at(&mut self, control: &Element) -> Option<String> {
+        self.frames = None;
         if self.stopped.stopped() {
             return None;
         }
@@ -354,6 +383,10 @@ impl AsyncLook for Looks {
             Err(threw) => Err(threw),
         };
         match said {
+            Ok(said) if said.is_object() => {
+                self.frames = frames_of(&said);
+                Reflect::get(&said, &"answer".into()).ok()?.as_string()
+            }
             Ok(said) => said.as_string(),
             Err(threw) => {
                 self.stopped.unless(Err(threw));
@@ -361,63 +394,9 @@ impl AsyncLook for Looks {
             }
         }
     }
-}
 
-/// One thing the user asked for on a page ("Sign in to my Acme account."), with the vault it
-/// may type from: what [`Device::step`] is one turn of. The loop's rules and the checks on
-/// every action are the core's (`sdk/src/task.rs`).
-#[wasm_bindgen]
-pub struct Form {
-    task: Rc<RefCell<blindapi::Task>>,
-}
-
-#[wasm_bindgen]
-impl Form {
-    /// `vault` is JSON: `{"values": [[key, value], ...], "sites": {site: [domain, ...]}}`.
-    /// `options` is JSON, every entry optional: `{"whole_page": bool, "allow": ["card", ...],
-    /// "max_steps": n}`.
-    #[wasm_bindgen(constructor)]
-    pub fn new(text: &str, vault_json: &str, options_json: &str) -> Result<Form, JsError> {
-        Ok(Form { task: Rc::new(RefCell::new(crate::task_with(text, vault_json, options_json)?)) })
-    }
-
-    /// The kinds of vault value the task may use.
-    pub fn allowed(&self) -> Vec<String> {
-        self.task.borrow().scope().groups().map(|group| group.name().to_string()).collect()
-    }
-
-    /// Pages sent for this task so far.
-    #[wasm_bindgen(getter)]
-    pub fn sent(&self) -> usize {
-        self.task.borrow().sent()
-    }
-
-    /// What the model said at the last step that opened, as JSON `{"labels", "actions"}`,
-    /// or `undefined`. It stays on the device.
-    pub fn said(&self) -> Option<String> {
-        let task = self.task.borrow();
-        let said = task.said()?;
-        let actions: Vec<String> = said.actions.iter().map(|action| action.line()).collect();
-        Some(json!({"labels": said.labels, "actions": actions}).to_string())
-    }
-
-    /// Before a press that sends a form is made: why it must not be, from what the probe says
-    /// of its control now (`undefined` where it could not be looked at), or `undefined` if it
-    /// may be.
-    #[wasm_bindgen(js_name = pressRefused)]
-    pub fn press_refused(&self, action: &str, looked: Option<String>) -> Option<String> {
-        self.task.borrow_mut().may_press(action, looked.as_deref()).err().map(|refusal| refusal.reason().to_string())
-    }
-
-    /// What the browser said went wrong with the calls of the step before.
-    #[wasm_bindgen(js_name = browserErrors)]
-    pub fn browser_errors(&self, errors: Vec<String>) {
-        self.task.borrow_mut().browser_errors(errors);
-    }
-
-    /// Why the task has stopped, as a step's JSON words it, or `undefined` while it runs.
-    pub fn stopped(&self) -> Option<String> {
-        self.task.borrow().stopped().map(|ending| ending.json().to_string())
+    fn frames(&mut self, _control: &Element) -> Option<Vec<String>> {
+        self.frames.take()
     }
 }
 
@@ -537,7 +516,7 @@ impl Device {
     pub fn new(base: &str, model: &str, send: Function, store: JsValue, keys_at_once: bool, workers: Option<Function>) -> Result<Device, JsValue> {
         let stopped = Stopped::default();
         let wire = Wire { send, stopped: stopped.clone() };
-        let mut core = Core::new(base, wire, Kept { store }).map_err(thrown)?.for_model(model);
+        let mut core = Core::new(base, wire, Kept { store }).map_err(thrown)?.for_model(model).with_clock(|| js_sys::Date::now() / 1000.0);
         if keys_at_once {
             core = core.keys_at_once();
         }
@@ -634,6 +613,39 @@ impl Device {
             }
             Ok(JsValue::UNDEFINED)
         })
+    }
+
+    /// What to do about a session the service refused with `code`, a word (the core's `mend`):
+    /// `not` (the refusal is the caller's to hear), `ask_again`, or `send_keys` (`setUp` by
+    /// itself first, with nothing between the two, and then the session once more). It rejects
+    /// where keys were sent again as often as a device does so by itself.
+    pub fn mend(&self, code: String) -> Promise {
+        self.promise(|core, _| async move {
+            let now = (js_sys::Date::now() / 1000.0) as u64;
+            let mend = core.try_borrow_mut().map_err(|_| busy())?.mend(&code, now).await?;
+            Ok(match mend {
+                Mend::Not => "not",
+                Mend::AskAgain => "ask_again",
+                Mend::SendKeys => "send_keys",
+            }
+            .into())
+        })
+    }
+
+    /// Tell `display` what this device does from now on. `beside` is for a device that works
+    /// beside the caller's calls: a line under what they show, and no step of its own.
+    #[wasm_bindgen(js_name = showOn)]
+    pub fn show_on(&self, display: &Display, beside: bool) -> Result<(), JsValue> {
+        let shown = display.shown();
+        self.core.try_borrow_mut().map_err(|_| thrown(busy()))?.show_on(Some(if beside { shown.beside() } else { shown.clone() }));
+        Ok(())
+    }
+
+    /// Tell no display from now on.
+    #[wasm_bindgen(js_name = showNowhere)]
+    pub fn show_nowhere(&self) -> Result<(), JsValue> {
+        self.core.try_borrow_mut().map_err(|_| thrown(busy()))?.show_on(None);
+        Ok(())
     }
 
     /// The kind of key this device's model works under (`spans`), from the library's own
@@ -896,11 +908,11 @@ impl Device {
     /// by the core; `look` ([`Looks`]) looks at each control of the live page once the
     /// reply has come. A control it says nothing of is refused.
     pub fn step(&self, session: String, form: &Form, snapshot: String, look: Function) -> Promise {
-        let task = form.task.clone();
+        let task = form.task();
         self.promise(|core, stopped| async move {
             let mut core = core.try_borrow_mut().map_err(|_| busy())?;
             let mut task = task.try_borrow_mut().map_err(|_| busy())?;
-            let mut looks = Looks { look, stopped };
+            let mut looks = Looks { look, stopped, frames: None };
             let step = core.step(&session_of(&session)?, &mut task, &snapshot, &mut looks).await?;
             Ok(text(step.json().to_string()))
         })

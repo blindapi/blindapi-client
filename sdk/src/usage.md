@@ -27,8 +27,8 @@ up for, or the one named with `--model`. A model is named without its number. Th
 fast one of a job is `tacet-fast`, `heron-fast` or `cascade-fast`, where the service has
 it. `blindapi --help` prints this.
 
-Nothing has to be set up by hand. The first `step`, `find`, `teach` or `classify` for a
-model this folder is not set up for runs the set-up itself and says what it is doing:
+Nothing has to be set up by hand. The first `step`, `find`, `teach`, `classify` or `embed`
+for a model this folder is not set up for runs the set-up itself and says what it is doing:
 the release's files fetched, the keys made here, how much is sent, and that the device
 is ready. Where a release takes its keys in two uploads the command does its work as
 soon as the first has arrived, prints its answer and gives the terminal back; the rest
@@ -36,6 +36,11 @@ goes up in the background, by a process of its own that outlives the command (`s
 says how far it has got, its lines are in `rest.log` in the folder, and `rest` carries
 on if it was cut off). The next command can be typed at once, which matters: a session
 ends after a few minutes without a request.
+
+The service keeps a device's keys for a limited time after their last use, and you can
+delete them there. The next command then makes new ones and sends them, which takes as
+long as the first set-up, and says so. It does that at most three times in 30 days for
+each kind of key; after that `setup` sends them.
 
 Nor does a key have to be renewed by hand. Under one secret key a device sends a limited
 number of requests. When most of them are used, a command that has answered leaves the
@@ -69,7 +74,7 @@ script, since the service learns from it that its earlier reply could not be use
 
 Everything is kept in one folder that only its owner can read: `--home DIR`, or
 `$BLINDAPI_HOME`, or `~/.blindapi`. The secret key and the account's token are in it and
-are never printed; neither is any value of the vault.
+are never printed; neither is any value of the vault (a step names the vault's entry).
 
 `sign-in` prints an address on the service and a short code. Open the address in a
 browser, on this computer or any other, sign in there, enter the code and check that
@@ -84,7 +89,7 @@ to send the rest; `--first-only` stops after the first and puts the rest off unt
 `rest` is asked for. A rest that was cut off is carried on by the next command that has
 answered, in the background, or by `rest`. `--at-once` sends every key
 in one upload instead. `rest --again` tries once more after the server could not use
-two rests.
+two rests, or the rest did not get there however often it was sent.
 
 `SNAPSHOT` is the text of a browser snapshot (Playwright MCP's `browser_snapshot`).
 `--vault` is JSON: `{"values": [["email", "me@example.com"], ["login.acme.password", "..."]],

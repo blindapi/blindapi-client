@@ -5,6 +5,9 @@
 //!
 //! * [`device`]: the library's own calls ([`blindapi::Core`]) as promises, over the page's
 //!   way of sending a request and the page's storage.
+//! * [`form`]: a task on a page as those calls take it, with what a caller asks of it between
+//!   the steps.
+//! * [`display`]: what a person at a terminal sees meanwhile, a frame at a time.
 //! * [`logs`]: the library's log records, handed to the page's logger.
 //! * [`workers`]: the parts of a key bundle made by the page's web workers.
 //!
@@ -36,6 +39,8 @@ use wasm_bindgen::prelude::*;
 #[cfg(feature = "test-only")]
 mod calls;
 mod device;
+mod display;
+mod form;
 mod logs;
 #[cfg(feature = "test-only")]
 mod raw;
@@ -125,6 +130,28 @@ pub fn test_only() -> bool {
 #[wasm_bindgen(js_name = stillSending)]
 pub fn still_sending() -> String {
     blindapi::words::still_sending().to_string()
+}
+
+/// The library's sentence for a program that was ended while the device's keys were still on
+/// their way.
+#[wasm_bindgen(js_name = cutShort)]
+pub fn cut_short() -> String {
+    blindapi::words::cut_short().to_string()
+}
+
+/// Which kind of trouble a browser driver's error is, as one of the library's own sentences:
+/// the driver's text may repeat what was typed, and none of it is passed on. One of these
+/// sentences comes back as it is.
+#[wasm_bindgen]
+pub fn trouble(raw: &str) -> String {
+    blindapi::browser::trouble(raw).to_string()
+}
+
+/// The function that writes a text into one control and into nothing else
+/// (`page/src/write.js`): `(element, text)`, with `written` or a sentence for why not.
+#[wasm_bindgen]
+pub fn write() -> String {
+    blindapi::page::actions::WRITE.to_string()
 }
 
 /// The function a browser runs on one control to say what the rules need to know of it

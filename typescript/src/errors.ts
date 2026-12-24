@@ -1,7 +1,7 @@
 // What can go wrong in a way the caller hears about. A reply that does not open is not among
 // them: that ends a task quietly (its stop reason is `dropped`) and is no error anyone reports.
 
-/** Every error the client throws of its own. */
+/** Every error of the service or of a request. */
 export class BlindAPIError extends Error {
   override name = 'BlindAPIError';
 }

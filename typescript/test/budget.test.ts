@@ -14,32 +14,18 @@ import { BlindAPI, KeyRetiredError, MemoryStore, NotSetUpError, Vault } from 'bl
 import type { SetupProgress, Step } from 'blindapi';
 
 import { FakeService } from './fake-service.ts';
-import { CLIENT, E2E, PACKAGE, countOfKey, fixturePages, fixtureTexts } from './support.ts';
-import type { FixturePage } from './support.ts';
+import { CLIENT, E2E, PACKAGE, countOfKey, fixturePages, fixtureTexts, referenceReply } from './support.ts';
 
 // Made up: no service gave this out.
 const TOKEN = 'a-made-up-token-4f1c9a';
 const PARAMS = fs.readFileSync(path.join(E2E, 'params.txt'), 'utf8');
 const FORMS = fs.readFileSync(path.join(CLIENT, 'page/tests/fixtures/client-model.bin'));
-const PAGE = fixturePages().get('signin-5-0') as FixturePage & { expect: { positions: number[]; reply: { scores: number[]; square: number }[] } };
+const PAGE = fixturePages().get('signin-5-0')!;
 const HOST = new URL(/Page URL:\s*(\S+)/.exec(PAGE.snapshot)![1]!).hostname;
 // What the test's answerer needs of the module: a sealer for the device's own key, which no
 // real answerer ever has.
 const wasm = await import('../wasm/blindapi_wasm.js');
 await wasm.default({ module_or_path: fs.readFileSync(path.join(PACKAGE, 'wasm/blindapi_wasm_bg.wasm')) });
-
-/** The reply rows the reference gave for the fixture page: its scores and
- * squares at the slots the device reads (64 lanes of 512), zero elsewhere. */
-function referenceReply(): Float64Array[] {
-  const rows = Array.from({ length: 2 * PAGE.expect.rows.length }, () => new Float64Array(32768));
-  PAGE.expect.positions.forEach((position, index) => {
-    const place = position - 1;
-    const [chunk, start] = [Math.floor(place / 64), (place % 64) * 512];
-    rows[2 * chunk]!.set(PAGE.expect.reply[index]!.scores, start);
-    rows[2 * chunk + 1]![start] = PAGE.expect.reply[index]!.square;
-  });
-  return rows;
-}
 
 /** The name of the count of the key a store keeps now (the first, or of one kind of work). */
 async function counting(store: MemoryStore, kind = ''): Promise<string> {
@@ -60,7 +46,7 @@ function made(store = new MemoryStore()) {
   /** The answerer answers honestly, under the device's own key, or with what opens to nothing. */
   const answering = async (honest: boolean) => {
     const sealer = new wasm.Sealer(PARAMS, await key());
-    const reply = Buffer.concat(referenceReply().map((row) => sealer.seal(row)));
+    const reply = Buffer.concat(referenceReply(PAGE).map((row) => sealer.seal(row)));
     sealer.free();
     // A reply of the right size that is no ciphertext of this device's: the page's own
     // ciphertexts, which are fresh ones and not a reply's.

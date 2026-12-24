@@ -3,8 +3,8 @@
 //!
 //! The chain a release is on is the server's to name, among the ones this library carries
 //! ([`blindapi_crypto::chain::PINS`]). A chain on another set of parameters needs another
-//! secret key and another bundle, so naming one makes a device draw a key and send it. The
-//! library gives its sets of parameters an order ([`blindapi_crypto::chain::step_of`]), and
+//! secret key and another bundle, so naming one makes a device draw a secret key, which stays
+//! where it is, and send the bundle made from it. The library gives its sets of parameters an order ([`blindapi_crypto::chain::step_of`]), and
 //! a class of a device's keys moves only up it:
 //!
 //! * A release on a later step is a reason to change the key ([`crate::rotation`]), besides
@@ -38,7 +38,7 @@ use crate::tally;
 use crate::transport::AsyncTransport;
 
 /// A class's: the latest step its keys have begun to go to, and the latest they are on.
-const REACHED: &str = "parameters.json";
+pub(crate) const REACHED: &str = "parameters.json";
 
 #[derive(Default, Serialize, Deserialize)]
 struct Reached {

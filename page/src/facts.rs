@@ -42,8 +42,13 @@ pub struct DomFacts {
     /// A click on it is a click on a plain button, link or tick box and on nothing else: no
     /// other control inside it or around it that the click would set off.
     pub plain: bool,
-    /// The origin of the document the control is in (a frame's own, not the page's).
+    /// The address of the document the control is in (a frame's own, not the page's): the driver's
+    /// word where there is one ([`DomFacts::frames`]), and the page's where there is none.
     pub origin: String,
+    /// The addresses of the frames the control is in, from its own document's up to the page's, as
+    /// the browser's driver says them ([`Facts::placed`]); `None` where it did not. Never from the
+    /// look: that runs in the page, which can answer in its place, and say this too.
+    pub frames: Option<Vec<String>>,
     pub visible: bool,
     /// Why a person could not see it, when they could not.
     pub why: String,
@@ -68,6 +73,7 @@ impl DomFacts {
             bares: flag("bares").unwrap_or(false),
             plain: flag("plain").unwrap_or(false),
             origin: text("origin")?,
+            frames: None,
             visible: flag("visible")?,
             why: text("why")?,
         })
@@ -105,6 +111,17 @@ impl Facts {
         }
     }
 
+    /// Where the control `id` is, by the browser's driver and by nothing the page said: the
+    /// addresses of its frames, from its own document's up to the page's. A document that is not of
+    /// its parent's origin for the browser, whatever its address says (one in a sandbox), is named
+    /// by something that is no address (`null`).
+    pub fn placed(&mut self, id: &str, frames: Vec<String>) {
+        if let Some(facts) = self.by_id.get_mut(id) {
+            facts.origin = frames.first().cloned().unwrap_or_default();
+            facts.frames = Some(frames);
+        }
+    }
+
     pub fn of(&self, id: &str) -> Option<&DomFacts> {
         self.by_id.get(id)
     }
@@ -129,6 +146,22 @@ mod tests {
             ("password", Some("#0"), true)
         );
         assert!(facts.of("e3").is_none());
+    }
+
+    /// Where a control is, only the driver says: a page that answers the look itself may write what
+    /// it likes, this field too.
+    #[test]
+    fn where_a_control_is_does_not_come_with_the_look() {
+        let said = "{\"tag\":\"input\",\"type\":\"password\",\"autocomplete\":\"\",\"name\":\"\",\"id\":\"\",\"readonly\":false,\"disabled\":false,\"form\":\"\",\"action\":\"\",\"origin\":\"https://acme.example\",\"frames\":[\"https://acme.example/\"],\"visible\":true,\"why\":\"\"}";
+        let mut facts = Facts::none();
+        facts.read("e1", said);
+        assert_eq!(facts.of("e1").unwrap().frames, None);
+        facts.placed("e1", vec!["https://evil.example/ad".into(), "https://acme.example/".into()]);
+        let placed = facts.of("e1").unwrap();
+        assert_eq!((placed.origin.as_str(), placed.frames.as_ref().map(Vec::len)), ("https://evil.example/ad", Some(2)));
+        // Nothing is known of a control that was not looked at.
+        facts.placed("e2", vec!["https://acme.example/".into()]);
+        assert!(facts.of("e2").is_none());
     }
 
     #[test]

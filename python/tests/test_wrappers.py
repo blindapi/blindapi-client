@@ -29,7 +29,7 @@ from blindapi import (
     UnusableError,
     Vault,
 )
-from blindapi.scribe import PROBE, Act, Call, HeldBack, Stop, _step
+from blindapi.scribe import PROBE, Act, BrowserError, Call, HeldBack, NotGuardedError, Stop, _step
 
 # Made up: no service gave this out.
 TOKEN = "a-made-up-token-4f1c9a"
@@ -181,6 +181,100 @@ def test_a_step_reads_as_calls_or_a_stop_and_shows_no_value():
     assert _step('{"stop": "done"}') == Stop("done") and Stop("done").done
     stuck = _step('{"stop": "stuck", "refused": [{"action": "fill e1 $email", "why": "w"}]}')
     assert stuck == Stop("stuck", (HeldBack("fill e1 $email", "w"),)) and not stuck.done
+
+
+SECRET = "Tr0ub4dor&3"
+
+
+class Failing:
+    """A browser of the caller's own, whose driver repeats in its errors what it was to type:
+    when it is to type it, when it reads the page after it, or when it is to hold the requests."""
+
+    def __init__(self, where: str, kind: type[Exception]):
+        self.where, self.kind, self.filled = where, kind, False
+
+    def fails(self, where: str) -> None:
+        if self.where == where:
+            try:
+                raise ValueError(f"inside: {SECRET}")
+            except ValueError as inner:
+                raise self.kind(f"no field for {SECRET}\nCall log: {SECRET}") from inner
+
+    def snapshot(self) -> str:
+        if self.filled:
+            self.fails("snapshot")
+        return "### Page"
+
+    def probe(self, target, script):
+        self.fails("probe")
+
+    def call(self, tool, arguments):
+        self.filled = True
+        self.fails("call")
+
+    def guard(self, may_leave):
+        import contextlib
+
+        self.fails("guard")
+        return contextlib.nullcontext()
+
+
+class FailingAsync(Failing):
+    async def snapshot(self):
+        return Failing.snapshot(self)
+
+    async def probe(self, target, script):
+        return Failing.probe(self, target, script)
+
+    async def call(self, tool, arguments):
+        return Failing.call(self, tool, arguments)
+
+
+def of_an_error(error: BaseException) -> str:
+    """All there is of an error: its traceback, its text, and the same of its cause and of what
+    it came up in, hidden or not."""
+    import traceback
+
+    said, waiting = "", [error]
+    while waiting:
+        one = waiting.pop()
+        said += "".join(traceback.format_exception(type(one), one, one.__traceback__)) + repr(one.args) + repr(vars(one))
+        waiting += [other for other in (one.__cause__, one.__context__) if other is not None]
+    return said
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("kind", [RuntimeError, BrowserError])
+def test_the_browser_drivers_own_words_go_nowhere(tmp_path, kind, asynchronous):
+    vault = Vault({"login.acme.password": SECRET}, sites={"acme": ["acme.example"]})
+    steps = [Act((Call("fill e1 $login.acme.password", "browser_type", {"target": "e1", "text": SECRET}),)), Stop("done")]
+
+    def run(where):
+        made = {"token": TOKEN, "home": tmp_path, "transport": Canned()}
+        if not asynchronous:
+            task = BlindAPI("http://127.0.0.1:9", **made).scribe.task("Sign in to my Acme account.", vault)
+            left = iter(steps)
+            task.step = lambda snapshot, look: (where == "probe" and look("e1", PROBE), next(left))[1]
+            return task.run(Failing(where, kind))
+        task = AsyncBlindAPI("http://127.0.0.1:9", **made).scribe.task("Sign in to my Acme account.", vault)
+        left = iter(steps)
+
+        async def step(snapshot, look):
+            if where == "probe":
+                await look("e1", PROBE)
+            return next(left)
+
+        task.step = step
+        return asyncio.run(task.run(FailingAsync(where, kind)))
+
+    # What could not be typed is told in the library's words, and the task goes on.
+    result = run("call")
+    assert result.done and len(result.browser_errors) == 1 and SECRET not in repr(result), result
+    # A page that cannot be read, or a hold that cannot be put on, stops it.
+    for where in ("snapshot", "guard", "probe"):
+        with pytest.raises(NotGuardedError if where == "guard" else BrowserError) as raised:
+            run(where)
+        assert SECRET not in of_an_error(raised.value), where
 
 
 def test_a_task_says_what_its_wording_allows(tmp_path):
@@ -375,7 +469,7 @@ def test_cascade_takes_labels_and_gives_labels_and_nothing_of_a_vector(tmp_path)
         "labels",
         "taught",
         "dropped",
-        "cut_short",
+        "texts_cut_short",
         "kept",
     ]
     assert set(cascade.__all__) == {"Cascade", "Label", "Sorted", "Taught", "TextProgress"}
@@ -465,29 +559,29 @@ def test_the_package_exports_what_it_means_to_and_no_more():
     ]  # fmt: skip
     modules = sorted(module.name for module in pkgutil.iter_modules(blindapi.__path__))
     assert modules == [
-        "__main__", "_aio", "_cli", "_client", "_model", "_native", "_text", "amber", "cascade", "errors",
+        "__main__", "_aio", "_cli", "_client", "_display", "_model", "_native", "_text", "amber", "cascade", "errors",
         "heron", "playwright", "scribe", "tacet", "types",
     ]  # fmt: skip
     # `python -m blindapi` is the command and runs when it is imported: not looked into here.
     modules.remove("__main__")
     # The extension module: the device, a session, a task, the errors, and a few plain things.
     assert sorted(name for name in dir(_native) if not name.startswith("_")) == [
-        "BlindAPIError", "COMMIT", "CapacityError", "Device", "KeyRetiredError", "NotFoundError", "NotSetUpError", "NotSignedInError",
+        "BlindAPIError", "COMMIT", "CapacityError", "Device", "Display", "KeyRetiredError", "Leaving", "NotFoundError", "NotSetUpError", "NotSignedInError",
         "ProtocolError", "RefusedError", "ReleaseError", "ServerError", "Session", "SignInOffer", "StoreError",
-        "TEST_ONLY", "Task", "UnreachableError", "UnusableError", "check_vault", "kept_account", "probe", "program", "still_sending",
+        "TEST_ONLY", "Task", "UnreachableError", "UnusableError", "check_vault", "kept_account", "probe", "program", "still_sending", "trouble", "write",
     ]  # fmt: skip
     assert sorted(name for name in dir(_native.Device) if not name.startswith("_")) == [
         "begin_sign_in", "check_classify_again", "check_embed_again", "check_teach", "check_text_again", "classify",
         "classify_again_by_hand", "current_session", "embed", "embed_again_by_hand", "end", "finish_sign_in", "follow", "forget",
         "forget_account", "in_service", "keep_account", "key_class", "keys_held", "known", "known_text", "known_to_have_no_label",
-        "labels", "moved_on", "open_session", "put_rest_off", "release", "renew", "renewal_due", "rest_waiting", "send_rest", "session", "session_now", "set_up", "sign",
+        "labels", "mend", "moved_on", "open_session", "put_rest_off", "release", "renew", "renewal_due", "rest_waiting", "send_rest", "session", "session_now", "set_up", "sign",
         "sign_out", "step", "stop_rest", "teach", "text", "text_again_by_hand", "token", "unsign", "usage",
     ]  # fmt: skip
     # No call takes a password: a device signs in from a browser.
     assert not any("password" in name or name in ("sign_up", "verify_email", "sign_in") for name in dir(_native.Device))
     assert not hasattr(BlindAPI, "sign_up") and not hasattr(BlindAPI, "verify_email")
     assert sorted(name for name in dir(_native.Task) if not name.startswith("_")) == [
-        "allowed", "browser_errors", "press_refused", "said", "sent", "stopped",
+        "allowed", "browser_errors", "in_the_way", "leaving", "notes", "press_refused", "said", "sent", "stopped",
     ]  # fmt: skip
     # Nothing anywhere in the package is named for what must not leave the library, and
     # nothing in it is for tests: no made-up chain can be let in from Python.
@@ -713,6 +807,9 @@ def test_a_set_up_nobody_asked_for_says_so_to_the_library(tmp_path):
         def __init__(self):
             self.by_itself = []
 
+        def mend(self, code):
+            return "send_keys" if code == "no_bundle" else "not"
+
         def release(self):
             return "amber-1"
 
@@ -724,6 +821,6 @@ def test_a_set_up_nobody_asked_for_says_so_to_the_library(tmp_path):
 
     client = BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path, transport=Canned())
     asked = client.device._models["amber"] = Asked()
-    client.device._first_run("amber", again=True)
+    assert client.device._mended("amber", "no_bundle") and not client.device._mended("amber", "throttled")
     client.device.set_up(models=["amber"], rest="wait")
     assert asked.by_itself == [True, False]

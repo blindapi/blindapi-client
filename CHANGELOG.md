@@ -1,5 +1,40 @@
 # Changes
 
+## 0.1.0a5 (Python), 0.1.0-alpha.3 (npm)
+
+**New**
+
+- **Keys the service no longer has are sent again by themselves.** The service deletes keys that aren't used for a while, and you can delete them there. The next request then says why, makes new ones and sends them. Before, it was an error. A device does this at most three times in 30 days for each kind of key: Scribe has one, and Tacet, Heron and Cascade share another.
+- **At a terminal you can see how far things are:** each step with its time, and a bar for the one that is running. It shows when you ask for it, with `BlindAPI(..., progress=True)`, `new BlindAPI({ ..., progress: true })` or `BLINDAPI_PROGRESS=1` at a terminal; without that the library writes nothing by itself apart from a sign-in's address and code.
+- Where something lies over what Scribe wants to press and it gets no further, `in_the_way` (`inTheWay`) on the result says so.
+- **A disk with too little room is found out first.** Before a model's files are downloaded or keys are made, the library looks at how much is free where it keeps its things. If that is too little, it stops there and says how much it needs. A model's files take some tens of megabytes. The keys that are uploaded are never on your disk. In a browser it goes by the browser's own estimate for your site, and a store of your own is asked only if it has `room()`.
+- A task whose session is over goes on in a new one, where it had opened the session itself.
+- A task that is called off in the middle of a step (Ctrl-C, or a cancelled task of `asyncio`) is over: its page may have been sent, and it is not sent again.
+
+**What a program has to change**
+
+- **A browser driver of your own** (`Browser`) gives each look as a `Looked`, with the frames the control is in as the driver knows them, never as the page says. Without them no login and no card is typed. Its calls act on the element that was looked at, and a text is written into that one, not typed to wherever the focus is. The Playwright adapters do all of this.
+- **A program that makes a step's calls itself** runs its loop inside `task.guard(browser)`, which gives it the check that `run` makes as a form leaves the browser (below).
+
+**Changed**
+
+- What `teach` gives back says how many texts were cut short under a name of its own, `texts_cut_short` (`textsCutShort`). The old name, `cut_short` (`cutShort`), goes in the next version.
+- Tacet, Heron and Cascade share one set of keys. A device that has keys for Tacet or Heron sends none for Cascade any more. Labels that were taught stay.
+- The time left is never shown to go up. Where the service's estimate does, it says "slower than usual". The log has a line for a session only when its words change, and while nothing changes it says every half minute that the wait goes on.
+
+**What is safer**
+
+- `run` looks once more at the moment a form or a link leaves the browser: one that would take something Scribe typed to a place it may not go, or a password into an address, is stopped, and `notes` on the result says so. It can't follow what a site's answer does after that: a redirect goes where the site sends it.
+- The browser driver's own error text is shown nowhere any more, because it may repeat what was typed. `browser_errors` (`browserErrors`) names the kind of trouble in the library's words, and so does a `BrowserError`. In a loop of your own, show what `task.browser_errors` (`task.browserErrors`) gives back.
+- Where the check on what leaves the browser can't be set up, the task stops with a `NotGuardedError`. That is no `BrowserError`, so a loop of your own stops too.
+
+**Fixed**
+
+- Scribe takes the site a field is on from the browser and not from the page, so a page, or a frame of another site in it, can't pass for another site and be given logins, cards or other details. What Scribe types goes only into the field it looked at, so a login or anything else can't end up in another site's frame on the way. Update if you use Scribe.
+- A page that keeps an answer back can't stop a Python program that uses Playwright's sync API for good any more.
+- Both packages said that Playwright 1.56 was enough. They need 1.59.
+- Scribe's list of browser errors could show a value that was typed, a password too. If your program logged `browser_errors` (`browserErrors`) with 0.1.0a4 (0.1.0-alpha.2 on npm) or earlier, look through those logs.
+
 ## 0.1.0a4 (Python), 0.1.0-alpha.2 (npm)
 
 **What a program has to change**
@@ -13,14 +48,14 @@
 - The library reads only the model files it carries by their hash. A model that is not among them needs a newer version of the library, which says so.
 - Scribe checks where a form goes before it presses a button, and looks again just before the press. This is a check of the page's own markup: a page's script can do what it likes with what is typed into it.
 - The wait for a session has an end, whatever the service answers: an hour at the most.
-- Links are followed over HTTPS only, unless the service itself is on your own machine.
+- Links are followed over HTTPS only, or to your own machine where the service itself runs there.
 
 **New**
 
 - The source of the client is public. Each package names the commit it was built from, and the npm package holds its source.
 - `CapacityError`: the service had no capacity for a session.
 - A text whose reply could not be used is not sent again under the same key; a call for doing so by hand is named as that (`find_again_by_hand`, `classify_again_by_hand`; `findAgainByHand`, `classifyAgainByHand`).
-- A newer release of a model on the same encryption settings is taken with the next session, with no new keys.
+- A newer release of a model is taken with the next session, and needs no new keys where its encryption parameters are the same.
 - The lines you read while waiting are shorter, and a shortage of machines is said as what it is.
 
 **Fixed**

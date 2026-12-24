@@ -32,6 +32,7 @@ use serde_json::Value;
 use crate::api::Token;
 use crate::device::Core;
 use crate::error::Error;
+use crate::shown::News;
 use crate::store::AsyncStore;
 use crate::transport::AsyncTransport;
 use crate::wire::Refusal;
@@ -125,7 +126,9 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// are sent): the page shows it to the person, as the device's own words.
     pub async fn begin_sign_in(&self, name: &str) -> Result<SignInOffer, Error> {
         let answer = self.api.begin_sign_in(name).ask(&self.transport).await?;
-        SignInOffer::read(self.api.base(), &answer)
+        let offer = SignInOffer::read(self.api.base(), &answer)?;
+        self.news(|| News::SignIn { address: offer.address_with_code.clone().unwrap_or_else(|| offer.address.clone()), code: offer.code.clone() });
+        Ok(offer)
     }
 
     /// Wait for the person to sign in and confirm the code in their browser. On `Ok` the
@@ -160,6 +163,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                     let token = answer["token"].as_str().filter(|token| !token.is_empty());
                     let token = token.ok_or_else(|| Error::Backend("a sign-in was confirmed and the answer has no token".into()))?;
                     self.api.sign(Token::new(token));
+                    self.news(|| News::SignedIn);
                     let text = |field: &str| answer[field].as_str().unwrap_or("").to_string();
                     return Ok(SignedIn { account: text("account"), expires_at: text("expires_at") });
                 }

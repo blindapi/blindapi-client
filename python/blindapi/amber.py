@@ -14,6 +14,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Optional
 
+from blindapi._display import shown
 from blindapi._model import Model
 from blindapi._native import Session
 
@@ -53,6 +54,7 @@ class Amber(Model):
 
     model = "amber"
 
+    @shown
     def embed(self, text: str, *, session: Optional[Session] = None) -> Optional[Embedding]:
         """A text's vector.
 
@@ -78,6 +80,7 @@ class Amber(Model):
             self._answered()
         return _embedding(released)
 
+    @shown
     def embed_again_by_hand(self, text: str, *, session: Optional[Session] = None) -> Optional[Embedding]:
         """This is for a person who decides that one text is worth it, and never for a loop or
         a job that runs by itself: the service learns from it that its earlier reply to this

@@ -15,6 +15,7 @@ import json
 from dataclasses import dataclass
 from typing import Callable, Iterable, Mapping, Optional, Sequence, Union
 
+from blindapi._display import shown
 from blindapi._model import Model
 from blindapi._native import Session
 from blindapi._text import TextProgress
@@ -43,11 +44,16 @@ class Taught:
     #: Texts whose reply could not be used. They taught nothing. Do not teach again
     #: because of them.
     dropped: int
-    #: Texts longer than the model reads, taught from their beginning alone.
-    cut_short: int
+    #: How many texts were longer than the model reads and taught from their beginning alone.
+    texts_cut_short: int
     #: Whether the device now holds the labels. False when some label was left with no
     #: text at all; whatever was held under the name before is then still there.
     kept: bool
+
+    @property
+    def cut_short(self) -> int:
+        """The old name of ``texts_cut_short``, kept for one version: use that one."""
+        return self.texts_cut_short
 
 
 @dataclass(frozen=True)
@@ -104,6 +110,7 @@ class Cascade(Model):
     #: known to the other.
     fast: "Cascade"
 
+    @shown
     def teach(
         self,
         name: str,
@@ -142,10 +149,11 @@ class Cascade(Model):
             labels=tuple(taught["labels"]),
             taught=tuple(taught["taught"]),
             dropped=taught["dropped"],
-            cut_short=taught["cut_short"],
+            texts_cut_short=taught["cut_short"],
             kept=taught["kept"],
         )
 
+    @shown
     def classify(
         self,
         name: str,
@@ -176,6 +184,7 @@ class Cascade(Model):
         self._answered()
         return _sorted(sorted_)
 
+    @shown
     def classify_again_by_hand(
         self,
         name: str,

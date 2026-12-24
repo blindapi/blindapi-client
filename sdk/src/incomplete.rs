@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::api::Session;
-use crate::device::Core;
+use crate::device::{Asking, Core};
 use crate::error::Error;
+use crate::shown::Doing;
 use crate::store::{self, AsyncStore};
 use crate::tally;
 use crate::text::{Found, Span, TextProgress, TextTask};
@@ -178,7 +179,10 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             // caller hears why.
             let counted = tally::page(&mut self.store, &loaded.counted_as).await;
             let sent = match counted {
-                Ok(()) => self.exchange(session, sealed, &task.on_its_way()).await,
+                Ok(()) => {
+                    let (done, out) = task.out();
+                    self.asks(session, sealed, Asking { what: &task.on_its_way(), doing: Doing::Text, done, out, of: task.parts() }).await
+                }
                 Err(refused) => Err(refused),
             };
             let reply = match sent {

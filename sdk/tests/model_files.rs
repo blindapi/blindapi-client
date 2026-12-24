@@ -36,7 +36,7 @@ fn update(refused: Result<impl std::fmt::Debug, Error>, at: &str) {
 /// A first set-up. Whatever the server calls its file, nothing is fetched, made or sent.
 #[test]
 fn a_file_that_is_not_in_the_table_gets_no_device_set_up() {
-    for (model, class) in MODELS {
+    for (model, class, _) in MODELS {
         let known = MODEL_FILES.iter().find(|(release, _)| release.rsplit_once('-').unwrap().0 == model).unwrap();
         type Lie = Box<dyn Fn(&mut Value)>;
         let lies: [(&str, String, Lie); 4] = [
@@ -81,7 +81,7 @@ fn a_file_that_is_not_in_the_table_gets_no_device_set_up() {
 fn a_file_that_is_not_in_the_table_is_not_gone_on_to() {
     let later = support::chain(5, 1, 2, "");
     blindapi::crypto::chain::allow_made_up_at(&later, 1);
-    for (model, class) in MODELS {
+    for (model, class, _) in MODELS {
         // Amber releases nothing for a file without its rule, which the made-up one has not.
         if model == "amber" {
             continue;

@@ -3,29 +3,22 @@
 
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { chmod, link, mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
+import { chmod, link, mkdir, open, readFile, rename, rm, stat, statfs } from 'node:fs/promises';
 import { Socket } from 'node:net';
 import { homedir, hostname } from 'node:os';
 import path from 'node:path';
 
-import init, * as wasm from '../wasm/blindapi_wasm.js';
 import { Client, describeOffer } from './client.js';
 import type { ClientOptions } from './client.js';
 import { StoreError } from './errors.js';
+import { Live } from './live.js';
 import type { Session, Sessions } from './sessions.js';
-import type { Store } from './store.js';
+import { notKept } from './store.js';
+import type { Room, Store } from './store.js';
 import type { Wasm } from './native.js';
+import { load } from './read-module.js';
 
 export * from './index.js';
-
-let loaded: Promise<Wasm> | undefined;
-
-function load(): Promise<Wasm> {
-  loaded ??= readFile(new URL('../wasm/blindapi_wasm_bg.wasm', import.meta.url))
-    .then((module_or_path) => init({ module_or_path }))
-    .then(() => wasm);
-  return loaded;
-}
 
 /**
  * A folder as a device's store. The folder is its owner's alone (mode 0700) and so is every
@@ -45,12 +38,15 @@ export class FolderStore implements Store {
     if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(name)) {
       throw new StoreError(`${JSON.stringify(name)} is not a name this folder keeps things under`);
     }
-    if (!this.#made) {
-      await mkdir(this.path, { recursive: true, mode: 0o700 });
-      await chmod(this.path, 0o700);
-      this.#made = true;
-    }
+    await this.#folder();
     return path.join(this.path, name);
+  }
+
+  async #folder(): Promise<void> {
+    if (this.#made) return;
+    await mkdir(this.path, { recursive: true, mode: 0o700 });
+    await chmod(this.path, 0o700);
+    this.#made = true;
   }
 
   async #write(file: string, bytes: Uint8Array, flags: number): Promise<void> {
@@ -58,6 +54,10 @@ export class FolderStore implements Store {
     try {
       await handle.writeFile(bytes);
       await handle.sync();
+    } catch (failure) {
+      // (Only what this call opened: a file that was there already is not opened by `putNew`.)
+      await rm(file, { force: true });
+      throw notKept(failure, file);
     } finally {
       await handle.close();
     }
@@ -77,7 +77,10 @@ export class FolderStore implements Store {
     // Whole or not at all: written beside it, then moved into its place.
     const beside = path.join(this.path, `.${name}.new`);
     await this.#write(beside, bytes, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC);
-    await rename(beside, file);
+    await rename(beside, file).catch(async (failure: unknown) => {
+      await rm(beside, { force: true });
+      throw notKept(failure, file);
+    });
   }
 
   async putNew(name: string, bytes: Uint8Array): Promise<void> {
@@ -86,6 +89,16 @@ export class FolderStore implements Store {
 
   async remove(name: string): Promise<void> {
     await rm(await this.#file(name), { force: true });
+  }
+
+  /** What this user can still write there, as the system says it. */
+  async room(): Promise<Room | undefined> {
+    await this.#folder();
+    const setting = 'Or set $BLINDAPI_HOME (or `home` in the client\'s options) to a folder on a disk with more room.';
+    return statfs(this.path).then(
+      ({ bavail, bsize }) => ({ free: bavail * bsize, place: this.path, setting }),
+      () => undefined,
+    );
   }
 
   /**
@@ -184,6 +197,40 @@ export interface BlindAPIOptions extends Omit<ClientOptions, 'store'> {
   /** Leave a session this client opened as it is when the program ends. Without this the
    * client ends it then, so that its machine does not run on for the idle minutes. */
   leaveSessionAtExit?: boolean;
+  /** Whether to show on standard error how far things are while a call is running: each step
+   * with its time, and a bar. Without this it shows only where `BLINDAPI_PROGRESS=1` is in the
+   * environment and standard error is a terminal; otherwise the client writes nothing by itself
+   * apart from a sign-in's address and code. */
+  progress?: boolean;
+}
+
+/** The program's one display: its clients write to the same terminal. */
+let display: Live | undefined;
+const variable = (name: string) => process.env[name];
+
+let nobodyThere = false;
+
+/** A frame on standard error. Where that is gone (a pipe whose other end was closed), nothing
+ * more is drawn and the program's work goes on: Node would end the program for it otherwise.
+ * What the program itself writes there is its own, and so is what becomes of it. */
+function shown(frame: string): void {
+  if (nobodyThere) return;
+  const gone = () => (nobodyThere = true);
+  process.stderr.once('error', gone);
+  // (The error is told after this is.)
+  process.stderr.write(frame, () => setImmediate(() => process.stderr.off('error', gone)));
+}
+
+/** The display for a client with these options, if it is to have one. */
+function shows(options: BlindAPIOptions): (wasm: Wasm) => Live | undefined {
+  return (wasm) => {
+    if (!(options.progress ?? wasm.showsByItself(process.stderr.isTTY === true, variable))) return undefined;
+    display ??= new Live(new wasm.Display(variable), {
+      columns: () => process.stderr.columns || 80,
+      write: shown,
+    });
+    return display;
+  };
 }
 
 /** The sessions to end with the program, by their ids, each with what ends it. They are held
@@ -258,6 +305,20 @@ function endBefore(upload: Promise<unknown>, say: () => void): void {
   void upload.finally(() => uploads.delete(upload));
 }
 
+/** The uploads that are not through yet, each with what says so if the program ends now. */
+const unfinished = new Map<Promise<unknown>, () => void>();
+let saysAtExit = false;
+
+/** A program that is ended with `process.exit()`, as Node's own prompt is by `.exit` and
+ * Ctrl-D, waits for nothing: one line then says that keys were still going up. */
+function sayIfCutShort(upload: Promise<unknown>, cutShort: () => void): void {
+  unfinished.set(upload, cutShort);
+  void upload.finally(() => unfinished.delete(upload));
+  if (saysAtExit) return;
+  saysAtExit = true;
+  process.on('exit', () => new Set(unfinished.values()).forEach((say) => say()));
+}
+
 /**
  * A BlindAPI account, on this device.
  *
@@ -272,7 +333,11 @@ export class BlindAPI extends Client {
       // A prompt for the person, on standard error, and never a log line: a sign-in is not
       // wanted in a log that is kept.
       showOffer: (offer) => void process.stderr.write(`${describeOffer(offer)}\n`),
-      uploading: options.leaveSessionAtExit ? undefined : endBefore,
+      uploading: (upload, say, cutShort) => {
+        sayIfCutShort(upload, cutShort);
+        if (!options.leaveSessionAtExit) endBefore(upload, say);
+      },
+      shows: shows(options),
     });
     if (!options.leaveSessionAtExit) {
       // What is held is what ends the session, and not this client.

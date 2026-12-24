@@ -305,7 +305,7 @@ fn a_server_that_names_another_release_gets_no_page() {
         }), "has gone on to scribe-3"),
         ("a file that is none", serves("scribe-3", b"no model"), "stays on scribe-2"),
         ("another kind of model's file", serves("scribe-3", &tacet), "stays on scribe-2"),
-        ("another class", Box::new(|state| (state.release, state.knobs.class_stated) = ("scribe-3".into(), Some("spans".into()))), "class"),
+        ("another class", Box::new(|state| (state.release, state.knobs.class_stated) = ("scribe-3".into(), Some("embeddings".into()))), "class"),
         ("later parameters", on(&later), "run the set-up"),
         ("parameters nobody let in", on(&unlisted), "makes no keys for"),
     ];

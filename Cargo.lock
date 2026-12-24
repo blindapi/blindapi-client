@@ -91,6 +91,7 @@ dependencies = [
  "blindapi-crypto",
  "blindapi-page",
  "blindapi-text",
+ "libc",
  "log",
  "regex",
  "rpassword",
@@ -121,6 +122,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokenizers",
+ "zeroize",
 ]
 
 [[package]]

@@ -4,7 +4,7 @@ For a person who has not seen the code. The code is `unanswered.rs` beside this 
 
 ## The case
 
-A program sends a collection of texts: to Amber for a vector, to Cascade for a label, to Tacet or Heron to find what is in them. Now and then a reply cannot be used. That text then has no vector or no label, or a stretch of it is marked as not checked. The library has never sent a text again because of that: whether a reply could be used depends a little on the device's secret key, and a service that knew which of its replies failed could work towards the key.
+A program sends a collection of texts: to Amber for a vector, to Cascade for a label, to Tacet or Heron to find what is in them. Now and then a reply cannot be used. That text then has no vector or no label, or a stretch of it is marked as not checked. The library never sends a text again by itself because of that: whether a reply could be used depends a little on the device's secret key, and a service that knew which of its replies failed could work towards the key.
 
 But the program around the library may do it without meaning to. A job that runs every night and sends "whatever has no result yet" sends exactly the texts that failed the night before. The service cannot read them, but it can count them. If it spoils one reply on purpose, the next night tells it how that one came out.
 
@@ -19,11 +19,11 @@ But the program around the library may do it without meaning to. A job that runs
 ## What this buys
 
 - **The next night looks the same, however the replies came out.** An attack on a key works step by step, choosing each wrong answer by what the last one showed. Through this path the service now learns nothing until the key is no longer used, so there are no steps to take.
-- **A text that always fails no longer uses up keys.** Before, it failed every night, and every third night the device had to make a new key and send up to 2,460 MB for it.
+- **A text that always fails does not use up keys.** Sent anew by a program every night, it would fail every night, and every third night the device would have to make a new key and send up to 2,460 MB for it.
 
 ## What it does not buy
 
-- **The limits still carry the argument, not this.** A key serves at most 10,000 requests, or 2,500 for Amber, and three failures, and those numbers were chosen as if the service knew about every failure. That was so before this change and is so after it.
+- **The limits still carry the argument, not this.** A key serves at most 10,000 pages, or 2,500 for Amber (a long text counts several), and three failures, and those numbers were chosen as if the service knew about every failure. That was so before this change and is so after it.
 - **The service can still learn it later.** Once the key has been changed, the texts that failed go again and can be counted. The old key is used for nothing new by then, but what was sent under it stays protected by it, which is why the limits count such a failure in full.
 - **The third failure shows at once,** because the device then changes its key.
 - **It covers what the library sends, and nothing else.** A program that changes a text and tries again, puts the call for a person into a loop, or tells the service in some other way which texts have no vector gives it the same knowledge as before.
@@ -34,7 +34,7 @@ But the program around the library may do it without meaning to. A job that runs
 
 ## What it costs
 
-A text whose reply failed keeps the result it had until the key is changed, which happens after 7,500 requests (1,875 for Amber), or until a person sends it again. A small collection may never get that far, so there the call for a person is the only way.
+A text whose reply failed keeps the result it had until the key is changed, which happens after 7,500 pages (1,875 for Amber), or until a person sends it again. A small collection may never get that far, so there the call for a person is the only way.
 
 ## The tests
 

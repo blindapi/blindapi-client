@@ -40,7 +40,7 @@
 //! belongs to it by its hash, and no other is read with it.
 
 
-use crate::class::Class;
+use crate::class::{Class, Work};
 use crate::api::Release;
 use crate::device::{of_use, sha256, Core, Kept, Progress};
 use crate::error::Error;
@@ -69,12 +69,12 @@ pub(crate) fn goes_over(what: &str) {
     log::warn!(target: logs::SETUP, "{what}. Embed your whole collection again, and until that is done do not search the vectors you have with new ones");
 }
 
-/// Whether this library reads the file, as a model that does the work of this class.
-fn readable(class: Class, file: &ModelFile) -> Result<(), Error> {
-    match class {
-        Class::Vectors | Class::Embeddings => file.encoder().map(drop)?,
-        Class::Actions | Class::Spans => {
-            if file.tagger()?.text.is_some() != (class == Class::Spans) {
+/// Whether this library reads the file, as a model that does this work.
+fn readable(class: Class, work: Work, file: &ModelFile) -> Result<(), Error> {
+    match work {
+        Work::Label | Work::Vector => file.encoder().map(drop)?,
+        Work::Page | Work::Text => {
+            if file.tagger()?.text.is_some() != (work == Work::Text) {
                 return Err(Error::Unusable("it is a file of another kind of model".into()));
             }
         }
@@ -134,7 +134,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let file = ModelFile::of(&release.name, file)?;
         // (What is refused stays beside the file in use, so that the next request does not
         // fetch it again.)
-        if let Err(why) = readable(class, &file) {
+        if let Err(why) = readable(class, had.work()?, &file) {
             return Err(Error::Release(format!("the client model of {served} is not one this version of the library can work with ({why}); this device stays on {}", had.name)));
         }
         if let Some(what) = self.fetched_encoder(class, &release).await? {

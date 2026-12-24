@@ -1,0 +1,698 @@
+[
+ {
+  "what": "an empty field",
+  "page": "<input id=p>",
+  "text": "Maya Okafor ü €",
+  "holds": "Maya Okafor ü €",
+  "answer": "written"
+ },
+ {
+  "what": "a field with a value",
+  "page": "<input id=p value=old>",
+  "text": "new",
+  "holds": "new",
+  "answer": "written"
+ },
+ {
+  "what": "a password",
+  "page": "<input id=p type=password>",
+  "text": "made up \"91\"",
+  "holds": "made up \"91\"",
+  "answer": "written"
+ },
+ {
+  "what": "emptied",
+  "page": "<input id=p value=old>",
+  "text": "",
+  "holds": "",
+  "answer": "written"
+ },
+ {
+  "what": "several lines",
+  "page": "<textarea id=p>old</textarea>",
+  "text": "1 Main St\nBoston",
+  "holds": "1 Main St\nBoston",
+  "answer": "written"
+ },
+ {
+  "what": "several lines before another field",
+  "page": "<textarea id=p>old</textarea><input value=1>",
+  "text": "one\ntwo",
+  "holds": "one\ntwo",
+  "answer": "written"
+ },
+ {
+  "what": "text that can be edited before another field",
+  "page": "<div id=p contenteditable>old</div><input value=1>",
+  "text": "new",
+  "holds": "new",
+  "answer": "written"
+ },
+ {
+  "what": "text that can be edited",
+  "page": "<div id=p contenteditable>old <b>text</b></div>",
+  "text": "new",
+  "holds": "new",
+  "answer": "written"
+ },
+ {
+  "what": "a paragraph of such text",
+  "page": "<div contenteditable><p id=p>old</p></div>",
+  "text": "new",
+  "holds": "new",
+  "answer": "written"
+ },
+ {
+  "what": "a date",
+  "page": "<input id=p type=date>",
+  "text": "1991-04-23",
+  "holds": "1991-04-23",
+  "answer": "written"
+ },
+ {
+  "what": "a date that is none",
+  "page": "<input id=p type=date>",
+  "text": "23.4.1991",
+  "holds": "",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a number",
+  "page": "<input id=p type=number value=3>",
+  "text": " 2029 ",
+  "holds": "2029",
+  "answer": "written"
+ },
+ {
+  "what": "letters in a number",
+  "page": "<input id=p type=number value=3>",
+  "text": "abc",
+  "holds": "3",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "one that cuts it off",
+  "page": "<input id=p maxlength=4>",
+  "text": "123456",
+  "holds": "1234",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a card in groups",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.replace(/\\D/g,'').replace(/(.{4})(?=.)/g,'$1 ')})</script>",
+  "text": "4242424242424242",
+  "holds": "4242 4242 4242 4242",
+  "answer": "written"
+ },
+ {
+  "what": "the same card again",
+  "page": "<input id=p value='4242 4242'><script>p.addEventListener('input',()=>{p.value=p.value.replace(/\\D/g,'').replace(/(.{4})(?=.)/g,'$1 ')})</script>",
+  "text": "42424242",
+  "holds": "4242 4242",
+  "answer": "written"
+ },
+ {
+  "what": "a password put back",
+  "page": "<input id=p type=password value=made-up-1><script>p.addEventListener('input',()=>{p.value='made-up-1'})</script>",
+  "text": "made-up-1!",
+  "holds": "made-up-1",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a password that loses a sign",
+  "page": "<input id=p type=password><script>p.addEventListener('input',()=>{p.value=p.value.replace(/!/g,'')})</script>",
+  "text": "made-up-1!",
+  "holds": "made-up-1",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a password in small letters",
+  "page": "<input id=p type=password><script>p.addEventListener('input',()=>{p.value=p.value.toLowerCase()})</script>",
+  "text": "Made-Up-1",
+  "holds": "made-up-1",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a day in two digits",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.replace(/^(\\d)\\//,'0$1/')})</script>",
+  "text": "4/12/1990",
+  "holds": "04/12/1990",
+  "answer": "written"
+ },
+ {
+  "what": "a time in four digits",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.replace(/^(\\d):/,'0$1:')})</script>",
+  "text": "9:30",
+  "holds": "09:30",
+  "answer": "written"
+ },
+ {
+  "what": "an amount without the zero before its point",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.replace(/^0/,'')})</script>",
+  "text": "0.5",
+  "holds": ".5",
+  "answer": "written"
+ },
+ {
+  "what": "a telephone number with a 1 put before it",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.replace(/^(\\d{3})(\\d{3})(\\d{4})$/,'1 $1 $2 $3')})</script>",
+  "text": "2025550123",
+  "holds": "1 202 555 0123",
+  "answer": "written"
+ },
+ {
+  "what": "one without its (0)",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.replace('(0)','')})</script>",
+  "text": "+44 (0)7911 123456",
+  "holds": "+44 7911 123456",
+  "answer": "written"
+ },
+ {
+  "what": "a name without its apostrophe",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.replace(/'/g,'')})</script>",
+  "text": "O'Neil",
+  "holds": "ONeil",
+  "answer": "written"
+ },
+ {
+  "what": "a covered number",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.replace(/^\\d{3}-\\d\\d/,'•••-••')})</script>",
+  "text": "123-45-6789",
+  "holds": "•••-••-6789",
+  "answer": "written"
+ },
+ {
+  "what": "a zip code cut off",
+  "page": "<input id=p maxlength=5>",
+  "text": "02139-1234",
+  "holds": "02139",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "several lines that begin the same, before another field",
+  "page": "<textarea id=p>1 Main St</textarea><input value=1>",
+  "text": "1 Main St\nBoston",
+  "holds": "1 Main St\nBoston",
+  "answer": "written"
+ },
+ {
+  "what": "several lines cut off, before another field",
+  "page": "<textarea id=p maxlength=9></textarea><input value=1>",
+  "text": "1 Main St\nBoston",
+  "holds": "1 Main St",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a name in capitals",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.toUpperCase()})</script>",
+  "text": "Maya Okafor",
+  "holds": "MAYA OKAFOR",
+  "answer": "written"
+ },
+ {
+  "what": "a telephone number with its country",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value='+1 ('+p.value.slice(0,3)+') '+p.value.slice(3)})</script>",
+  "text": "6175550142",
+  "holds": "+1 (617) 5550142",
+  "answer": "written"
+ },
+ {
+  "what": "one without it",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.replace(/^\\+1/,'')})</script>",
+  "text": "+16175550142",
+  "holds": "6175550142",
+  "answer": "written"
+ },
+ {
+  "what": "a telephone number cut off",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value='('+p.value.replace(/\\D/g,'').slice(0,10)+')'})</script>",
+  "text": "+16175550142",
+  "holds": "(1617555014)",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "an amount",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value='$'+Number(p.value).toLocaleString('en-US',{minimumFractionDigits:2})})</script>",
+  "text": "1234.5",
+  "holds": "$1,234.50",
+  "answer": "written"
+ },
+ {
+  "what": "a code handed on to the next boxes",
+  "page": "<input id=p><input><input><input><script>p.addEventListener('input',()=>{const c=[...p.value];document.querySelectorAll('input').forEach((b,i)=>b.value=c[i]??'')})</script>",
+  "text": "1234",
+  "holds": "1",
+  "answer": "written"
+ },
+ {
+  "what": "a code with letters handed on",
+  "page": "<input id=p><input><input><script>p.addEventListener('input',()=>{const c=[...p.value];document.querySelectorAll('input').forEach((b,i)=>b.value=c[i]??'')})</script>",
+  "text": "A1B",
+  "holds": "A",
+  "answer": "written"
+ },
+ {
+  "what": "a name with its rest in the next field",
+  "page": "<input id=p><input><script>p.addEventListener('input',()=>{const v=p.value;p.value=v[0];p.nextElementSibling.value=v.slice(1)})</script>",
+  "text": "Maya Okafor",
+  "holds": "M",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a name without its accents",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.normalize('NFD').replace(/[\\u0300-\\u036f]/g,'')})</script>",
+  "text": "Zoë Müller",
+  "holds": "Zoe Muller",
+  "answer": "written"
+ },
+ {
+  "what": "a name with a longer dash",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.replace(/-/g,'–')})</script>",
+  "text": "Smith-Jones",
+  "holds": "Smith–Jones",
+  "answer": "written"
+ },
+ {
+  "what": "a year in four digits",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.replace(/^(\\d\\d)\\/(\\d\\d)$/,'$1/20$2')})</script>",
+  "text": "07/29",
+  "holds": "07/2029",
+  "answer": "written"
+ },
+ {
+  "what": "a code that only one box got",
+  "page": "<input id=p maxlength=1><input maxlength=1><input maxlength=1><script>p.addEventListener('input',()=>{p.nextElementSibling.focus()})</script>",
+  "text": "123",
+  "holds": "1",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "emptied, and it comes back",
+  "page": "<input id=p value=old><script>p.addEventListener('input',()=>{p.value='old'})</script>",
+  "text": "",
+  "holds": "old",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "emptied down to its mask",
+  "page": "<input id=p value='+1 (617) 555'><script>p.addEventListener('input',()=>{if(!p.value)p.value='+1 (___) ___'})</script>",
+  "text": "",
+  "holds": "+1 (___) ___",
+  "answer": "written"
+ },
+ {
+  "what": "the page puts something in first",
+  "page": "<input id=p><script>p.addEventListener('beforeinput',()=>{if(!p.value)p.value='+1 '})</script>",
+  "text": "2025550123",
+  "holds": "+1 2025550123",
+  "answer": "written",
+  "in_webkit": {
+   "holds": "2025550123+1 "
+  }
+ },
+ {
+  "what": "a telephone number without its country, in the page's way",
+  "page": "<input id=p type=tel><script>p.addEventListener('input',()=>{p.value=p.value.replace(/^1(\\d{3})(\\d{3})(\\d{4})$/,'($1) $2-$3')})</script>",
+  "text": "12025550123",
+  "holds": "(202) 555-0123",
+  "answer": "written"
+ },
+ {
+  "what": "the same number there already",
+  "page": "<input id=p type=tel value='(202) 555-0123'><script>p.addEventListener('input',()=>{p.value=p.value.replace(/^1(\\d{3})(\\d{3})(\\d{4})$/,'($1) $2-$3')})</script>",
+  "text": "12025550123",
+  "holds": "(202) 555-0123",
+  "answer": "written"
+ },
+ {
+  "what": "another number put back",
+  "page": "<input id=p type=tel value='(202) 555-0199'><script>p.addEventListener('input',()=>{p.value='(202) 555-0199'})</script>",
+  "text": "12025550123",
+  "holds": "(202) 555-0199",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "one without its zero",
+  "page": "<input id=p type=tel><script>p.addEventListener('input',()=>{p.value=p.value.replace(/^0/,'')})</script>",
+  "text": "02012345678",
+  "holds": "2012345678",
+  "answer": "written"
+ },
+ {
+  "what": "a date in the page's way",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.replace(/^(\\d{4})-(\\d\\d)-(\\d\\d)$/,'$2/$3/$1')})</script>",
+  "text": "1991-04-23",
+  "holds": "04/23/1991",
+  "answer": "written"
+ },
+ {
+  "what": "the same date there already",
+  "page": "<input id=p value='04/23/1991'><script>p.addEventListener('input',()=>{p.value=p.value.replace(/^(\\d{4})-(\\d\\d)-(\\d\\d)$/,'$2/$3/$1')})</script>",
+  "text": "1991-04-23",
+  "holds": "04/23/1991",
+  "answer": "written"
+ },
+ {
+  "what": "a date cut off",
+  "page": "<input id=p maxlength=8>",
+  "text": "04/23/1991",
+  "holds": "04/23/19",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a year in two digits",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.replace(/\\/20(\\d\\d)$/,'/$1')})</script>",
+  "text": "07/2029",
+  "holds": "07/29",
+  "answer": "written"
+ },
+ {
+  "what": "that year cut off",
+  "page": "<input id=p maxlength=5>",
+  "text": "07/2029",
+  "holds": "07/20",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a street in capitals",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.toUpperCase()})</script>",
+  "text": "Parkstraße 8",
+  "holds": "PARKSTRASSE 8",
+  "answer": "written"
+ },
+ {
+  "what": "a street cut off, in capitals",
+  "page": "<input id=p maxlength=8><script>p.addEventListener('input',()=>{p.value=p.value.toUpperCase()})</script>",
+  "text": "Parkstraße 8",
+  "holds": "PARKSTRA",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "an amount without its zero",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=String(Number(p.value))})</script>",
+  "text": "12.50",
+  "holds": "12.5",
+  "answer": "written"
+ },
+ {
+  "what": "an amount cut off",
+  "page": "<input id=p maxlength=3>",
+  "text": "1250",
+  "holds": "125",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "only the last sign",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value=p.value.slice(-1)})</script>",
+  "text": "123456",
+  "holds": "6",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a mask with blanks left",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.value='+1 (202) 555-____'})</script>",
+  "text": "2025550123",
+  "holds": "+1 (202) 555-____",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a security code cut off before a zip code",
+  "page": "<input id=p maxlength=3><input value=48104>",
+  "text": "1234",
+  "holds": "123",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a security code named in capitals",
+  "page": "<input id=p autocomplete=CC-CSC><script>p.addEventListener('input',()=>{p.value=p.value.replace(/^0/,'')})</script>",
+  "text": "012",
+  "holds": "12",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "one that turns into a password with the focus",
+  "page": "<input id=p maxlength=8><script>p.addEventListener('focus',()=>{p.type='password'})</script>",
+  "text": "made-up1!",
+  "holds": "made-up1",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "one that was a password before the focus",
+  "page": "<input id=p type=password maxlength=8><script>p.addEventListener('focus',()=>{p.type='text'})</script>",
+  "text": "made-up1!",
+  "holds": "made-up1",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a telephone number cut off at a zero",
+  "page": "<input id=p type=tel maxlength=7>",
+  "text": "555.0120",
+  "holds": "555.012",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "an amount there already, with its zero",
+  "page": "<input id=p value='12.50'><script>p.addEventListener('input',()=>{p.value=Number(p.value).toFixed(2)})</script>",
+  "text": "12.5",
+  "holds": "12.50",
+  "answer": "written"
+ },
+ {
+  "what": "a month cut off, its year filled in with the focus",
+  "page": "<input id=p maxlength=2><input><script>p.addEventListener('focus',()=>{p.nextElementSibling.value='29'})</script>",
+  "text": "1229",
+  "holds": "12",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "an address put back that has the same letters",
+  "page": "<input id=p value='mary@acme.example'><script>p.addEventListener('input',()=>{p.value='mary@acme.example'})</script>",
+  "text": "myra@acme.example",
+  "holds": "mary@acme.example",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "an address put back that ends the same",
+  "page": "<input id=p value='ann@acme.example'><script>p.addEventListener('input',()=>{p.value='ann@acme.example'})</script>",
+  "text": "joann@acme.example",
+  "holds": "ann@acme.example",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a security code the page changes",
+  "page": "<input id=p autocomplete=cc-csc><script>p.addEventListener('input',()=>{p.value=p.value.replace(/(.)/g,'$1 ').trim()})</script>",
+  "text": "123",
+  "holds": "1 2 3",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a password cut off before another field",
+  "page": "<input id=p type=password maxlength=8><input type=email value=nome@example.invalid>",
+  "text": "made-upn",
+  "holds": "made-upn",
+  "answer": "written"
+ },
+ {
+  "what": "a password with its rest in another field",
+  "page": "<input id=p type=password maxlength=7><input><script>p.addEventListener('input',()=>{p.nextElementSibling.value='1'})</script>",
+  "text": "made-up1",
+  "holds": "made-up",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a month cut off before its year",
+  "page": "<input id=p maxlength=2><input maxlength=2 value=29>",
+  "text": "1229",
+  "holds": "12",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a month and year handed on",
+  "page": "<input id=p><input value=30><script>p.addEventListener('input',()=>{const v=p.value;p.value=v.slice(0,2);p.nextElementSibling.value=v.slice(2)})</script>",
+  "text": "1229",
+  "holds": "12",
+  "answer": "written"
+ },
+ {
+  "what": "one that shows it later",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{const v=p.value;p.value='';setTimeout(()=>p.value=v,30)})</script>",
+  "text": "later",
+  "holds": "later",
+  "answer": "written"
+ },
+ {
+  "what": "one that shows it after a while",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{const v=p.value;p.value='';setTimeout(()=>p.value=v,250)})</script>",
+  "text": "later",
+  "holds": "later",
+  "answer": "written"
+ },
+ {
+  "what": "one that takes it back a moment later",
+  "page": "<input id=p value=old><script>p.addEventListener('input',()=>{setTimeout(()=>p.value='old',60)})</script>",
+  "text": "new",
+  "holds": "old",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "one that keeps its own",
+  "page": "<input id=p value=old><script>p.addEventListener('input',()=>{p.value='old'})</script>",
+  "text": "new",
+  "holds": "old",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "one that empties itself",
+  "page": "<input id=p value=old><script>p.addEventListener('input',()=>{p.value=''})</script>",
+  "text": "new",
+  "holds": "",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "a framework's own value",
+  "page": "<input id=p><script>const real=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');let seen='';Object.defineProperty(p,'value',{get(){return real.get.call(this)},set(v){seen=v;real.set.call(this,v)}});p.addEventListener('focus',()=>o.focus());p.addEventListener('input',()=>{if(real.get.call(p)===seen)p.title='missed'})</script><input id=o>",
+  "text": "new",
+  "holds": "new",
+  "answer": "written"
+ },
+ {
+  "what": "the page writes it itself",
+  "page": "<div id=p contenteditable>old</div><script>p.addEventListener('beforeinput',(e)=>{e.preventDefault();setTimeout(()=>p.textContent=e.data.toUpperCase(),20)})</script>",
+  "text": "new",
+  "holds": "NEW",
+  "answer": "written"
+ },
+ {
+  "what": "the page wants digits only",
+  "page": "<input id=p><script>p.addEventListener('beforeinput',(e)=>{if(/\\D/.test(e.data))e.preventDefault()})</script>",
+  "text": "abc",
+  "holds": "",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "the focus goes to another field",
+  "page": "<input id=p type=password><input id=o><script>p.addEventListener('focus',()=>{o.focus()})</script>",
+  "text": "new",
+  "holds": "new",
+  "answer": "written"
+ },
+ {
+  "what": "the focus goes there when it is asked",
+  "page": "<input id=p type=password><input id=o><script>p.addEventListener('beforeinput',()=>{o.focus()})</script>",
+  "text": "new",
+  "holds": "new",
+  "answer": "written"
+ },
+ {
+  "what": "the focus goes, and it takes four",
+  "page": "<input id=p maxlength=4><input id=o><script>p.addEventListener('focus',()=>{o.focus()})</script>",
+  "text": "123456",
+  "holds": "1234",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "the focus leaves text that can be edited",
+  "page": "<div id=p contenteditable>old</div><input id=o><script>p.addEventListener('focus',()=>{o.focus()})</script>",
+  "text": "new",
+  "holds": "old",
+  "answer": "The control did not take the value."
+ },
+ {
+  "what": "locked",
+  "page": "<input id=p readonly value=old>",
+  "text": "new",
+  "holds": "old",
+  "answer": "The control cannot be changed."
+ },
+ {
+  "what": "switched off with its group",
+  "page": "<fieldset disabled><input id=p value=old></fieldset>",
+  "text": "new",
+  "holds": "old",
+  "answer": "The control cannot be changed."
+ },
+ {
+  "what": "locked as it gets the focus",
+  "page": "<input id=p value=old><script>p.addEventListener('focus',()=>{p.readOnly=true})</script>",
+  "text": "new",
+  "holds": "old",
+  "answer": "The control cannot be changed."
+ },
+ {
+  "what": "behind a dialog",
+  "page": "<input id=p value=old><dialog id=d><button>x</button></dialog><script>d.showModal()</script>",
+  "text": "new",
+  "holds": "old",
+  "answer": "The control cannot be changed."
+ },
+ {
+  "what": "switched off with all around it",
+  "page": "<div inert><input id=p value=old></div>",
+  "text": "new",
+  "holds": "old",
+  "answer": "The control cannot be changed."
+ },
+ {
+  "what": "in a dialog, and the focus goes to another field",
+  "page": "<dialog id=d><input id=o><input id=p></dialog><script>d.showModal();p.addEventListener('focus',()=>o.focus())</script>",
+  "text": "new",
+  "holds": "new",
+  "answer": "written"
+ },
+ {
+  "what": "one that hides and shows another",
+  "page": "<input id=p value=old><input id=o hidden><script>p.addEventListener('focus',()=>{p.hidden=true;o.hidden=false})</script>",
+  "text": "new",
+  "holds": "old",
+  "answer": "The control cannot be changed."
+ },
+ {
+  "what": "a tick box",
+  "page": "<input id=p type=checkbox value=old>",
+  "text": "new",
+  "holds": "old",
+  "answer": "The control cannot be changed."
+ },
+ {
+  "what": "a button",
+  "page": "<input id=p type=submit value=old>",
+  "text": "new",
+  "holds": "old",
+  "answer": "The control cannot be changed."
+ },
+ {
+  "what": "not a field",
+  "page": "<div id=p>old</div>",
+  "text": "new",
+  "holds": "old",
+  "answer": "The control cannot be changed."
+ },
+ {
+  "what": "taken away as it gets the focus",
+  "page": "<input id=p value=old><script>p.addEventListener('focus',()=>{p.remove()})</script>",
+  "text": "new",
+  "holds": "old",
+  "answer": "The control is no longer on the page."
+ },
+ {
+  "what": "a copy without the text in its place",
+  "page": "<input id=p><script>p.addEventListener('input',()=>{p.outerHTML='<input>'})</script>",
+  "text": "new",
+  "holds": "new",
+  "answer": "The control is no longer on the page."
+ },
+ {
+  "what": "names in the page's way",
+  "page": "<img name=execCommand><img name=createEvent><input id=p>",
+  "text": "new",
+  "holds": "new",
+  "answer": "written"
+ },
+ {
+  "what": "in a shadow",
+  "page": "<div id=h></div><script>h.attachShadow({mode:'open'}).innerHTML='<input id=p>'</script>",
+  "text": "new",
+  "holds": "new",
+  "answer": "written"
+ }
+]

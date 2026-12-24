@@ -35,10 +35,11 @@ use sha2::{Digest, Sha256};
 
 use crate::api::Session;
 use crate::class::Class;
-use crate::device::{id_of, Core};
+use crate::device::{id_of, Asking, Core};
 use crate::error::Error;
 use crate::logs;
 use crate::parts::hex;
+use crate::shown::Doing;
 use crate::store::{self, AsyncStore};
 use crate::tally;
 use crate::transport::AsyncTransport;
@@ -244,7 +245,8 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let rows = usize::try_from(loaded.kept.limits.page_ciphertexts).unwrap_or(usize::MAX);
         while let Some((sealed, texts)) = task.next(keys, rows)? {
             tally::pages_of(&mut self.store, &loaded.counted_as, texts, Class::Embeddings).await?;
-            let reply = self.exchange(session, sealed, &task.on_its_way("part")).await?;
+            let (done, out) = task.out();
+            let reply = self.asks(session, sealed, Asking { what: &task.on_its_way("part"), doing: Doing::Vector, done, out, of: task.parts() }).await?;
             let before = task.unopened();
             task.take(keys, &reply);
             let failed = (task.unopened() - before) as u32;

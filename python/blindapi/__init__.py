@@ -10,7 +10,7 @@
     client = BlindAPI("https://...")
     # Once per device: this shows an address and a code to allow in a browser.
     client.sign_in()
-    # The first request to a model sets this device up for it: keys made here, sent once.
+    # The first request to a model sets this device up for it: keys made here and sent.
     client.tacet.find("Call Dana on (415) 555-0142.").redacted
     client.heron.find("Edwin Hubble worked at Mount Wilson Observatory.").spans
     client.scribe.run(browser, "Sign in to my Acme account.", vault)

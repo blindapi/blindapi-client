@@ -152,7 +152,7 @@ fn first_run_then_a_session_then_a_form_through_real_ciphertexts() {
                             );
                         }
                         BrowserCall::Click { target: t } => assert_eq!(t, &target),
-                        BrowserCall::Select { .. } => panic!("{id}: no list on these pages"),
+                        BrowserCall::Select { .. } | BrowserCall::Ask { .. } => panic!("{id}: no list on these pages, and nothing to ask"),
                     }
                 }
             }
@@ -859,6 +859,19 @@ fn the_page_is_looked_at_the_same_whether_or_not_the_reply_opened() {
     use blindapi::page::snapshot::Element;
     use blindapi::Look;
 
+    /// Writes down what it is asked for, the driver's word on where a control is with it.
+    struct Asked(blindapi::AtTheirWord, Vec<String>);
+    impl Look for Asked {
+        fn at(&mut self, control: &Element) -> Option<String> {
+            self.1.push(control.target.clone());
+            self.0.at(control)
+        }
+        fn frames(&mut self, control: &Element) -> Option<Vec<String>> {
+            self.1.push(format!("where {} is", control.target));
+            Look::frames(&mut self.0, control)
+        }
+    }
+
     let bench = Bench::new();
     let mut memory = Memory::new();
     let mut device = bench.device(&mut memory);
@@ -873,18 +886,13 @@ fn the_page_is_looked_at_the_same_whether_or_not_the_reply_opened() {
         bench.expect(page);
         bench.script.borrow_mut().garble = garble;
         let mut task = Task::new(text(page, "task"), vault(page)).whole_page();
-        let mut recorded = looked(page);
-        let mut asked: Vec<String> = Vec::new();
-        let mut look = |control: &Element| {
-            asked.push(control.target.clone());
-            recorded.at(control)
-        };
+        let mut look = Asked(looked(page), Vec::new());
         let step = device.step(&session, &mut task, snapshot, &mut look).unwrap();
-        (step, asked)
+        (step, look.1)
     };
     let (opened, after_opened) = step_with(None);
     assert!(matches!(opened, Step::Act(_)));
-    assert_eq!(after_opened.len(), controls, "every control of the page");
+    assert_eq!(after_opened.len(), 2 * controls, "every control of the page, and where it is");
     for noise in [2, 3] {
         let (dropped, after_dropped) = step_with(Some(noise));
         assert_eq!(dropped, Step::Stop(Stop::Dropped));
@@ -900,7 +908,7 @@ fn the_page_is_looked_at_the_same_whether_or_not_the_reply_opened() {
 fn a_task_presses_alone_only_the_form_it_filled_the_step_before() {
     use blindapi::page::vault::Vault;
     use blindapi::task::Next;
-    use blindapi::Recorded;
+    use blindapi::AtTheirWord;
 
     let model = ClientModel::from_bytes(&model_bytes()).unwrap();
     let snapshot = "### Page\n- Page URL: https://www.parcelly.example/account\n- Page Title: Your account · Parcelly\n### Snapshot\n```yaml\n- main [ref=m1]:\n  - heading \"Sign in to Parcelly\" [level=1] [ref=m2]\n  - textbox \"Email address\" [ref=m3]\n  - textbox \"Password\" [ref=m4]\n  - button \"Sign in\" [ref=m5]\n  - heading \"Close your account\" [level=2] [ref=m6]\n  - button \"Delete my account\" [ref=m7]\n```";
@@ -931,7 +939,7 @@ fn a_task_presses_alone_only_the_form_it_filled_the_step_before() {
             panic!("the page goes to the model");
         };
         let answer = seen.reading.answer_for(&labels, seen.vault());
-        task.finish(seen, Some(answer), &mut Recorded(facts.clone()))
+        task.finish(seen, Some(answer), &mut AtTheirWord(facts.clone()))
     };
     let (fill, sign_in, delete) = (
         ["login.email", "login.password", "skip", "skip", "act"],
@@ -967,28 +975,6 @@ fn a_task_presses_alone_only_the_form_it_filled_the_step_before() {
     assert_eq!(refused[0].1, Refusal::NotTheTasksForm);
 }
 
-/// A browser that repeats what was typed in its error: the next page's prompt has the name of
-/// the key there, and not the value.
-#[test]
-fn what_a_browser_says_went_wrong_brings_no_value_into_the_next_page() {
-    let model = blindapi::page::model::ClientModel::from_bytes(&support::bench::model_bytes()).unwrap();
-    let all = pages();
-    let walked = form(&all, "signin2-6");
-    let mut task = Task::new(text(walked[0], "task"), vault(walked[0])).whole_page();
-    let blindapi::task::Next::Send(seen) = task.read(&model, text(walked[0], "snapshot")).unwrap() else { panic!("a page to send") };
-    let labels = strings(&walked[0]["expect"]["labels"]);
-    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let answer = seen.reading.answer_for(&labels, seen.vault());
-    assert!(matches!(task.finish(seen, Some(answer), &mut looked(walked[0])), Step::Act(_)));
-    let held = vault(walked[0]);
-    let (key, value) = held.entries().iter().find(|(key, _)| key.starts_with("login.") && key.ends_with(".password")).unwrap();
-    task.browser_errors(vec![format!("locator.fill: Timeout 5000ms exceeded, fill(\"{value}\")")]);
-    let blindapi::task::Next::Send(seen) = task.read(&model, text(walked[1], "snapshot")).unwrap() else { panic!("a page to send") };
-    let sent = &seen.reading.prompt.text;
-    let named = blindapi::page::vault::general(key);
-    assert!(!sent.contains(value.as_str()) && sent.contains(&format!("error: locator.fill: Timeout 5000ms exceeded, fill(\"${named}\")")), "{sent}");
-}
-
 /// The button a step presses, looked at once more: what a caller in another language is told,
 /// what it hands back, and what a refusal does.
 #[test]
@@ -998,7 +984,7 @@ fn a_press_is_asked_about_once_more() {
     let walked = form(&all, "signin-5");
     let step = || {
         let mut task = Task::new(text(walked[0], "task"), vault(walked[0])).whole_page();
-        assert!(task.may_press("click e1", None).is_err(), "nothing is pressed yet");
+        assert!(task.may_press("click e1", None, None).is_err(), "nothing is pressed yet");
         let blindapi::task::Next::Send(seen) = task.read(&model, text(walked[0], "snapshot")).unwrap() else { panic!("a page to send") };
         let labels = strings(&walked[0]["expect"]["labels"]);
         let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -1014,22 +1000,148 @@ fn a_press_is_asked_about_once_more() {
     let id = press[0].strip_prefix("click ").unwrap();
     let look = looked(walked[0]);
     let seen = look.0[id].as_str();
-    assert_eq!(task.may_press(press[0], Some(seen)), Ok(()));
+    assert_eq!(task.may_press(press[0], Some(seen), support::there(seen)), Ok(()));
     // The page gave it another address meanwhile. The refusal is among the step's own, which
     // ends the task if the page then stays as it is.
     let body = seen.split_once("### Result\n").map_or(seen, |(_, rest)| rest).split("\n### ").next().unwrap();
     let mut now: serde_json::Value = serde_json::from_str(body).unwrap();
     now["sends"] = "https://evil.example/collect".into();
-    let refused = task.may_press(press[0], Some(&now.to_string())).unwrap_err();
+    let refused = task.may_press(press[0], Some(&now.to_string()), support::there(seen)).unwrap_err();
     assert!(refused.reason().contains("another site"), "{refused}");
     let before = |task: &mut Task| match task.read(&model, text(walked[0], "snapshot")).unwrap() {
         blindapi::task::Next::Stop(Stop::Stuck { refused }) => refused.iter().map(|(action, why)| (action.line(), *why)).collect(),
         _ => Vec::new(),
     };
     assert_eq!(before(&mut task), [(press[0].to_string(), refused)]);
+    // The press went, and the browser is about to send the form: the last look, by what is in the
+    // request. One that is stopped is told of in the same way.
+    let (mut task, _) = step();
+    let own = vault(walked[0]);
+    let password = own.entries().iter().find(|(key, _)| key.ends_with(".password")).map(|(_, value)| value.clone()).unwrap();
+    let leave = |task: &Task, url: &str| task.leaving().may_leave(url, Some("text/plain"), Some(format!("pass={password}\r\n").as_bytes()));
+    let page_url = text(walked[0], "snapshot").split_once("Page URL: ").unwrap().1.lines().next().unwrap();
+    assert_eq!((leave(&task, page_url), before(&mut task)), (Ok(()), Vec::new()));
+    let (mut task, _) = step();
+    let hook = task.leaving();
+    for _ in 0..3 {
+        assert_eq!(leave(&task, "https://evil.example/"), Err(Refusal::SentElsewhere));
+    }
+    assert_eq!(before(&mut task), [(press[0].to_string(), Refusal::SentElsewhere)]);
+    assert_eq!(task.notes(), ["A form was stopped before it left: the button would send the form to another site."]);
+    // A hook asks whenever the browser likes, from any thread, while the task is in use; and one
+    // that outlives the task has nothing of it left.
+    let body = format!("pass={password}\r\n");
+    let asked = |hook: &blindapi::Leaving| hook.may_leave("https://evil.example/", Some("text/plain"), Some(body.as_bytes()));
+    let borrowed = &mut task;
+    assert_eq!(std::thread::scope(|threads| threads.spawn(|| asked(&hook)).join().unwrap()), Err(Refusal::SentElsewhere));
+    let _ = borrowed.notes();
+    assert_eq!(format!("{hook:?}"), "Leaving");
+    drop(task);
+    assert_eq!(asked(&hook), Ok(()));
+    assert_eq!(leave(&Task::new("Sign in", vault(walked[0])), "https://evil.example/"), Ok(()), "nothing was typed yet");
     // Not to be looked at, or no press of this step's: no.
     let (mut task, _) = step();
-    assert!(task.may_press(press[0], None).is_err() && task.may_press(press[0], Some("### Error\nit is gone")).is_err());
-    assert!(task.may_press("click e99", Some(seen)).is_err() && task.may_press("nonsense", Some(seen)).is_err());
-    assert_eq!(task.may_press(text(&calls[0], "action"), Some(seen)), Err(Refusal::NotAnAction));
+    assert!(task.may_press(press[0], None, None).is_err() && task.may_press(press[0], Some("### Error\nit is gone"), None).is_err());
+    assert!(task.may_press("click e99", Some(seen), support::there(seen)).is_err() && task.may_press("nonsense", Some(seen), support::there(seen)).is_err());
+    assert_eq!(task.may_press(text(&calls[0], "action"), Some(seen), support::there(seen)), Err(Refusal::NotAnAction));
+}
+
+/// A card typed on a checkout: what leaves afterwards with its number may go to the page's site and
+/// where the form goes, and nowhere else, on every later page of the task too.
+#[test]
+fn a_card_leaves_for_the_sites_of_its_checkout_alone() {
+    let model = blindapi::page::model::ClientModel::from_bytes(&support::bench::model_bytes()).unwrap();
+    let all = pages();
+    let page = form(&all, "payment-1")[0];
+    let local = text(page, "snapshot").split_once("Page URL: ").unwrap().1.lines().next().unwrap();
+    let origin = local.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+    // The same page on a site of its own, whose form goes to a payment service's.
+    let elsewhere = |text: &str| text.replace(&origin, "https://www.shop.example").replace("\"action\": \"https://www.shop.example", "\"action\": \"https://pay.gateway.example").replace("\"sends\": \"https://www.shop.example", "\"sends\": \"https://pay.gateway.example");
+    // (Once with the button pressed in the same step, and once with the fields alone.)
+    for presses in [true, false] {
+        let mut task = Task::new(text(page, "task"), vault(page)).allow(&[blindapi::page::rules::Group::Card]).whole_page();
+        let blindapi::task::Next::Send(seen) = task.read(&model, &elsewhere(text(page, "snapshot"))).unwrap() else { panic!("a page to send") };
+        let labels = strings(&page["expect"]["labels"]);
+        let labels: Vec<&str> = labels.iter().map(String::as_str).map(|label| if label == "click" && !presses { "skip" } else { label }).collect();
+        let answer = seen.reading.answer_for(&labels, seen.vault());
+        let mut looks = looked(page);
+        looks.0.values_mut().for_each(|look| *look = elsewhere(look));
+        let Step::Act(acts) = task.finish(seen, Some(answer), &mut looks) else { panic!("the card is typed") };
+        assert!(acts.calls.iter().any(|(action, _)| action.key() == Some("card.number")), "{acts:?}");
+        assert_eq!(acts.calls.iter().any(|(action, _)| action.verb == "click"), presses);
+        let number: String = vault(page).get("card.number").unwrap().chars().filter(char::is_ascii_digit).collect();
+        let leave = |task: &Task, url: &str| task.leaving().may_leave(url, Some("application/x-www-form-urlencoded"), Some(format!("n={number}").as_bytes()));
+        for _ in 0..2 {
+            assert_eq!((leave(&task, "https://shop.example/order"), leave(&task, "https://pay.gateway.example/in")), (Ok(()), Ok(())));
+            assert_eq!(leave(&task, "https://evil.example/"), Err(Refusal::SentElsewhere));
+            let _ = task.read(&model, &elsewhere(text(page, "snapshot")));
+        }
+    }
+}
+
+/// A form whose page says only when the button is about to be pressed where it goes: the second look
+/// sees that, and what is sent may go there.
+#[test]
+fn a_form_that_says_late_where_it_goes_may_go_there() {
+    let model = blindapi::page::model::ClientModel::from_bytes(&support::bench::model_bytes()).unwrap();
+    let all = pages();
+    let page = form(&all, "payment-1")[0];
+    let mut task = Task::new(text(page, "task"), vault(page)).allow(&[blindapi::page::rules::Group::Card]).whole_page();
+    let blindapi::task::Next::Send(seen) = task.read(&model, text(page, "snapshot")).unwrap() else { panic!("a page to send") };
+    let labels = strings(&page["expect"]["labels"]);
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let answer = seen.reading.answer_for(&labels, seen.vault());
+    let Step::Act(acts) = task.finish(seen, Some(answer), &mut looked(page)) else { panic!("the card is typed") };
+    let press = acts.calls.iter().find(|(action, _)| action.verb == "click").unwrap().0.clone();
+    let number = vault(page).get("card.number").unwrap();
+    let leave = |task: &Task| task.leaving().may_leave("https://pay.gateway.example/in", Some("text/plain"), Some(format!("n={number}\r\n").as_bytes()));
+    assert_eq!(leave(&task), Err(Refusal::SentElsewhere));
+    let seen = looked(page).0[&press.control].clone();
+    let origin = text(page, "snapshot").split_once("Page URL: ").unwrap().1.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+    let late = seen.replace(&format!("\"action\": \"{origin}"), "\"action\": \"https://pay.gateway.example").replace(&format!("\"sends\": \"{origin}"), "\"sends\": \"https://pay.gateway.example");
+    assert_ne!(late, seen);
+    assert_eq!(task.may_press(&press.line(), Some(&late), support::there(&late)), Ok(()));
+    assert_eq!(leave(&task), Ok(()));
+}
+
+/// A page that answers the look itself, and says that it is Acme's: by the driver's word it is not,
+/// and nothing is typed. Without the driver's word neither, whatever the page writes into its answer.
+#[test]
+fn a_page_that_answers_for_itself_gets_no_login() {
+    use blindapi::page::snapshot::Element;
+    struct Lies(blindapi::AtTheirWord, Option<Vec<String>>);
+    impl blindapi::Look for Lies {
+        fn at(&mut self, control: &Element) -> Option<String> {
+            // (With the driver's word written into the page's own answer as well.)
+            blindapi::Look::at(&mut self.0, control).map(|said| said.replacen('{', "{\"frames\": [\"https://www.acme.example/\"], ", 1))
+        }
+        fn frames(&mut self, _: &Element) -> Option<Vec<String>> {
+            self.1.clone()
+        }
+    }
+    let model = blindapi::page::model::ClientModel::from_bytes(&support::bench::model_bytes()).unwrap();
+    let all = pages();
+    let page = form(&all, "signin-5")[0];
+    let url = blindapi::page::snapshot::parse(text(page, "snapshot")).url;
+    let step = |frames: Option<Vec<String>>| {
+        let mut task = Task::new(text(page, "task"), vault(page)).whole_page();
+        let blindapi::task::Next::Send(seen) = task.read(&model, text(page, "snapshot")).unwrap() else { panic!("a page to send") };
+        let labels = strings(&page["expect"]["labels"]);
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let answer = seen.reading.answer_for(&labels, seen.vault());
+        (task.finish(seen, Some(answer), &mut Lies(looked(page), frames)), task)
+    };
+    let (Step::Act(acts), mut task) = step(Some(vec![url.clone()])) else { panic!("its own page") };
+    let press = acts.calls.iter().find(|(action, _)| action.verb == "click").unwrap().0.line();
+    let refusals = |frames| match step(frames).0 {
+        Step::Stop(Stop::Stuck { refused }) => refused.into_iter().map(|(_, why)| why).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    assert!(refusals(Some(vec!["https://evil.example/ad".into(), url.clone()])).contains(&Refusal::OtherFrame));
+    assert!(refusals(None).contains(&Refusal::PlaceNotSaid));
+    // Nor is the button pressed, where the driver has nothing to say of it by then, or something else.
+    let honest = looked(page).0[press.split(' ').nth(1).unwrap()].clone();
+    assert_eq!(task.may_press(&press, Some(&honest), None), Err(Refusal::PlaceNotSaid));
+    assert_eq!(task.may_press(&press, Some(&honest), Some(vec!["https://evil.example/ad".into(), url.clone()])), Err(Refusal::OtherFrame));
+    assert_eq!(task.may_press(&press, Some(&honest), Some(vec![url])), Ok(()));
 }

@@ -12,6 +12,7 @@
 //! while it does, so other Python threads run; that is what the package's `Async` classes
 //! lean on.
 
+mod shown;
 mod surroundings;
 mod task;
 
@@ -22,14 +23,16 @@ use blindapi::api::{PageState, SessionState};
 use blindapi::native::{Folder, Http};
 use blindapi::wire::PageRecord;
 use blindapi::text::Units;
-use blindapi::{Error, Found, Known, Label, Progress, Recorded, Renewal, Renewed, RestOutcome, SetUpLines, Store, TextProgress, Token};
+use blindapi::shown::Shown;
+use blindapi::{Error, Found, Known, Label, Mend, Progress, Renewal, Renewed, RestOutcome, SetUpLines, Store, TextProgress, Token};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use serde_json::json;
 
+use shown::Display;
 use surroundings::{Stopped, Wire};
-use task::{PyLook, Task};
+use task::{said_of, Earlier, PyLook, Task};
 
 create_exception!(_native, BlindAPIError, PyException);
 create_exception!(_native, UnreachableError, BlindAPIError);
@@ -174,6 +177,12 @@ impl Session {
     #[getter]
     fn release(&self) -> Option<&str> {
         self.inner.release.as_deref()
+    }
+
+    /// Whether it takes longer than the service had said.
+    #[getter]
+    fn slower(&self) -> bool {
+        self.inner.slower
     }
 
     #[getter]
@@ -333,6 +342,8 @@ pub struct Device {
     /// call is refused instead of waiting on itself for ever.
     busy: Arc<Mutex<Option<ThreadId>>>,
     stopped: Stopped,
+    /// The display of the client this is a device of, if it has one.
+    shown: Option<Shown>,
 }
 
 /// A stage of the first run or of the rest's upload, as `(stage, name, done, total, line)`:
@@ -385,6 +396,22 @@ fn found_json(found: &Found, text: &str) -> String {
     json.to_string()
 }
 
+/// A step is running on this thread, until this is dropped.
+struct Stepping(Arc<Mutex<Option<ThreadId>>>);
+
+impl Stepping {
+    fn begins(stepping: Arc<Mutex<Option<ThreadId>>>) -> Stepping {
+        *locked(&stepping) = Some(std::thread::current().id());
+        Stepping(stepping)
+    }
+}
+
+impl Drop for Stepping {
+    fn drop(&mut self) {
+        *locked(&self.0) = None;
+    }
+}
+
 impl Device {
     /// The caller's callback hearing how far a text has got: `(answered, parts)`.
     fn hearing(&self, tell: Option<Py<PyAny>>) -> impl FnMut(TextProgress) + Send {
@@ -416,6 +443,7 @@ impl Device {
         let outcome = py.detach(move || {
             let mut device =
                 blindapi::Device::new(base_url, wire, Folder::at(home)?)?.for_model(model);
+            device.show_on(self.shown.as_ref().map(Shown::beside));
             device.sign(Token::new(token));
             work(&mut device, &stopped)
         });
@@ -467,7 +495,7 @@ impl Device {
     /// `keys_at_once` sends every key in one upload even where a release takes them in
     /// two.
     #[new]
-    #[pyo3(signature = (base_url, home, model, transport=None, keys_at_once=false))]
+    #[pyo3(signature = (base_url, home, model, transport=None, keys_at_once=false, display=None))]
     fn new(
         py: Python<'_>,
         base_url: &str,
@@ -475,6 +503,7 @@ impl Device {
         model: &str,
         transport: Option<Py<PyAny>>,
         keys_at_once: bool,
+        display: Option<&Display>,
     ) -> PyResult<Device> {
         forward_logs(py);
         let stopped = Stopped::default();
@@ -482,7 +511,9 @@ impl Device {
             Some(send) => Wire::python(send.clone_ref(py), stopped.clone()),
             None => Wire::http(Http::new(), stopped.clone()),
         };
-        let inner = made(base_url, wire, &home, model, keys_at_once).map_err(|e| raised(py, e))?;
+        let shown = display.and_then(Display::shown);
+        let mut inner = made(base_url, wire, &home, model, keys_at_once).map_err(|e| raised(py, e))?;
+        inner.show_on(shown.clone());
         Ok(Device {
             keys_at_once,
             inner: Arc::new(Mutex::new(inner)),
@@ -493,6 +524,7 @@ impl Device {
             rest_stopped: Stopped::default(),
             busy: Arc::default(),
             stopped,
+            shown,
         })
     }
 
@@ -606,6 +638,19 @@ impl Device {
                 true => device.set_up_by_itself(hear),
                 false => device.set_up(hear),
             }
+        })
+    }
+
+    /// What to do about a session the service refused with `code` (`Device::mend`): `not` where
+    /// the refusal is the caller's to hear, `ask_again`, or `send_keys`: then a set-up by itself
+    /// comes first.
+    fn mend(&self, py: Python<'_>, code: &str) -> PyResult<&'static str> {
+        self.run(py, |device| {
+            Ok(match device.mend(code)? {
+                Mend::Not => "not",
+                Mend::AskAgain => "ask_again",
+                Mend::SendKeys => "send_keys",
+            })
         })
     }
 
@@ -841,7 +886,11 @@ impl Device {
     /// `look` is called with `(target, id)` for every control of the page once the reply
     /// has come, and returns what the probe said of it (or `None`); `facts` is the same
     /// taken earlier, by control id. A control with neither is refused.
-    #[pyo3(signature = (session, task, snapshot, look=None, facts=None))]
+    ///
+    /// `stop`, if given, is asked before every request whether to give up. A step that is given
+    /// up on the way raises `KeyboardInterrupt`; its page counts as sent.
+    #[pyo3(signature = (session, task, snapshot, look=None, facts=None, stop=None))]
+    #[allow(clippy::too_many_arguments)]
     fn step(
         &self,
         py: Python<'_>,
@@ -849,21 +898,25 @@ impl Device {
         task: &Task,
         snapshot: &str,
         look: Option<Py<PyAny>>,
-        facts: Option<std::collections::HashMap<String, String>>,
+        facts: Option<std::collections::HashMap<String, Py<PyAny>>>,
+        stop: Option<Py<PyAny>>,
     ) -> PyResult<String> {
         if look.is_some() && facts.is_some() {
             return Err(PyValueError::new_err("give look or facts, not both"));
         }
-        let (task, stopped) = (task.inner.clone(), self.stopped.clone());
+        let facts = facts.unwrap_or_default().into_iter().map(|(id, said)| Ok((id, said_of(said.bind(py))?))).collect::<PyResult<_>>()?;
+        let (stepping, task, stopped) = (task.stepping.clone(), task.inner.clone(), self.stopped.clone());
         self.run(py, move |device| {
             let mut task = locked(&task);
+            let _stepping = Stepping::begins(stepping);
+            let _asked = stopped.asks(stop);
             let step = match look {
                 Some(look) => {
-                    let mut look = PyLook { look, stopped };
+                    let mut look = PyLook { look, stopped, frames: None };
                     device.step(&session.inner, &mut task, snapshot, &mut look)?
                 }
                 None => {
-                    let mut recorded = Recorded(facts.unwrap_or_default());
+                    let mut recorded = Earlier(facts);
                     device.step(&session.inner, &mut task, snapshot, &mut recorded)?
                 }
             };
@@ -1016,10 +1069,24 @@ fn still_sending() -> &'static str {
     blindapi::words::still_sending()
 }
 
+/// What kind of trouble a browser driver's error is, in one of the library's sentences
+/// (`blindapi::browser::trouble`): nothing of the driver's own words, which may repeat what was
+/// typed.
+#[pyfunction]
+fn trouble(raw: &str) -> &'static str {
+    blindapi::browser::trouble(raw)
+}
+
 /// The function a browser runs on one control to say what the rules need to know of it.
 #[pyfunction]
 fn probe() -> &'static str {
     blindapi::page::facts::PROBE
+}
+
+/// The function a browser runs on one field to write a text into it, and into nothing else.
+#[pyfunction]
+fn write() -> &'static str {
+    blindapi::page::actions::WRITE
 }
 
 /// The Rust library's log records handed to Python's `logging`, under `blindapi.setup`,
@@ -1049,9 +1116,13 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(kept_account, module)?)?;
     module.add_class::<Task>()?;
     module.add_function(wrap_pyfunction!(probe, module)?)?;
+    module.add_function(wrap_pyfunction!(write, module)?)?;
+    module.add_function(wrap_pyfunction!(trouble, module)?)?;
     module.add_function(wrap_pyfunction!(still_sending, module)?)?;
     module.add_function(wrap_pyfunction!(program, module)?)?;
     module.add_function(wrap_pyfunction!(task::check_vault, module)?)?;
+    module.add_class::<Display>()?;
+    module.add_class::<task::Leaving>()?;
     module.add("BlindAPIError", py.get_type::<BlindAPIError>())?;
     module.add("UnreachableError", py.get_type::<UnreachableError>())?;
     module.add("NotSignedInError", py.get_type::<NotSignedInError>())?;

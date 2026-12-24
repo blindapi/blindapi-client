@@ -4,7 +4,8 @@
 //!
 //! 1. [`TextTask::new`] reads the text and says how many windows it takes, which is how
 //!    many pages will be sent and all the server learns of the text's length;
-//! 2. [`TextTask::next`] gives the next window as a page of one ciphertext; send it and
+//! 2. [`TextTask::next`] gives the next page: one window as one ciphertext, or, where the
+//!    model file says so, two windows in one or a wider window in several; send it and
 //!    hand the reply's bytes to [`TextTask::take`]; again until `next` gives `None`;
 //! 3. [`TextTask::found`]: the spans, and what was not checked.
 //!
@@ -128,6 +129,12 @@ impl TextTask {
         let sealed = keys.seal_streams(rows, true)?;
         self.sent += count;
         Ok(Some(sealed))
+    }
+
+    /// How many of the text's windows are answered, and how many will be with the page handed
+    /// out last.
+    pub(crate) fn out(&self) -> (usize, usize) {
+        (self.answered, self.sent)
     }
 
     /// What is on its way, for the log: the windows of the page handed out last, by number.

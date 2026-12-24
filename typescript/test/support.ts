@@ -1,6 +1,6 @@
-// What the tests share: the fixtures, programs run beside a test, and a made-up site with one
-// sign-in form. The tests that run against the service itself need the service's own code and
-// are not in the public repository.
+// What the tests share: the fixtures, a service in memory that answers as the reference does,
+// programs run beside a test, and a made-up site with one sign-in form. The tests that run
+// against the service itself need the service's own code and are not in the public repository.
 
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -10,7 +10,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import type { Model } from 'blindapi';
+import { Vault } from 'blindapi';
+import type { Looked, MemoryStore, Model } from 'blindapi';
+
+import type { FakeService } from './fake-service.ts';
 
 import type * as Module from '../wasm/blindapi_wasm.js';
 
@@ -36,8 +39,9 @@ export interface FixturePage {
   task: string;
   site: string;
   vault: [string, string][];
-  facts: Record<string, string>;
-  expect: { labels: string[]; actions: string[]; rows: unknown[] };
+  /** What the probe said of each control, with the page as the one frame it is in. */
+  facts: Record<string, Looked>;
+  expect: { labels: string[]; actions: string[]; rows: unknown[]; positions: number[]; reply: { scores: number[]; square: number }[] };
 }
 
 /** The page half's fixtures: pages with what the reference makes of them. They were
@@ -46,7 +50,45 @@ export interface FixturePage {
 export function fixturePages(): Map<string, FixturePage> {
   const all = JSON.parse(fs.readFileSync(path.join(CLIENT, 'page/tests/fixtures/pages.json'), 'utf8'));
   const plain = (facts: Record<string, string>) => Object.fromEntries(Object.entries(facts).map(([id, fact]) => [id, fact.replace('"visible":', '"plain": true, "visible":')]));
-  return new Map((all.pages as FixturePage[]).map((page) => [page.id, { ...page, facts: plain(page.facts) }]));
+  const url = (page: FixturePage) => /Page URL:\s*(\S+)/.exec(page.snapshot)![1]!;
+  const looked = (page: FixturePage) => Object.fromEntries(Object.entries(plain(page.facts as never)).map(([id, answer]) => [id, { answer, frames: [url(page)] }]));
+  return new Map((all.pages as FixturePage[]).map((page) => [page.id, { ...page, facts: looked(page) }]));
+}
+
+/** A fixture page's vault, with its saved login tied to the host the page came from. */
+export function vaultOf(page: FixturePage): Vault {
+  const url = /Page URL:\s*(\S+)/.exec(page.snapshot)![1]!;
+  return new Vault(page.vault, { sites: { [page.site]: [new URL(url).hostname] } });
+}
+
+/** The reply rows the reference has for a fixture page: its scores and squares
+ * at the slots the device reads (64 lanes of 512), zero elsewhere. */
+export function referenceReply(page: FixturePage): Float64Array[] {
+  const rows = Array.from({ length: 2 * page.expect.rows.length }, () => new Float64Array(32768));
+  page.expect.positions.forEach((position, index) => {
+    const place = position - 1;
+    const [chunk, start] = [Math.floor(place / 64), (place % 64) * 512];
+    rows[2 * chunk]!.set(page.expect.reply[index]!.scores, start);
+    rows[2 * chunk + 1]![start] = page.expect.reply[index]!.square;
+  });
+  return rows;
+}
+
+/** Have a service in memory answer the pages it is sent as the reference answers these, one
+ * after another, under the key `store` keeps when it is asked. (No real service has a
+ * key: the module for tests has a sealer.) */
+export async function answering(service: FakeService, store: Pick<MemoryStore, 'names' | 'get'>, pages: FixturePage[], params: string): Promise<void> {
+  const wasm = await import('../wasm/blindapi_wasm.js');
+  await wasm.default({ module_or_path: fs.readFileSync(path.join(PACKAGE, 'wasm/blindapi_wasm_bg.wasm')) });
+  const left = [...pages];
+  service.answerer = async () => {
+    const page = left.shift();
+    if (!page) throw new Error('a page was sent that the test has no answer for');
+    const sealer = new wasm.Sealer(params, (await store.get(store.names().find((name) => name.startsWith('secret-actions-'))!))!);
+    const reply = Buffer.concat(referenceReply(page).map((row) => sealer.seal(row)));
+    sealer.free();
+    return reply;
+  };
 }
 
 export interface FixtureText {
@@ -103,9 +145,10 @@ export interface Site {
   close(): Promise<void>;
 }
 
-/** A made-up site with one sign-in form, on 127.0.0.1, that records what was submitted. */
-export async function startSite(): Promise<Site> {
-  const page = (name: string) => fs.readFileSync(path.join(E2E, 'site', name));
+/** A made-up site with one sign-in form, on 127.0.0.1, that records what was submitted. `more` is
+ * put at the end of the form's page. */
+export async function startSite(more = ''): Promise<Site> {
+  const page = (name: string) => fs.readFileSync(path.join(E2E, 'site', name), 'utf8').replace('</body>', name === 'signin.html' ? `${more}</body>` : '</body>');
   const submitted: Record<string, string>[] = [];
   const server = http.createServer((request, response) => {
     if (request.method === 'POST') {

@@ -212,11 +212,15 @@ fn any_text_tokenises_as_in_the_reference() {
 }
 
 /// What the probe recorded of a page's controls. (The pages were recorded before the probe said whether a control is a plain one,
-/// which all of theirs are: they are the browser's own buttons and boxes.)
+/// which all of theirs are: they are the browser's own buttons and boxes. And before the driver said
+/// where a control is: these pages are honest, and their own word is taken for it.)
 fn facts_of(page: &Value) -> blindapi_page::facts::Facts {
     let mut facts = blindapi_page::facts::Facts::none();
     for (id, result) in page["facts"].as_object().unwrap() {
         facts.read(id, &result.as_str().unwrap().replacen("\"visible\":", "\"plain\": true, \"visible\":", 1));
+        if let Some(origin) = facts.of(id).map(|facts| facts.origin.clone()) {
+            facts.placed(id, vec![origin, snapshot::parse(text(page, "snapshot")).url]);
+        }
     }
     facts
 }
@@ -505,7 +509,7 @@ fn untidy_snapshots_read_as_in_the_reference() {
     let cases = fixture_pages["snapshots"].as_array().unwrap();
     assert!(cases.len() >= 100);
     for (i, case) in cases.iter().enumerate() {
-        let page = snapshot::parse(text(case, "snapshot"));
+        let page = snapshot::parse_as_written(text(case, "snapshot"));
         let shown = text(case, "snapshot");
         assert_eq!(page.url, text(case, "url"), "snapshot {i}: {shown:?}");
         assert_eq!(page.title, text(case, "title"), "snapshot {i}: {shown:?}");
@@ -635,7 +639,7 @@ fn a_button_is_pressed_only_where_its_form_may_go() {
     let (mut pressed, mut held) = (Vec::new(), 0);
     for case in recorded.as_array().unwrap() {
         let name = text(case, "page");
-        let read = |value: &Value| DomFacts::from_json(value);
+        let read = |value: &Value| DomFacts::from_json(value).map(|facts| DomFacts { frames: Some(vec![facts.origin.clone()]), ..facts });
         let mut facts = Facts::none();
         for (id, part) in [("e1", "User name"), ("e2", "Password"), ("e3", "button")] {
             if let Some(seen) = read(&case["seen"][part]) {

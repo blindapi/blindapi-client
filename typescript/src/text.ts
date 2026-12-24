@@ -2,6 +2,7 @@
 // any stretch of the text that could not be checked.
 
 import { Model } from './sessions.js';
+import type { Devices } from './native.js';
 import type { Session, Surroundings } from './sessions.js';
 
 /** A stretch of the text that was found: `text.slice(span.start, span.end)`, and what kind
@@ -64,8 +65,8 @@ export class Found<Label extends string = string> {
 }
 
 /** @internal The caller's callback, as the module calls it. */
-export function hearing(tell?: (progress: TextProgress) => void): ((answered: number, parts: number) => void) | undefined {
-  return tell && ((answered, parts) => tell({ answered, parts }));
+export function hearing(devices: Devices, tell?: (progress: TextProgress) => void): ((answered: number, parts: number) => void) | undefined {
+  return tell && devices.settled((answered: number, parts: number) => tell({ answered, parts }));
 }
 
 /** A model that reads a text: `find` is the whole of it. */
@@ -88,17 +89,21 @@ export class TextModel<Label extends string = string> extends Model {
    * several texts. A network or server failure rejects, and the text may be sent again after
    * it.
    */
-  async find(
+  find(
     text: string,
     options: { onProgress?: (progress: TextProgress) => void; session?: Session } = {},
   ): Promise<Found<Label>> {
+    return this.during(() => this.#find(text, options));
+  }
+
+  async #find(text: string, options: { onProgress?: (progress: TextProgress) => void; session?: Session }): Promise<Found<Label>> {
     // A result that was incomplete before is on this device: no session, and so no machine.
     let found = options.session ? undefined : await this.looked<string | undefined>((device) => device.knownText(text));
     if (found === undefined) {
       const session = options.session ?? (await this.session());
       // The whole of it is the library's: every part sealed, counted under the key, sent and
       // opened, in order, and the parts that could not be used left as unchecked.
-      found = await this.request<string>((device) => device.text(session.json(), text, hearing(options.onProgress)));
+      found = await this.request<string>((device) => device.text(session.json(), text, hearing(this.around.devices, options.onProgress)));
     }
     return new Found<Label>(JSON.parse(found));
   }
@@ -113,12 +118,14 @@ export class TextModel<Label extends string = string> extends Model {
    * sends the text again by itself. Any other text throws `UnusableError`. The rest is as in
    * `find`.
    */
-  async findAgainByHand(
+  findAgainByHand(
     text: string,
     options: { onProgress?: (progress: TextProgress) => void; session?: Session } = {},
   ): Promise<Found<Label>> {
-    const session = options.session ?? (await this.again((device) => device.checkTextAgain(text)));
-    const found = await this.request<string>((device) => device.textAgainByHand(session.json(), text, hearing(options.onProgress)));
-    return new Found<Label>(JSON.parse(found));
+    return this.during(async () => {
+      const session = options.session ?? (await this.again((device) => device.checkTextAgain(text)));
+      const found = await this.request<string>((device) => device.textAgainByHand(session.json(), text, hearing(this.around.devices, options.onProgress)));
+      return new Found<Label>(JSON.parse(found));
+    });
   }
 }

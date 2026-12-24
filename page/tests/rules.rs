@@ -67,6 +67,7 @@ fn looked_at(page: &Page) -> Facts {
                 kind: kind.into(),
                 form: (tag != "a").then(|| "#0".to_string()),
                 origin: format!("{scheme}://{host}"),
+                frames: Some(vec![page.url.clone()]),
                 visible: true,
                 plain: true,
                 ..DomFacts::default()
@@ -100,6 +101,13 @@ fn scope(task: &str) -> Scope {
 }
 
 impl Step {
+    /// The same page at another address.
+    fn moved(&mut self, url: &str) {
+        self.page.url = url.into();
+        let ids: Vec<String> = self.page.controls().map(|control| control.id.clone()).collect();
+        ids.iter().for_each(|id| change(&mut self.facts, id, |facts| facts.frames = Some(vec![url.into()])));
+    }
+
     fn new(task: &str, url: &str, lines: &[(&str, &str)]) -> Step {
         let page = page(url, lines);
         Step {
@@ -671,13 +679,13 @@ fn a_form_the_step_was_stopped_from_filling_is_not_sent() {
     // The same for any reason the values were refused: a login on another site's page,
     // fields nobody can see, a page that would send them in the open.
     let mut elsewhere = sign_in();
-    elsewhere.page.url = "https://www.acme.example.evil.example/signin".into();
+    elsewhere.moved("https://www.acme.example.evil.example/signin");
     let mut unseen = sign_in();
     for id in ["e2", "e3"] {
         change(&mut unseen.facts, id, |f| f.visible = false);
     }
     let mut open = sign_in();
-    open.page.url = "http://www.acme.example/signin".into();
+    open.moved("http://www.acme.example/signin");
     for step in [&elsewhere, &unseen, &open] {
         let verdicts = step.judge(&lines);
         assert!(verdicts[..2].iter().all(Result::is_err), "{verdicts:?}");

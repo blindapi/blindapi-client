@@ -88,20 +88,24 @@ pub const PAGE_BUDGET: u64 = 10_000;
 /// [`PAGE_BUDGET`] because of what a released vector can carry: a small part of a vector's
 /// error is the same under one key whatever the text (about 0.00006 a coordinate between two keys), and
 /// the device's noise does not hide what is the same every time, it only limits how well
-/// it can be averaged out of many releases: over 10,000 releases about twice as finely as over
-/// 2,500. The number is the authors' choice, and no outside cryptographer has reviewed it yet.
+/// it can be averaged out of many releases: over 10,000 releases about twice as finely as
+/// over 2,500. The number is the authors' choice, and no outside cryptographer has reviewed it
+/// yet.
 pub const RELEASE_BUDGET: u64 = 2_500;
 
 /// The pages a key of `class` is used for.
 pub fn budget_of(class: Class) -> u64 {
     match class {
         Class::Embeddings => RELEASE_BUDGET,
-        Class::Actions | Class::Spans | Class::Vectors => PAGE_BUDGET,
+        Class::Actions | Class::Spans => PAGE_BUDGET,
     }
 }
 
 /// The replies that fail the device's checks under one secret key before it is retired.
 pub const FAILED_REPLIES: u32 = 3;
+
+/// How the reason ends where the service has none of the keys any more.
+pub(crate) const NEW_ONES: &str = "New ones are made and sent now, which takes several minutes.";
 
 /// Why a key was retired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +121,13 @@ pub enum Retired {
     CountUnreadable,
     /// A renewal put another key in its place ([`crate::rotation`]).
     Replaced,
+    /// The account deleted the keys made from it on the service ([`crate::gone`], as the next
+    /// two).
+    KeysDeleted,
+    /// The service deleted them: it keeps them for a limited time.
+    KeysExpired,
+    /// The service has none of them, and did not say why.
+    KeysGone,
     /// In the one count there was for a class and a set of parameters before each key had its
     /// own: its numbers have gone to the key's own count.
     CountedByKey,
@@ -126,6 +137,9 @@ impl Retired {
     /// For a person: why the key is no longer used, and what to do.
     pub fn words(self) -> String {
         let why = match self {
+            Retired::KeysDeleted => return format!("You deleted the keys the service held for this device. {NEW_ONES}"),
+            Retired::KeysExpired => return format!("The service has deleted this device's keys, which it keeps for a limited time. {NEW_ONES}"),
+            Retired::KeysGone => return format!("The service has no keys of this device any more. {NEW_ONES}"),
             Retired::FailedReplies => format!("{FAILED_REPLIES} replies under it did not pass this device's checks"),
             Retired::PageBudget => format!("{PAGE_BUDGET} pages were sent under it, which is as many as one key is used for"),
             Retired::ReleaseBudget => format!("{RELEASE_BUDGET} texts were sent under it to be embedded, which is as many as one key is used for when its vectors leave the device (fewer than for other models, since each vector handed out says a little of the key)"),
@@ -368,6 +382,17 @@ pub async fn replaced<S: AsyncStore>(store: &mut S, name: &str) -> Result<(), Er
     store.update(name, &mut over).await.map_err(Error::Store)
 }
 
+/// The key counted as `name` is used for nothing more, for the reason `why`. Its numbers stay,
+/// and why it was retired before, if it was.
+pub(crate) async fn retire<S: AsyncStore>(store: &mut S, name: &str, why: Retired) -> Result<(), Error> {
+    let mut over = |kept: Option<&[u8]>| {
+        let mut tally = found(kept);
+        tally.retired = tally.retired.or(Some(why));
+        tally.to_bytes()
+    };
+    store.update(name, &mut over).await.map_err(Error::Store)
+}
+
 /// What the count from before each key had its own says of `key`: its numbers where they are
 /// this key's, and a key that is retired where they are another's.
 fn from_before(earlier: Option<&[u8]>, key: &str) -> Tally {
@@ -475,9 +500,9 @@ mod tests {
         let mut tally = Tally { pages: RELEASE_BUDGET - 1, ..Tally::default() };
         assert_eq!(tally.page_of(Class::Embeddings), Ok(()));
         assert_eq!(tally.page_of(Class::Embeddings), Err(Retired::ReleaseBudget));
-        assert!(Retired::ReleaseBudget.words().contains("2500 texts") && budget_of(Class::Vectors) == PAGE_BUDGET);
+        assert!(Retired::ReleaseBudget.words().contains("2500 texts") && budget_of(Class::Spans) == PAGE_BUDGET);
         let mut tally = Tally { pages: RELEASE_BUDGET, ..Tally::default() };
-        assert_eq!(tally.page_of(Class::Vectors), Ok(()));
+        assert_eq!(tally.page_of(Class::Spans), Ok(()));
 
         // The budget: exactly that many pages, and not one more.
         let mut tally = Tally { pages: PAGE_BUDGET - 1, ..Tally::default() };

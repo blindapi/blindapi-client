@@ -116,8 +116,28 @@ test('a class\'s keys seal and open for that class alone', async () => {
   // The table is the library's: the fast one of a job is a model of its own name in the
   // accurate one's class, so it has that class's key and no other.
   assert.deepEqual(wasm.knownModels(), ['scribe', 'tacet', 'tacet-fast', 'heron', 'heron-fast', 'cascade', 'cascade-fast', 'amber']);
-  assert.deepEqual([wasm.classOf('tacet-fast'), wasm.classOf('heron-fast'), wasm.classOf('cascade-fast')], ['spans', 'spans', 'vectors']);
+  assert.deepEqual([wasm.classOf('tacet-fast'), wasm.classOf('heron-fast'), wasm.classOf('cascade-fast')], ['spans', 'spans', 'spans']);
   assert.equal(wasm.secretName('tacet-fast', PARAMS), wasm.secretName('heron', PARAMS));
+});
+
+test('Tacet, Heron and Cascade share one key, and the one Cascade had of its own is put away', async () => {
+  const { service, store, client } = made();
+  service.also = ['tacet', 'heron', 'cascade'];
+  service.files = { tacet: TEXTS, heron: TEXTS, cascade: fs.readFileSync(path.join(CLIENT, 'page/tests/fixtures/encoder/p64/client-model.bin')) };
+  await client().device.setUp({ models: ['tacet'] });
+  const [spans] = secrets(store);
+  assert.match(spans!, /^secret-spans-/);
+  // As a device of an earlier version left it, that had been set up for Cascade: another key,
+  // under a class there is no more, with the note of its bundle.
+  const former = spans!.replace('spans', 'vectors');
+  await store.putNew(former, (await store.get(spans!))!.reverse());
+  const note = JSON.parse(Buffer.from((await store.get('spans-upload.json'))!).toString());
+  await store.put('vectors-upload.json', Buffer.from(JSON.stringify({ ...note, bundle: 'the-one-before' })));
+  const sent = service.registered.length;
+  for (const model of ['heron', 'cascade']) await client().device.setUp({ models: [model] });
+  assert.equal(service.registered.length, sent, 'one upload serves all three');
+  assert.deepEqual(secrets(store), [spans]);
+  assert.ok(!store.names().some((name) => name.startsWith('vectors-')), store.names().join());
 });
 
 test('a device from before keys belonged to a class gives its one key to one class', async () => {

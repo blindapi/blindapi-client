@@ -21,16 +21,17 @@ fn value_pattern() -> &'static Regex {
     })
 }
 
-/// The prompt: the task, the page and the result of the last actions. No value of the vault is
-/// in it, whatever a model file says and whatever the task or the page hold: what is known of
-/// the vault is one line, which kind of login the device has for this site (`LOGIN: username`,
-/// `email` or `none`), and the key's name in the place of a value a field already shows
-/// (`= $email`; when two keys have the same value the first in the vault is named). No
-/// text with a value in it is ever made, to be cut out again.
+/// The prompt: the task, the page and the result of the last actions. It is made
+/// without the vault's values, whatever a model file says: of the vault it has one line, which
+/// kind of login the device has for this site (`LOGIN: username`, `email` or `none`), and the
+/// key's name in the place of a value a field already shows (`= $email`; when two keys have
+/// the same value the first in the vault is named).
 ///
-/// What a page shows is the page's, and is in the prompt as the page has it: a value the site
-/// has put into another form than the ones the device knows ([`vault::FORMATS`]) stands there
-/// as the site shows it.
+/// A password, a card's number and its code are taken out of the page and of the task before
+/// ([`Vault::hidden`], [`Vault::without_secrets`]). Everything else that a page shows is the page's,
+/// and is in the prompt as the page has it: a name in a greeting, or a value that the site has put
+/// into another form than the ones the device knows ([`vault::FORMATS`]). What a caller writes into
+/// the task is there too.
 pub fn compact(task: &str, vault: &Vault, page_text: &str, last: &str) -> String {
     let mut names: Vec<(String, String)> = Vec::new();
     let mut name = |value: String, key: String| {
@@ -93,7 +94,9 @@ impl Prompt {
     /// `vault` is the site's vault ([`Vault::for_site`]).
     pub fn build(task: &str, vault: &Vault, page: &Page, last: &str) -> Prompt {
         let page_text = crate::snapshot::render(page);
-        Prompt { text: tagger_text(&compact(task, vault, &page_text, last), page), page_text }
+        // (The page has had its secrets taken out when it was read.)
+        let (task, last) = (vault.without_secrets(task), vault.without_secrets(last));
+        Prompt { text: tagger_text(&compact(&task, vault, &page_text, &last), page), page_text }
     }
 }
 

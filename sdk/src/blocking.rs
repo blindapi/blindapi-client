@@ -22,6 +22,8 @@ use crate::api::{Api, Session, Token, Usage};
 use crate::device::{Core, Progress};
 use crate::embed::{Embedding, Known};
 use crate::error::Error;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::gone::Mend;
 use crate::rotation::{Renewal, Renewed};
 use crate::signin::{SignInOffer, SignedIn};
 use crate::store::Store;
@@ -64,6 +66,16 @@ impl<T: Transport, S: Store> Device<T, S> {
     /// The same device as the futures it is made of.
     pub fn core(&mut self) -> &mut Core<T, S> {
         &mut self.0
+    }
+
+    /// See [`Core::with_clock`].
+    pub fn with_clock(self, clock: fn() -> f64) -> Device<T, S> {
+        Device(self.0.with_clock(clock))
+    }
+
+    /// See [`Core::show_on`].
+    pub fn show_on(&mut self, shown: Option<crate::shown::Shown>) {
+        self.0.show_on(shown);
     }
 
     pub fn api(&self) -> &Api {
@@ -250,6 +262,13 @@ impl<T: Transport, S: Store> Device<T, S> {
     /// See [`Core::set_up_by_itself`]: for a program whose keys the service refuses, not for a person.
     pub fn set_up_by_itself(&mut self, tell: impl FnMut(Progress)) -> Result<(), Error> {
         finished(self.0.set_up_by_itself(tell))
+    }
+
+    /// See [`Core::mend`], with this machine's time.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn mend(&mut self, code: &str) -> Result<Mend, Error> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+        finished(self.0.mend(code, now))
     }
 
     /// See [`Core::moved_on`].

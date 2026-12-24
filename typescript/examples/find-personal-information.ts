@@ -5,11 +5,11 @@ import { BlindAPI } from 'blindapi';
 // Read private text from a file or from standard input.
 const text = await readAll(process.stdin);
 
-// The logger shows what the client is doing as it works. Without one it says nothing.
-const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console });
+// `progress: true`: a terminal shows how far each call is.
+const client = new BlindAPI({ baseUrl: 'https://api.example', progress: true });
 // Once per device: this shows an address and a code to allow in a browser.
 if (!(await client.isSignedIn())) await client.signIn();
-// The first request sets this device up, once. The log says what it is doing meanwhile.
+// The first request sets this device up, and takes a while.
 // The text is encrypted on this device before it is sent, and the replies are opened here.
 const found = await client.tacet.find(text);
 // Done: end the session. An open session keeps a machine running.

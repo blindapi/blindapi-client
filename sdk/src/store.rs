@@ -150,6 +150,21 @@ pub trait Store {
         let kept = Store::get(self, name)?.map(Zeroizing::new);
         Store::put(self, name, &Zeroizing::new(change(kept.as_ref().map(|kept| &kept[..]))))
     }
+    /// How much more this store can hold, as far as it can say without trying ([`crate::room`]).
+    fn room(&self) -> Option<Room> {
+        None
+    }
+}
+
+/// What a store can still hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Room {
+    /// Bytes that this user can still write there.
+    pub free: u64,
+    /// Where that is, for a person: a folder, or "this browser".
+    pub place: String,
+    /// How a person has things kept elsewhere, in a sentence, if there is a setting for it.
+    pub setting: Option<String>,
 }
 
 impl<S: Store + ?Sized> Store for &mut S {
@@ -184,6 +199,10 @@ impl<S: Store + ?Sized> Store for &mut S {
     fn update(&mut self, name: &str, change: &mut dyn FnMut(Option<&[u8]>) -> Vec<u8>) -> Result<(), String> {
         (**self).update(name, change)
     }
+
+    fn room(&self) -> Option<Room> {
+        (**self).room()
+    }
 }
 
 /// A [`Store`] whose answers are futures, for a place that cannot be read or written
@@ -207,6 +226,10 @@ pub trait AsyncStore {
             let kept = AsyncStore::get(self, name).await?.map(Zeroizing::new);
             AsyncStore::put(self, name, &Zeroizing::new(change(kept.as_ref().map(|kept| &kept[..])))).await
         }
+    }
+    /// [`Store::room`].
+    fn room(&self) -> impl std::future::Future<Output = Option<Room>> {
+        async { None }
     }
 }
 
@@ -241,6 +264,10 @@ impl<S: Store + ?Sized> AsyncStore for S {
 
     async fn update(&mut self, name: &str, change: &mut dyn FnMut(Option<&[u8]>) -> Vec<u8>) -> Result<(), String> {
         Store::update(self, name, change)
+    }
+
+    async fn room(&self) -> Option<Room> {
+        Store::room(self)
     }
 }
 

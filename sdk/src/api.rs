@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use zeroize::Zeroize;
 
+use crate::class::Class;
 use crate::error::Error;
 use crate::logs::{self, Clock};
 use crate::transport::{AsyncTransport, Method, Request, Response, Transport};
@@ -237,8 +238,13 @@ impl Api {
     }
 
     /// The release in service of a model named without its number (`tacet`).
+    /// It is asked for with the class this library has the model in, so that a service whose
+    /// table says another can say so in words, before anything is fetched or made.
     pub fn release_of(&self, model: &str) -> Call<Release> {
-        self.get(&format!("release/?model={model}"))
+        self.get(&match Class::of(model) {
+            Some(class) => format!("release/?model={model}&class={class}"),
+            None => format!("release/?model={model}"),
+        })
     }
 
     // Key bundles.
@@ -324,6 +330,19 @@ impl Api {
         self.get(&format!("bundles/current/?class={class}"))
     }
 
+    /// The same, with why the account has none where it has none.
+    pub fn bundle_or_why(&self, class: &str) -> Call<Result<Bundle, NoKeys>> {
+        let Call { request, route, .. } = self.current_bundle_of(class);
+        Call { request, route, read: |response| {
+            let why = NoKeys::said(&response.body);
+            match json(response) {
+                Ok(bundle) => Ok(Ok(bundle)),
+                Err(Error::NotFound) => Ok(Err(why)),
+                Err(other) => Err(other),
+            }
+        } }
+    }
+
     /// Register the rest of a ready bundle's keys: `size` bytes that complete it for
     /// `chain`, the release's own. `completes` is the bundle's digest, which ties the rest
     /// to the one bundle it was made for. Registering again abandons a rest begun earlier.
@@ -369,9 +388,13 @@ impl Api {
     }
 
     /// A new session with the model named, or the account's open one with it. An open
-    /// session with another model is refused (`session_open`): end it first.
+    /// session with another model is refused (`session_open`): end it first. With the class
+    /// whose keys this library uses for the model, as [`Api::release_of`].
     pub fn open_session_with(&self, model: &str) -> Call<Session> {
-        self.post("sessions/", json!({"model": model}))
+        self.post("sessions/", match Class::of(model) {
+            Some(class) => json!({"model": model, "class": class.name()}),
+            None => json!({"model": model}),
+        })
     }
 
     /// The session now (`wait` 0), or as soon as it is past revision `seen`.
@@ -548,6 +571,7 @@ fn worded(mut refusal: Refusal, body: &[u8]) -> Refusal {
             _ => "this account has reached a limit of its own and cannot open a session now. Keys can still be sent",
         },
         "email_not_verified" => "this account still owes the code that was emailed to it when it was made; hand the code in first (signing up again sends a new one)",
+        "session_not_ready" => "this session is over, or is not ready yet: ask for a new one and send this again",
         "session_open" => "this account has a session open with another model, and an account has one at a time; end that one first (it also ends by itself after some idle minutes)",
         "throttled" => "the service was asked too often in a short time from this account or address; wait a little and ask again",
         "too_many_sign_ins" => "too many sign-ins were begun from this network address in a short time; wait a few minutes and begin again",
@@ -556,6 +580,32 @@ fn worded(mut refusal: Refusal, body: &[u8]) -> Refusal {
     };
     refusal.detail = sentence.to_string();
     refusal
+}
+
+/// Why the service has no keys of a class for an account, as far as it says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoKeys {
+    /// The account never sent any.
+    NeverSent,
+    /// The account deleted them.
+    Deleted,
+    /// Their time was up.
+    Expired,
+    /// An earlier version of the service does not say, and neither does one with a word this
+    /// library does not know.
+    Unsaid,
+}
+
+impl NoKeys {
+    fn said(body: &[u8]) -> NoKeys {
+        let body: Value = serde_json::from_slice(body).unwrap_or_default();
+        match body["keys"].as_str() {
+            Some("never_sent") => NoKeys::NeverSent,
+            Some("deleted") => NoKeys::Deleted,
+            Some("expired") => NoKeys::Expired,
+            _ => NoKeys::Unsaid,
+        }
+    }
 }
 
 /// An answer by its status.

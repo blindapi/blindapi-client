@@ -8,10 +8,15 @@ back on the event loop.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
 import contextvars
 import os
+import threading
 from typing import (
     Any,
+    AsyncContextManager,
+    AsyncIterator,
     Awaitable,
     Callable,
     Iterable,
@@ -20,10 +25,12 @@ from typing import (
     Optional,
     Protocol,
     Sequence,
+    TypeVar,
     Union,
 )
 
-from blindapi._client import DEFAULT_HOME, BlindAPI, RestUpload, Transport, _Home, _show_offer
+from blindapi import _native
+from blindapi._client import DEFAULT_HOME, BlindAPI, RestUpload, Transport, _Home
 from blindapi._native import Session, SignInOffer
 from blindapi.scribe import (
     PROBE,
@@ -31,19 +38,23 @@ from blindapi.scribe import (
     BrowserError,
     Call,
     HeldBack,
+    NotGuardedError,
     ScribeResult,
     ScribeTask,
     Step,
     Stop,
-    _first_line,
     _Tally,
 )
 from blindapi._text import Found, TextModel, TextProgress
 from blindapi.amber import Embedding
 from blindapi.cascade import Cascade, Label, Sorted, Taught
+from blindapi.errors import UnusableError
 from blindapi.types import KeysHeld, SetupProgress, SignedIn, Usage, Vault
 
 AsyncLook = Callable[[str, str], Awaitable[Optional[str]]]
+
+
+T = TypeVar("T")
 
 
 class AsyncBrowser(Protocol):
@@ -165,11 +176,61 @@ class AsyncSessions:
         await _to_thread(self._sessions.end, session)
 
 
+async def quietly(work: Callable[[], Awaitable[T]], kind: type[Exception] = BrowserError) -> T:
+    """``blindapi.scribe.quietly`` for a driver that is awaited."""
+    try:
+        return await work()
+    except NotGuardedError as error:
+        failed, said = NotGuardedError, _native.trouble(str(error))
+    except BrowserError as error:
+        failed, said = kind, _native.trouble(str(error))
+    except Exception as error:  # noqa: BLE001 - whatever a driver raises, it may have the values in it
+        failed, said = kind, _native.trouble(f"{type(error).__name__}: {error}")
+    raise failed(said)
+
+
+class _Quiet:
+    """A browser whose errors are ours."""
+
+    def __init__(self, browser: AsyncBrowser):
+        self._browser = browser
+
+    async def snapshot(self) -> str:
+        return await quietly(self._browser.snapshot)
+
+    async def probe(self, target: str, script: str) -> Optional[str]:
+        return await quietly(lambda: self._browser.probe(target, script))
+
+    async def call(self, tool: str, arguments: Mapping[str, Any]) -> None:
+        return await quietly(lambda: self._browser.call(tool, arguments))
+
+
+@contextlib.asynccontextmanager
+async def _nothing():
+    yield
+
+
 class AsyncScribeTask:
     """``ScribeTask`` for ``asyncio``: the same task, with awaitable steps."""
 
     def __init__(self, task: ScribeTask):
         self._task = task
+        #: A step is running on a thread, which has the task to itself until it is through; and
+        #: what the task said of itself before.
+        self._stepping = False
+        self._said_before: Optional[tuple] = None
+
+    def _now(self) -> tuple:
+        """What the task says of itself. Never waited for here: the step that has the task
+        may be waiting for this event loop."""
+        if not self._stepping:
+            self._said_before = (self._task.stopped, self._task.pages_sent, self._task.allowed, self._task.said)
+        assert self._said_before is not None
+        return self._said_before
+
+    def _between_steps(self) -> None:
+        if self._stepping:
+            raise UnusableError("a step of this task is under way: wait for it first")
 
     async def step(
         self,
@@ -178,34 +239,92 @@ class AsyncScribeTask:
         *,
         facts: Optional[Mapping[str, str]] = None,
     ) -> Step:
-        """See ``ScribeTask.step``; ``look`` is awaited on this event loop."""
-        if look is None:
-            return await _to_thread(self._task.step, snapshot, facts=facts)
-        loop = asyncio.get_running_loop()
-        watch = lambda target, script: asyncio.run_coroutine_threadsafe(  # noqa: E731
-            look(target, script), loop
-        ).result()
-        return await _to_thread(self._task.step, snapshot, watch)
+        """See ``ScribeTask.step``; ``look`` is awaited on this event loop. A step that is
+        called off (cancelled) ends at its next look or request, and the task with it: its page
+        may have been sent, and it is not sent again."""
+        self._between_steps()
+        self._now()
+        loop, called_off = asyncio.get_running_loop(), threading.Event()
+
+        def watch(target: str, script: str) -> Optional[str]:
+            looking = asyncio.run_coroutine_threadsafe(look(target, script), loop)
+            while not called_off.is_set():
+                with contextlib.suppress(concurrent.futures.TimeoutError):
+                    return looking.result(0.1)
+                if looking.done():
+                    return looking.result()
+            looking.cancel()
+            raise asyncio.CancelledError
+
+        beginning, begun = threading.Lock(), False
+
+        def step() -> Step:
+            nonlocal begun
+            with beginning:
+                if called_off.is_set():
+                    raise asyncio.CancelledError
+                begun = True
+            try:
+                return self._task._stepped(snapshot, watch if look else None, facts, called_off.is_set)
+            finally:
+                self._stepping = False
+
+        self._stepping = True
+        try:
+            return await _to_thread(step)
+        except asyncio.CancelledError:
+            with beginning:
+                called_off.set()
+                if not begun:
+                    # No thread was free for it, and none will take it up now.
+                    self._stepping = False
+            raise
 
     async def press_refused(self, call: Call, look: AsyncLook) -> Optional[HeldBack]:
         """See ``ScribeTask.press_refused``; ``look`` is awaited."""
+        self._between_steps()
         return self._task._pressed(call, await look(call.arguments["target"], PROBE))
 
-    def browser_errors(self, errors: Sequence[str]) -> None:
-        self._task.browser_errors(errors)
+    def guard(self, browser: AsyncBrowser) -> AsyncContextManager[None]:
+        """See ``ScribeTask.guard``: ``async with task.guard(browser):``."""
+        self._between_steps()
+        guard = getattr(browser, "guard", None)
+        return guard(self._task._native.leaving().may_leave) if guard else _nothing()
+
+    def browser_errors(self, errors: Sequence[str]) -> list[str]:
+        """See ``ScribeTask.browser_errors``."""
+        self._between_steps()
+        return self._task.browser_errors(errors)
 
     async def run(self, browser: AsyncBrowser) -> ScribeResult:
         """Run the task on a browser until it stops: see ``ScribeTask.run``."""
         try:
-            snapshot = await browser.snapshot()
-        except Exception as error:
-            raise BrowserError(UNREADABLE) from error
-        await _to_thread(lambda: self._task.session)
-        tally = _Tally()
+            snapshot: Optional[str] = await browser.snapshot()
+        except Exception:  # noqa: BLE001 - see `quietly`
+            snapshot = None
+        if snapshot is None:
+            raise BrowserError(UNREADABLE)
+        async with self._guarded(browser):
+            return await self._run(_Quiet(browser), snapshot, _Tally())
+
+    @contextlib.asynccontextmanager
+    async def _guarded(self, browser: AsyncBrowser) -> AsyncIterator[None]:
+        async def put_on() -> AsyncContextManager[None]:
+            guard = self.guard(browser)
+            await guard.__aenter__()
+            return guard
+
+        guard = await quietly(put_on, NotGuardedError)
+        try:
+            yield
+        finally:
+            await quietly(lambda: guard.__aexit__(None, None, None))
+
+    async def _run(self, browser: AsyncBrowser, snapshot: str, tally: _Tally) -> ScribeResult:
         while True:
             step = await self.step(snapshot, browser.probe)
             if isinstance(step, Stop):
-                return tally.result(step, self.pages_sent)
+                return tally.result(step, self._task._native)
             tally.held_back.extend(step.held_back)
             errors = []
             for call in step.calls:
@@ -219,29 +338,29 @@ class AsyncScribeTask:
                     tally.calls += 1
                 except BrowserError as error:
                     # The model reads what went wrong and tries again.
-                    errors.append(f"{call.action}: {_first_line(error)}")
-            tally.browser_errors.extend(errors)
-            self.browser_errors(errors)
+                    errors.append(f"{call.action}: {error}")
+            tally.browser_errors.extend(self.browser_errors(errors))
             snapshot = await browser.snapshot()
 
     @property
     def stopped(self) -> Optional[Stop]:
-        return self._task.stopped
+        return self._now()[0]
 
     @property
     def pages_sent(self) -> int:
-        return self._task.pages_sent
+        return self._now()[1]
 
     @property
     def allowed(self) -> tuple[str, ...]:
-        return self._task.allowed
+        return self._now()[2]
 
     @property
     def said(self):
-        return self._task.said
+        return self._now()[3]
 
     def __repr__(self) -> str:
-        return f"Async{self._task!r}"
+        stopped, pages, _, _ = self._now()
+        return f"AsyncScribeTask({stopped.reason if stopped else 'running'}, {pages} pages sent)"
 
 
 class AsyncScribe:
@@ -497,6 +616,7 @@ class AsyncBlindAPI:
         on_set_up: Optional[Callable[[SetupProgress], None]] = None,
         on_session: Optional[Callable[[Session], None]] = None,
         end_session_at_exit: bool = True,
+        progress: Optional[bool] = None,
     ):
         self._client = BlindAPI(
             base_url,
@@ -508,6 +628,7 @@ class AsyncBlindAPI:
             on_set_up=_on_the_loop_of_the_call(on_set_up),
             on_session=_on_the_loop_of_the_call(on_session),
             end_session_at_exit=end_session_at_exit,
+            progress=progress,
         )
         self.base_url = self._client.base_url
         self.device = AsyncDevice(self._client)
@@ -544,11 +665,10 @@ class AsyncBlindAPI:
         keep: bool = True,
     ) -> SignedIn:
         """See ``BlindAPI.sign_in``; ``on_offer`` is called on this event loop."""
+        if on_offer is None:
+            return await _to_thread(self._client.sign_in, name=name, keep=keep)
         offer = await self.begin_sign_in(name=name)
-        if on_offer is not None:
-            on_offer(offer)
-        else:
-            _show_offer(offer)
+        on_offer(offer)
         return await self.finish_sign_in(offer, keep=keep)
 
     async def begin_sign_in(self, *, name: Optional[str] = None) -> SignInOffer:

@@ -11,11 +11,9 @@ use zeroize::Zeroizing;
 
 use crate::error::Error;
 use crate::logs;
-use crate::store::Store;
-use crate::transport::{Request, Response, Transport};
+use crate::store::{Room, Store};
+use crate::transport::{Request, Response, Transport, ANSWER_BYTES};
 
-/// The most an answer may weigh: above any page's reply and the client model.
-const ANSWER_BYTES: u64 = 1 << 30;
 
 /// How long a connection may have been idle and still be used for the next request. Servers
 /// close an idle one without a word, and a request on its way into a closed connection is lost.
@@ -114,7 +112,34 @@ pub struct Folder {
 }
 
 fn told(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
-    move |e| format!("{}: {e}", path.display())
+    move |e| match e.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded | std::io::ErrorKind::FileTooLarge => {
+            format!("there is no space left for {}. What was half written is gone; make some space, and try again", path.display())
+        }
+        _ => format!("{}: {e}", path.display()),
+    }
+}
+
+/// How many more bytes this user can write where `path` is, where the system says.
+fn free_at(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())).ok()?;
+        let mut said = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // Fills in what it is given, all of it or nothing.
+        if unsafe { libc::statvfs(path.as_ptr(), said.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let said = unsafe { said.assume_init() };
+        // (What is free for anybody, and not what the system keeps back for itself.)
+        #[allow(clippy::unnecessary_cast)]
+        return (said.f_bavail as u64).checked_mul(said.f_frsize as u64);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// A file only its owner reads and writes, opened as `options` say.
@@ -176,7 +201,8 @@ impl Store for Folder {
             &beside,
         )
         .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
-        .and_then(|()| fs::rename(&beside, &path));
+        .and_then(|()| fs::rename(&beside, &path))
+        .inspect_err(|_| drop(fs::remove_file(&beside)));
         // The name's change as well, so that a count that was kept is there after the power
         // was cut. (Windows has no such call on a folder.)
         #[cfg(unix)]
@@ -186,15 +212,20 @@ impl Store for Folder {
 
     fn put_new(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
         let path = self.file(name)?;
+        // (Only one that this call made is taken away again.)
         private(OpenOptions::new().write(true).create_new(true), &path)
-            .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+            .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()).inspect_err(|_| drop(fs::remove_file(&path))))
             .map_err(told(&path))
     }
 
     fn append(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
         let path = self.file(name)?;
+        // Whole or not at all here too: what was added in part goes again.
         private(OpenOptions::new().append(true).create(true), &path)
-            .and_then(|mut file| file.write_all(bytes))
+            .and_then(|mut file| {
+                let before = file.metadata()?.len();
+                file.write_all(bytes).inspect_err(|_| drop(file.set_len(before)))
+            })
             .map_err(told(&path))
     }
 
@@ -263,6 +294,10 @@ impl Store for Folder {
         };
         drop(held);
         changed
+    }
+
+    fn room(&self) -> Option<Room> {
+        Some(Room { free: free_at(&self.path)?, place: self.path.display().to_string(), setting: Some("Or set $BLINDAPI_HOME (`--home` for the command, `home=` in Python) to a folder on a disk with more room.".into()) })
     }
 }
 

@@ -58,12 +58,12 @@ fn labels_are_taught_and_texts_sorted_and_only_labels_come_back() {
         drop(script);
         assert_eq!(device.labels("support").unwrap(), Some(names.clone()));
     }
-    // What the device keeps: the key of the class `vectors` and no other class's, its count
+    // What the device keeps: the key of the class `spans` and no other class's, its count
     // (nine pages: a text a page), and the head.
     let kept: Vec<&str> = memory.names();
     assert!(kept.contains(&"head-support.bin") && kept.contains(&bench.key().as_str()), "{kept:?}");
     assert_eq!(kept.iter().filter(|name| name.starts_with("secret-")).count(), 1);
-    assert!(!kept.iter().any(|name| name.contains("actions") || name.contains("spans")), "{kept:?}");
+    assert!(!kept.iter().any(|name| name.contains("actions") || name.contains("vectors")), "{kept:?}");
     assert_eq!(counted(&memory, &bench.count_name(&memory)), Tally { pages: 9, ..Tally::default() });
 
     // Another run of the program: no teaching, the head is the store's.
@@ -301,7 +301,7 @@ fn labels_are_kept_whole_or_not_at_all() {
 }
 
 /// The tripwire and the budget, for this class as for the others. Three replies that do not
-/// open retire the key of `vectors`: nothing is sealed or sent under it again, the set-up
+/// open retire the key of `spans`: nothing is sealed or sent under it again, the set-up
 /// draws another, and the labels the device was taught are still its own. And a request is
 /// counted a text a page before it goes, so a key near its budget sends no request it
 /// cannot count whole.
@@ -370,7 +370,7 @@ fn three_failed_replies_or_the_budget_retire_the_key_and_nothing_more_is_sent() 
     assert_eq!((now.pages, now.retired), (PAGE_BUDGET, Some(Retired::PageBudget)));
 }
 
-/// The class. An encoder's texts go under the key of `vectors` and no other class's, an
+/// The class. An encoder's texts go under the key of `spans` and no other class's, an
 /// encoder's device does no other class's work and no other class's device does an
 /// encoder's, and what a server calls a model's file does not change which it is.
 #[test]
@@ -380,13 +380,11 @@ fn an_encoder_is_served_by_the_key_of_its_class_and_does_no_other_work() {
     let secret = blindapi::crypto::Secret::fresh(chain.n);
     let encoder = fixtures::model_bytes("p64");
     let tagger = support::bench::model_bytes();
-    // Keys: an encoder's only for the class `vectors`, and only from an encoder's file.
-    assert!(EncoderKeys::new(Class::Vectors, &bench.params, &encoder, &secret).is_ok());
-    for class in [Class::Actions, Class::Spans] {
-        let refused = EncoderKeys::new(class, &bench.params, &encoder, &secret).err().expect("keys of another class");
-        assert!(refused.to_string().contains("`vectors`"), "{refused}");
-    }
-    assert!(EncoderKeys::new(Class::Vectors, &bench.params, &tagger, &secret).is_err());
+    // Keys: an encoder's only for the class `spans`, and only from an encoder's file.
+    assert!(EncoderKeys::new(Class::Spans, &bench.params, &encoder, &secret).is_ok());
+    let refused = EncoderKeys::new(Class::Actions, &bench.params, &encoder, &secret).err().expect("keys of another class");
+    assert!(refused.to_string().contains("`spans`"), "{refused}");
+    assert!(EncoderKeys::new(Class::Spans, &bench.params, &tagger, &secret).is_err());
     for class in Class::ALL {
         assert!(Keys::new(class, &bench.params, &encoder, &secret).is_err());
     }
@@ -511,7 +509,7 @@ fn nothing_of_a_vector_reaches_the_caller() {
     // it is, and a head only its labels.
     let chain = blindapi::crypto::Chain::parse(&bench.params).unwrap();
     let secret = blindapi::crypto::Secret::from_bytes(&memory.get(&bench.key()).unwrap().unwrap(), chain.n).unwrap();
-    let keys = EncoderKeys::new(Class::Vectors, &bench.params, &fixtures::model_bytes("p64"), &secret).unwrap();
+    let keys = EncoderKeys::new(Class::Spans, &bench.params, &fixtures::model_bytes("p64"), &secret).unwrap();
     let mut task = VectorTask::new(&keys.model, &[text.as_str()]).unwrap();
     let (sealed, texts) = task.next(&keys, 8).unwrap().unwrap();
     let reply = (bench.fake.answerer.borrow_mut())(&sealed.body);
@@ -641,7 +639,7 @@ fn a_reply_is_opened_at_the_place_the_file_names() {
     for (place, opens) in [(None, true), (Some(1.0), true), (Some(2.0), false), (Some(40.0), false)] {
         let said: Vec<(&str, f64)> = place.map(|place| ("reply_place", place)).into_iter().collect();
         let file = support::model_support::with_constants(&fixtures::model_bytes("p64"), None, &said);
-        let keys = EncoderKeys::new(Class::Vectors, &params, &file, &secret).unwrap();
+        let keys = EncoderKeys::new(Class::Spans, &params, &file, &secret).unwrap();
         assert_eq!(keys.model.reply_place, place.map(|place| place as usize));
         assert_eq!(keys.open(1, &reply)[0].is_some(), opens, "{place:?}");
     }

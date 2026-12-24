@@ -72,12 +72,14 @@ export class Amber extends Model {
    * to it. From then on every new vector is the new encoder's, a search question's too, so
    * embed the whole collection again before you search it. A release whose vectors may not leave the device throws `UnusableError` before a key is made or a session asked for.
    */
-  async embed(text: string, options: { session?: Session } = {}): Promise<Embedding | undefined> {
-    // A text sent before is known here: no session, and so no machine, for it.
-    const [known, before] = options.session ? [false] : await this.looked<[boolean, string?]>((device) => device.known(text));
-    if (known) return embeddingOf(before);
-    const session = options.session ?? (await this.session());
-    return embeddingOf(await this.request((device) => device.embed(session.json(), text)));
+  embed(text: string, options: { session?: Session } = {}): Promise<Embedding | undefined> {
+    return this.during(async () => {
+      // A text sent before is known here: no session, and so no machine, for it.
+      const [known, before] = options.session ? [false] : await this.looked<[boolean, string?]>((device) => device.known(text));
+      if (known) return embeddingOf(before);
+      const session = options.session ?? (await this.session());
+      return embeddingOf(await this.request((device) => device.embed(session.json(), text)));
+    });
   }
 
   /**
@@ -89,8 +91,10 @@ export class Amber extends Model {
    * until this device's key has been changed, and then sends the text again by itself. Any
    * other text throws `UnusableError`.
    */
-  async embedAgainByHand(text: string, options: { session?: Session } = {}): Promise<Embedding | undefined> {
-    const session = options.session ?? (await this.again((device) => device.checkEmbedAgain(text)));
-    return embeddingOf(await this.request((device) => device.embedAgainByHand(session.json(), text)));
+  embedAgainByHand(text: string, options: { session?: Session } = {}): Promise<Embedding | undefined> {
+    return this.during(async () => {
+      const session = options.session ?? (await this.again((device) => device.checkEmbedAgain(text)));
+      return embeddingOf(await this.request((device) => device.embedAgainByHand(session.json(), text)));
+    });
   }
 }

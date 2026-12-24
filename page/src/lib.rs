@@ -16,6 +16,7 @@
 //! `tests/reference.rs` holds steps 1 to 3 to recorded answers.
 
 pub mod actions;
+pub mod banner;
 // The tests' shared support files name this crate as the crates beside it do.
 #[cfg(test)]
 extern crate self as blindapi_page;
@@ -23,11 +24,13 @@ extern crate self as blindapi_page;
 pub mod encoder;
 pub mod facts;
 pub mod head;
+pub mod leaving;
 pub mod model;
 pub mod prompt;
 pub mod py;
 pub mod rules;
 pub mod snapshot;
+mod spotted;
 pub mod vault;
 
 use actions::{Action, BrowserCall};
@@ -58,7 +61,9 @@ pub fn read(
     last: &str,
     cut: bool,
 ) -> Result<Reading, Error> {
-    let whole = snapshot::parse(snapshot_text);
+    // Before anything is made of it.
+    let mut whole = vault.hidden(snapshot::parse(snapshot_text));
+    banner::mark(&mut whole);
     let page = if cut {
         snapshot::form_region(&whole)
     } else {

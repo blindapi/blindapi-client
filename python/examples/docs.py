@@ -18,8 +18,10 @@ from blindapi.playwright import PlaywrightBrowser
 from blindapi.scribe import Act, BrowserError, ScribeResult, ScribeTask, Step
 from blindapi.tacet import Found
 
-# Show what the client is doing as it works. Without this line the library logs nothing.
-logging.basicConfig(level=logging.INFO)
+
+def logs() -> None:
+    # Every stage as a line of the log, in place of what a terminal shows.
+    logging.basicConfig(level=logging.INFO)
 
 
 def fewer_logs() -> None:
@@ -61,8 +63,8 @@ def sign_in_shown(show) -> BlindAPI:
 def set_up() -> BlindAPI:
     # This device keeps its secret key in ~/.blindapi. The key never leaves it.
     client = BlindAPI("https://api.example")
-    # Once per device, and safe to run again: it carries on where it stopped. Each stage
-    # is in the log.
+    # Once per device, and safe to run again: it carries on where it stopped. A
+    # terminal shows how far it is.
     client.device.set_up(models=["scribe"])
     return client
 
@@ -98,22 +100,24 @@ def fill(task: ScribeTask, page: Page) -> ScribeResult:
 
 def loop(task: ScribeTask, page: Page) -> Step:
     browser = PlaywrightBrowser(page)
-    while True:
-        # The page is encrypted here before it is sent, and the reply is opened here.
-        # Each control is looked at in the live page before anything is typed into it.
-        step = task.step(browser.snapshot(), look=browser.probe)
-        if not isinstance(step, Act):
-            break
-        failed = []
-        for call in step.calls:
-            # The button that sends the form is looked at once more, just before it is pressed.
-            if call.look_again and task.press_refused(call, browser.probe):
-                continue
-            try:
-                browser.call(call.tool, call.arguments)
-            except BrowserError as error:
-                failed.append(f"{call.action}: {error}")
-        task.browser_errors(failed)
+    # A form that would take what was typed where it may not go is stopped as it leaves.
+    with task.guard(browser):
+        while True:
+            # The page is encrypted here before it is sent, and the reply is opened here.
+            # Each control is looked at in the live page before anything is typed into it.
+            step = task.step(browser.snapshot(), look=browser.probe)
+            if not isinstance(step, Act):
+                break
+            failed = []
+            for call in step.calls:
+                # The button that sends the form is looked at once more, just before it is pressed.
+                if call.look_again and task.press_refused(call, browser.probe):
+                    continue
+                try:
+                    browser.call(call.tool, call.arguments)
+                except BrowserError as error:
+                    failed.append(f"{call.action}: {error}")
+            task.browser_errors(failed)
     return step
 
 
