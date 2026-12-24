@@ -93,7 +93,16 @@ shasum -a 256 ../built/*.whl ../built/*.tar.gz ../built/*.tgz
 
 `ci/build-release.sh ../built npm` builds the npm package alone. The versions of the compiler and the packaging tools are fixed in the repository, and every date is the commit's, so that the same commit gives the same files.
 
-What we compared for this release is written here once its packages are built from the tag.
+**What we compared.** We built all six files of 0.1.0a5 and 0.1.0-alpha.3 twice from the tag `v0.1.0a5`, in two clones in different folders on one Apple silicon Mac (macOS 26.6.2, Xcode 27.2, Node 24.18.0, npm 11.16.0). The two builds are the same, byte for byte. Nobody has built them on a second machine yet. If yours differ, please tell us, with the versions you used. These are the SHA-256 of our builds:
+
+| File | SHA-256 |
+|---|---|
+| `blindapi-0.1.0a5-…-macosx_11_0_arm64.whl` | `28ed706a31fc0a3992e3b2742a3b07113e70dc17aa6679bcb63df0cb92b34abc` |
+| `blindapi-0.1.0a5-…-macosx_10_12_x86_64.whl` | `78ba4a5cfa91b4bdfacf8d5cdda51dacb00bb5025ecebfb94f31286dd74932d2` |
+| `blindapi-0.1.0a5-…-manylinux_2_17_aarch64.whl` | `389835ee7f413de05296480cf06ea298d64ddb76db73590c258216862772ce6c` |
+| `blindapi-0.1.0a5-…-manylinux_2_17_x86_64.whl` | `f127c0f27d4d2e9ace3540dcbee250c7fc6a1c58fcbae9396da5ec1a4ace4f6b` |
+| `blindapi-0.1.0a5.tar.gz` | `1ac790cd01544c9b9a1669ea6259ab8905356d3633965d8e6c668be7a121262c` |
+| `blindapi-0.1.0-alpha.3.tgz` | `7339aad03ff99f05cd8c6a2773222d8a3f8d019492ea819407ddb56f9dae9a61` |
 
 ## Check it with your coding agent
 
