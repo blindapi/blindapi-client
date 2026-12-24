@@ -103,7 +103,9 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         self.reached(class).await?;
         let step = step_of(chain).unwrap_or(0);
         let mut gone = Ok(());
+        // (A store may call this more than once, each time with what it holds then.)
         let mut further = |kept: Option<&[u8]>| {
+            gone = Ok(());
             let had = kept.and_then(|kept| serde_json::from_slice::<Reached>(kept).ok()).unwrap_or_default();
             if step < had.step {
                 gone = Err(back("this release"));
@@ -119,6 +121,11 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// these any more.
     pub(crate) async fn has_left(&self, class: Class, chain: &Chain) -> Result<bool, Error> {
         Ok(step_of(chain.id()).unwrap_or(0) < self.reached(class).await?.made)
+    }
+
+    /// Whether the class has gone on from the chain of this id to a later one.
+    pub(crate) async fn has_left_id(&self, class: Class, chain: &str) -> Result<bool, Error> {
+        Ok(step_of(chain).unwrap_or(0) < self.reached(class).await?.made)
     }
 
     /// A key on this chain may be used: the class has not gone on to a later one.

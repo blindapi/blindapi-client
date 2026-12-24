@@ -9,7 +9,7 @@ use blindapi::gone::{Sendings, GONE_DAYS, GONE_LIMIT};
 use blindapi::transport::{Method, Request, Response, Transport};
 use blindapi::{Class, Core, Device, Error, Mend, Progress, Retired, Session, Store, Tally, Task};
 use support::bench::{answerer, Bench};
-use support::fake::Fake;
+use support::fake::{Account, Fake};
 use support::shared::{self, Before, Shared};
 use support::{count_name, count_name_in, encoder, form, looked, pages, secret_name, text, vault};
 
@@ -105,9 +105,9 @@ fn a_device_whose_keys_are_gone_makes_and_sends_new_ones_and_says_why_first() {
     for (why, code, words, retired) in [
         (Some("deleted"), "no_bundle", "You deleted the keys the service held for this device.", Retired::KeysDeleted),
         (Some("expired"), "no_bundle", "The service has deleted this device's keys, which it keeps for a limited time.", Retired::KeysExpired),
-        (Some("never_sent"), "no_bundle", "The service has no keys of this device any more.", Retired::KeysGone),
-        (Some("a word of later"), "no_bundle", "The service has no keys of this device any more.", Retired::KeysGone),
-        (None, "bundle_expired", "The service has no keys of this device any more.", Retired::KeysGone),
+        (Some("never_sent"), "no_bundle", "The service holds no keys of this device for this account.", Retired::KeysGone),
+        (Some("a word of later"), "no_bundle", "The service holds no keys of this device for this account.", Retired::KeysGone),
+        (None, "bundle_expired", "The service holds no keys of this device for this account.", Retired::KeysGone),
     ] {
         let used = Used::new();
         let fake = &used.bench.fake;
@@ -594,4 +594,156 @@ fn labels_stay_when_the_keys_are_made_anew() {
     assert_eq!(&device.classify(&session, "support", text, 1).unwrap().unwrap().label, &order[0]);
     let count = Tally::read(store.get(&count_name_in(&store, Class::Spans, &bench.params)).unwrap().as_deref());
     assert_eq!((count.pages, count.keys_before), (1, 1), "one text went, and no teaching");
+}
+
+/// Whoever signs this device in to another account goes on there: its first request finds no keys,
+/// and the device makes and sends new ones, of a new secret key. The key of the account it left is
+/// used for nothing more.
+#[test]
+fn a_device_that_changes_its_account_sends_keys_to_the_new_one() {
+    let used = Used::new();
+    let fake = &used.bench.fake;
+    let mut device = used.program();
+    let session = device.session(|_| {}).unwrap();
+    used.page(&mut device, &session);
+    device.end(&session).unwrap();
+    let (first, first_count) = (used.key(), count_name(&used.store, &used.bench.params));
+
+    fake.change_account(Account::default());
+    let mut device = used.program();
+    let mark = fake.log().len();
+    let (session, said) = used.session(&mut device, NOW).unwrap();
+    assert!(used.sent(mark).0 == 1 && used.key() != first, "{said:?}");
+    // (The words are true here as well: the service never had any for this one.)
+    assert!(said.iter().any(|progress| matches!(progress, Progress::KeyRetired(why) if why.starts_with("The service holds no keys of this device for this account."))), "{said:?}");
+    assert_eq!(said.last(), Some(&Progress::Ready));
+    used.page(&mut device, &session);
+    let left = Tally::read(used.store.get(&first_count).unwrap().as_deref());
+    assert_eq!((left.pages, left.retired), (1, Some(Retired::KeysGone)));
+    assert_eq!((used.count().pages, used.count().retired), (1, None));
+}
+
+/// Back in an account that holds keys of this device's from before, or another device's: the device
+/// sees before the session that they are not its own, and sends its keys first. No page is sealed for
+/// keys that would not open it, and so no reply is lost. (Each reply was dropped, three of them, before
+/// the device made new keys.)
+#[test]
+fn a_device_back_in_an_account_with_other_keys_sends_its_own_before_a_page() {
+    for (how, older) in [("back in the first account", false), ("another device's keys", false), ("back in the first account", true), ("another device's keys", true)] {
+        let used = Used::new();
+        let fake = &used.bench.fake;
+        // A server from before sessions said which bundle they are with: the device asks.
+        fake.state.borrow_mut().knobs.sessions_name_no_bundle = older;
+        match how {
+            "back in the first account" => {
+                let first = fake.change_account(Account::default());
+                used.session(&mut used.program(), NOW).unwrap();
+                fake.change_account(first);
+            }
+            _ => fake.replace_bundle(),
+        }
+        let mut device = used.program();
+        let mark = fake.log().len();
+        let (session, said) = used.session(&mut device, NOW + 60).unwrap();
+        assert_eq!(used.sent(mark).0, 1, "{how}: keys first, once: {said:?}");
+        assert!(said.iter().any(|progress| matches!(progress, Progress::KeyRetired(_))), "{how}: {said:?}");
+        used.page(&mut device, &session);
+        assert_eq!((used.count().pages, used.count().failed, used.count().retired), (1, 0, None), "{how}");
+        // And the next session sends nothing, and asks for no bundle where its answer names one.
+        let mark = fake.log().len();
+        assert!(used.session(&mut used.program(), NOW + 120).unwrap().1.is_empty());
+        assert_eq!(used.sent(mark), (0, 0), "{how}");
+        let asked = fake.since(mark).iter().filter(|call| call.contains("bundles/current")).count();
+        assert_eq!(asked, older as usize, "{how} {older}");
+        // The session was asked for with this device's bundle named.
+        assert!(fake.state.borrow().knobs.named.as_deref() == fake.current_id().as_deref(), "{how}");
+    }
+}
+
+/// Whatever session a page goes to, it is looked at before anything is counted or sealed: one the caller
+/// holds from elsewhere (another folder's, found as the account's open one), one whose later answers name
+/// other keys than its first, and one of a service that says nothing and whose account then holds none.
+/// None of them gets a page, and no count moves.
+#[test]
+fn a_page_goes_to_no_session_with_other_keys_however_the_caller_came_by_it() {
+    for how in ["the account's open session, with another device's keys", "keys that change while it starts", "a service that says nothing, and no keys"] {
+        let used = Used::new();
+        let fake = &used.bench.fake;
+        let mut device = used.program();
+        let session = match how {
+            "the account's open session, with another device's keys" => {
+                let session = device.session(|_| {}).unwrap();
+                fake.replace_bundle();
+                // (Asked for as it is now: the service names the other keys.)
+                let mut held = device.current_session().unwrap().unwrap();
+                held.id = session.id.clone();
+                held
+            }
+            "keys that change while it starts" => {
+                *fake.state.borrow().rewrite.borrow_mut() = Some(Box::new(|body: &mut serde_json::Value| {
+                    if body.get("bundle").is_some() && body["revision"].as_u64() > Some(1) {
+                        body["bundle"] = serde_json::json!("another device's");
+                    }
+                }));
+                device.session(|_| {}).unwrap()
+            }
+            _ => {
+                fake.state.borrow_mut().knobs.sessions_name_no_bundle = true;
+                let session = device.session(|_| {}).unwrap();
+                fake.forget_current();
+                session
+            }
+        };
+        let (count, mark) = (used.count(), fake.log().len());
+        let all = pages();
+        let page = form(&all, "signin-5")[0];
+        let mut task = Task::new(text(page, "task"), vault(page)).whole_page();
+        let refused = device.step(&session, &mut task, text(page, "snapshot"), &mut looked(page));
+        assert!(matches!(&refused, Err(Error::Refused(refusal)) if refusal.is(blindapi::gone::NOT_OURS)), "{how}: {refused:?}");
+        assert!(!fake.since(mark).iter().any(|call| call.contains("pages")), "{how}: no page is registered");
+        assert_eq!(used.count(), count, "{how}: no count moves");
+    }
+}
+
+/// A session refused because it is with other keys is ended where the request made it, and nobody else
+/// knows of it; one that was open already may be another program's, and is left.
+#[test]
+fn a_session_refused_for_its_keys_is_ended_only_where_it_was_made_for_it() {
+    for open_already in [false, true] {
+        let used = Used::new();
+        let fake = &used.bench.fake;
+        if open_already {
+            used.program().open_session().unwrap();
+        }
+        fake.replace_bundle();
+        let mark = fake.log().len();
+        let refused = used.program().open_session();
+        assert!(matches!(&refused, Err(Error::Refused(refusal)) if refusal.is(blindapi::gone::NOT_OURS)), "{refused:?}");
+        let ended = fake.since(mark).iter().any(|call| call.contains("end"));
+        assert_eq!(ended, !open_already, "open already: {open_already}: {:?}", fake.since(mark));
+    }
+}
+
+/// A task that is over asks the service nothing: not even which keys the account holds, where its
+/// session doesn't say. (Each further ask of a task whose reply was dropped sent that lookup.)
+#[test]
+fn a_task_that_is_over_asks_the_service_nothing() {
+    let used = Used::new();
+    let fake = &used.bench.fake;
+    fake.state.borrow_mut().knobs.sessions_name_no_bundle = true;
+    let mut device = used.program();
+    let session = device.session(|_| {}).unwrap();
+    let all = pages();
+    let page = form(&all, "signin-5")[0];
+    used.bench.expect(page);
+    *fake.answerer.borrow_mut() = answerer(&used.bench.params, &used.key(), used.bench.script.clone());
+    used.bench.script.borrow_mut().garble = Some(2);
+    let mut task = Task::new(text(page, "task"), vault(page)).whole_page();
+    device.step(&session, &mut task, text(page, "snapshot"), &mut looked(page)).unwrap();
+    assert!(task.stopped().is_some());
+    let mark = fake.log().len();
+    for _ in 0..3 {
+        assert!(matches!(device.step(&session, &mut task, text(page, "snapshot"), &mut looked(page)), Ok(blindapi::Step::Stop(_))));
+    }
+    assert_eq!(fake.since(mark), Vec::<String>::new());
 }

@@ -3,7 +3,7 @@
 //! become. The pages are rebuilt from the wording of the
 //! controls concerned; the vault is the made-up test identity.
 
-use blindapi_page::actions::{parse_line, Action};
+use blindapi_page::actions::{parse_line, Action, BrowserCall};
 use blindapi_page::facts::{DomFacts, Facts};
 use blindapi_page::rules::{judge_step, scheme_and_host, Case, Filled, Group, Refusal, Scope};
 use blindapi_page::snapshot::{self, Page};
@@ -1369,4 +1369,32 @@ fn what_the_rules_do_not_catch() {
     // A box whose wording is none of the listed ones is ticked.
     let step = sign_up(&[("checkbox", "I want to hear from the community team")]);
     assert_eq!(step.one("check e1"), Ok(()));
+}
+
+/// A date goes into a browser's own date field in the one form that field takes, whatever form the
+/// vault gives it in: `04/23/1991` leaves a `type=date` field empty. Into a field of text it goes as
+/// it is. (Which forms are read, and which are left for the field to refuse, is `dates`' test.)
+#[test]
+fn a_date_goes_into_a_date_field_in_its_own_form() {
+    let mut step = sign_up(&[
+        ("textbox", "Date of birth"),
+        ("textbox", "Date of birth"),
+        ("textbox", "Date of birth"),
+    ]);
+    change(&mut step.facts, "e1", |f| f.kind = "date".into());
+    change(&mut step.facts, "e3", |f| f.kind = "date".into());
+    let calls = |step: &Step, lines: &[&str]| {
+        let actions: Vec<Action> = lines.iter().map(|l| parse_line(l).unwrap()).collect();
+        let case = Case { page: &step.page, facts: &step.facts, scope: &step.scope, vault: &step.vault, need_facts: true, before: None };
+        let outcome = blindapi_page::carry_out(&case, &actions);
+        assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
+        outcome.calls.iter().map(|(_, call)| match call {
+            BrowserCall::Type { text, .. } => text.clone(),
+            other => panic!("{other:?}"),
+        }).collect::<Vec<_>>()
+    };
+    assert_eq!(calls(&step, &["fill e1 $dob.us", "fill e2 $dob.us", "fill e3 $dob"]), ["1991-04-23", "04/23/1991", "1991-04-23"]);
+    // A day that could be a month: the vault's own form says which is which.
+    step.vault = Vault::new(vec![("dob".into(), "1991-04-05".into())]).unwrap();
+    assert_eq!(calls(&step, &["fill e1 $dob.us"]), ["1991-04-05"]);
 }

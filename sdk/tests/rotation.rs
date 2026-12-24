@@ -354,11 +354,12 @@ fn a_server_that_knows_no_standing_by_is_asked_to_complete_only_at_the_switch() 
     assert_eq!(two.page(&mut device, &session, false).unwrap(), None);
 }
 
-/// A server that says it made the switch and did not: what comes back under the new key does
-/// not open, is counted against the new key and no other, and that key is renewed in turn.
-/// Forced renewals are counted and not limited.
+/// A server that says it made the switch and did not: the session it opens is with the old key's
+/// bundle, which the device sees before a page is sealed ([`blindapi::gone`]), and that key is renewed
+/// in turn, by the service's word that it is none of the device's. (Before the check, three replies
+/// under the new key were dropped first.)
 #[test]
-fn a_server_that_lies_about_the_switch_is_found_out_by_the_new_keys_own_count() {
+fn a_server_that_lies_about_the_switch_is_found_out_before_a_page() {
     let two = Two::new();
     let fake = &two.bench.fake;
     let old = two.key();
@@ -370,21 +371,17 @@ fn a_server_that_lies_about_the_switch_is_found_out_by_the_new_keys_own_count() 
     let second = two.key();
     assert_ne!(second, old);
     let mut device = two.program();
-    let session = device.session(|_| {}).unwrap();
-    for failed in 1..=FAILED_REPLIES {
-        two.bench.expect(form(&pages(), "signin-5")[0]);
-        // (The answerer cannot check the rows of a page it cannot open.)
-        let all = pages();
-        let page = form(&all, "signin-5")[0];
-        two.bench.script.borrow_mut().rows = None;
-        let mut task = Task::new(text(page, "task"), vault(page)).whole_page();
-        device.step(&session, &mut task, text(page, "snapshot"), &mut looked(page)).unwrap();
-        assert_eq!(task.stopped(), Some(&Stop::Dropped));
-        assert_eq!((two.count().failed, two.count().keys_before), (failed, 1));
-    }
-    // An honest server again: the next request is on a third key.
+    let mark = fake.log().len();
+    let refused = device.session(|_| {});
+    assert!(matches!(&refused, Err(Error::Refused(refusal)) if refusal.is(blindapi::gone::NOT_OURS)), "{refused:?}");
+    assert!(!fake.since(mark).iter().any(|call| call.contains("pages")), "no page is sealed");
+    assert_eq!((two.count().pages, two.count().failed), (0, 0));
+    // An honest server again: the mend renews the key, and the next request is on a third key.
     fake.state.borrow_mut().knobs.promote_lies = false;
     two.answerer_follows_the_bundle();
+    assert_eq!(device.mend(blindapi::gone::NOT_OURS), Ok(blindapi::Mend::SendKeys));
+    device.set_up_by_itself(|_| {}).unwrap();
+    let session = device.session(|_| {}).unwrap();
     assert_eq!(two.page(&mut device, &session, false).unwrap(), None);
     assert!(two.key() != second && two.key() != old);
     two.at_rest(2);
@@ -757,4 +754,166 @@ fn where_there_is_nothing_to_stand_by_the_next_bundle_is_registered_as_a_first_o
     let mut device = two.program();
     let session = device.session(|_| {}).unwrap();
     assert_eq!(two.page(&mut device, &session, false), Ok(None));
+}
+
+/// The session a page goes to is with the bundle of the key in use, and nothing else stands in for
+/// that: not a session whose later answers name other keys, not a session where the device's note of
+/// its own bundle is gone, not the bundle a renewal asked for and the service never put in place.
+/// None of them gets a page, and no count moves. (Each was a counted page.)
+#[test]
+fn only_a_session_with_the_bundle_of_the_key_in_use_gets_a_page() {
+    for how in ["a later answer names other keys", "the note of its own bundle is gone", "a switch asked for and not made"] {
+        let two = Two::new();
+        let fake = &two.bench.fake;
+        let mut device = two.program();
+        let mut session = device.session(|_| {}).unwrap();
+        match how {
+            "a later answer names other keys" => {
+                two.page(&mut device, &session, false).unwrap();
+                two.set_count(Tally { pages: renew_from(Class::Actions), ..Tally::default() });
+                assert_eq!(renew(&mut two.program(), true, |_| {}).0, Ok(Renewed::Done));
+                // The session that takes the old one's place: its first answer names the new keys, its later ones others.
+                *fake.state.borrow().rewrite.borrow_mut() = Some(Box::new(|body: &mut serde_json::Value| {
+                    if body.get("bundle").is_some() && body["revision"].as_u64() > Some(1) {
+                        body["bundle"] = serde_json::json!("another device's");
+                    }
+                }));
+            }
+            "the note of its own bundle is gone" => {
+                session.bundle = Some("another device's".into());
+                two.store.clone().remove(&support::kept(store::UPLOAD)).unwrap();
+            }
+            _ => {
+                two.set_count(Tally { pages: renew_from(Class::Actions), ..Tally::default() });
+                fake.state.borrow_mut().knobs.lose_promote = true;
+                assert!(renew(&mut two.program(), true, |_| {}).0.is_err());
+                let note = two.note().unwrap();
+                assert_eq!(note["asked"], true);
+                session.bundle = Some(note["upload"]["bundle"].as_str().unwrap().to_string());
+                assert_ne!(session.bundle, fake.current_id());
+            }
+        }
+        let (count, mark) = (two.count(), fake.log().len());
+        let refused = two.page(&mut device, &session, false);
+        assert!(matches!(&refused, Err(Error::Refused(refusal)) if refusal.is(blindapi::gone::NOT_OURS)), "{how}: {refused:?}");
+        assert!(!has_a_page(&fake.since(mark)), "{how}: no page");
+        assert_eq!((two.count().pages, two.count().failed), (count.pages, count.failed), "{how}: no count moves");
+    }
+}
+
+/// A session the request made, where the lookup of which keys the account holds then fails or gives what
+/// can't be read, is ended before the error is told: nobody else knows of it. One that was open already
+/// is left.
+#[test]
+fn a_session_made_for_a_request_that_then_fails_is_ended() {
+    for open_already in [false, true] {
+        let two = Two::new();
+        let fake = &two.bench.fake;
+        let device = two.program();
+        if open_already {
+            device.open_session().unwrap();
+        }
+        fake.state.borrow_mut().knobs.sessions_name_no_bundle = true;
+        *fake.state.borrow().rewrite.borrow_mut() = Some(Box::new(|body: &mut serde_json::Value| {
+            if body.get("part_size").is_some() {
+                body["id"] = serde_json::Value::Null;
+            }
+        }));
+        assert!(device.open_session().is_err());
+        *fake.state.borrow().rewrite.borrow_mut() = None;
+        assert_eq!(device.current_session().unwrap().is_some(), open_already, "open already: {open_already}");
+    }
+}
+
+/// A secret key made anew where the folder kept a note of the bundle the lost one sent, in this
+/// version's form or in an earlier one's, which names no key: the new key sends a bundle of its own, and
+/// its pages go to a session with that one. (The set-up took the old bundle for the new key's, and a page
+/// went to it, counted.)
+#[test]
+fn a_key_made_anew_sends_its_own_bundle_whatever_the_folder_noted() {
+    for earlier in [false, true] {
+        let two = Two::new();
+        let mut store = two.store.clone();
+        let (old_key, old_bundle) = (two.key(), two.noted());
+        let name = support::kept(store::UPLOAD);
+        if earlier {
+            let mut note: serde_json::Value = serde_json::from_slice(&store.get(&name).unwrap().unwrap()).unwrap();
+            assert!(note.as_object_mut().unwrap().remove("key").is_some());
+            store.put(&name, &serde_json::to_vec(&note).unwrap()).unwrap();
+        }
+        store.remove(&secret_name(&two.bench.params)).unwrap();
+        let mut device = two.program();
+        device.set_up(|_| {}).unwrap();
+        assert!(two.key() != old_key, "earlier: {earlier}");
+        assert!(two.noted() != old_bundle && Some(two.noted()) == two.bench.fake.current_id(), "earlier: {earlier}: a bundle of its own");
+        let session = device.session(|_| {}).unwrap();
+        assert_eq!(session.bundle.as_deref(), Some(two.noted().as_str()));
+        assert_eq!(two.page(&mut device, &session, false).unwrap(), None, "earlier: {earlier}");
+    }
+}
+
+/// A session the request made, where the wait for it then fails (the lookup of which keys the account
+/// holds, or a later answer of the session's own), is ended before the error is told. One that was
+/// open already is left.
+#[test]
+fn a_session_made_for_a_request_is_ended_whatever_fails_while_it_is_waited_for() {
+    struct Trouble<'a>(&'a Fake, &'static str);
+    impl blindapi::transport::Transport for Trouble<'_> {
+        fn send(&self, request: blindapi::transport::Request) -> Result<blindapi::transport::Response, String> {
+            let failed = blindapi::transport::Response { status: 500, headers: Vec::new(), body: b"{}".to_vec() };
+            match self.1 {
+                "the lookup answers 500" if request.url.contains("bundles/current/") => return Ok(failed),
+                "the lookup gets no answer" if request.url.contains("bundles/current/") => return Err("no answer".into()),
+                "a later answer is 500" if request.url.contains("/sessions/") && request.url.contains("?wait=") => return Ok(failed),
+                _ => {}
+            }
+            self.0.send(request)
+        }
+    }
+    for how in ["the lookup answers 500", "the lookup gets no answer", "a later answer is 500"] {
+        for open_already in [false, true] {
+            let two = Two::new();
+            let fake = &two.bench.fake;
+            if open_already {
+                two.program().open_session().unwrap();
+            }
+            fake.state.borrow_mut().knobs.sessions_name_no_bundle = how != "a later answer is 500";
+            let mut device = Device::new(fake::BASE, Trouble(fake, how), two.store.clone()).unwrap();
+            device.sign(blindapi::Token::new(fake::TOKEN));
+            assert!(device.session(|_| {}).is_err(), "{how}");
+            assert_eq!(two.program().current_session().unwrap().is_some(), open_already, "{how}, open already: {open_already}");
+        }
+    }
+}
+
+/// A folder of an earlier version, whose note of its bundle names no key: nothing says that bundle is the
+/// key's, so no session is asked for and no page sent until the device has sent its keys, by itself, as
+/// where the account holds another device's. Then it goes on as before.
+#[test]
+fn a_folder_of_an_earlier_version_sends_its_keys_once_before_a_page() {
+    let two = Two::new();
+    let fake = &two.bench.fake;
+    let name = support::kept(store::UPLOAD);
+    let mut store = two.store.clone();
+    let mut note: serde_json::Value = serde_json::from_slice(&store.get(&name).unwrap().unwrap()).unwrap();
+    assert!(note.as_object_mut().unwrap().remove("key").is_some());
+    store.put(&name, &serde_json::to_vec(&note).unwrap()).unwrap();
+    let mut device = two.program();
+    let mark = fake.log().len();
+    let refused = device.session(|_| {});
+    assert!(matches!(&refused, Err(Error::Refused(refusal)) if refusal.is(blindapi::gone::NOT_OURS)), "{refused:?}");
+    assert!(!fake.since(mark).iter().any(|call| call.contains("sessions")), "no session is asked for");
+    assert_eq!(device.mend(blindapi::gone::NOT_OURS), Ok(blindapi::Mend::SendKeys));
+    let mut said = Vec::new();
+    device.set_up_by_itself(|progress| said.push(progress)).unwrap();
+    assert!(said.iter().any(|progress| matches!(progress, blindapi::Progress::KeyRetired(why) if why.contains("earlier version"))), "{said:?}");
+    let session = device.session(|_| {}).unwrap();
+    assert_eq!(two.page(&mut device, &session, false).unwrap(), None);
+    // None of the times the device sends keys by itself for the service's word.
+    let noted: blindapi::gone::Sendings = serde_json::from_slice(&two.store.get(&support::kept("sent-again.json")).unwrap().unwrap_or_else(|| b"{}".to_vec())).unwrap_or_default();
+    assert!(noted.times.is_empty(), "{noted:?}");
+    // And nothing again.
+    let mark = fake.log().len();
+    two.program().session(|_| {}).unwrap();
+    assert!(!fake.since(mark).iter().any(|call| call.contains("/complete/")));
 }

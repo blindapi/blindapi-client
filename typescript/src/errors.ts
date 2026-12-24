@@ -16,6 +16,14 @@ export class NotSignedInError extends BlindAPIError {
   override name = 'NotSignedInError';
 }
 
+/** The service does not take the API key the client was given: it was revoked, its time is
+ * up, or it is no key of the service's. The message says which, and where a new one is made;
+ * signing in again does not help. It is a `NotSignedInError`: whoever handles that handles
+ * this. */
+export class ApiKeyError extends NotSignedInError {
+  override name = 'ApiKeyError';
+}
+
 /** The service has no such thing for this account. */
 export class NotFoundError extends BlindAPIError {
   override name = 'NotFoundError';
@@ -85,6 +93,7 @@ export class UnusableError extends BlindAPIError {
 const KINDS: Record<string, new (message: string) => BlindAPIError> = {
   unreachable: UnreachableError,
   not_signed_in: NotSignedInError,
+  api_key: ApiKeyError,
   not_found: NotFoundError,
   protocol: ProtocolError,
   server: ServerError,

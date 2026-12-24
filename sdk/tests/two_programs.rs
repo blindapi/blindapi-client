@@ -734,8 +734,9 @@ fn a_renewal_gives_way_to_a_key_that_is_neither_the_old_one_nor_the_next() {
 }
 
 /// The key in the folder replaced by a set-up of an earlier version of the library, which
-/// marks no single key's count: a program that still holds the old key ready takes the one
-/// that is there, and seals nothing under the other.
+/// marks no single key's count and notes no key with its bundle: a program that still holds the old
+/// key ready takes the one that is there, and seals nothing under either, since nothing says which
+/// bundle the new one's is. (The next request's mend sends its keys.)
 #[test]
 fn a_key_replaced_by_an_earlier_version_is_noticed_by_a_program_that_runs() {
     let bench = Bench::new();
@@ -753,7 +754,8 @@ fn a_key_replaced_by_an_earlier_version_is_noticed_by_a_program_that_runs() {
     other[0] = if other[0] == 0 { 1 } else { 0 };
     shared.clone().put(&secret_name(&bench.params), &other).unwrap();
     shared.clone().put(&earlier_count_name(&bench.params), br#"{"pages":0,"failed":0,"retired":null,"keys_before":1}"#).unwrap();
-    assert_eq!(a_page(&bench, &mut device, &session, false), Ok(None));
+    let refused = a_page(&bench, &mut device, &session, false);
+    assert!(matches!(&refused, Err(Error::Refused(refusal)) if refusal.is(blindapi::gone::NOT_OURS)), "{refused:?}");
     assert_eq!(count_of(&shared, &bench.params, &old).1.pages, 1, "nothing more under the key that is gone");
-    assert_eq!(count_of(&shared, &bench.params, &other).1, Tally { pages: 1, keys_before: 1, ..Tally::default() });
+    assert_eq!(count_of(&shared, &bench.params, &other).1, Tally { pages: 0, keys_before: 1, ..Tally::default() });
 }

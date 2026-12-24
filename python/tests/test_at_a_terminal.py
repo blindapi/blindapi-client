@@ -24,7 +24,7 @@ if sys.argv[1] == "logged":
     logging.basicConfig(level=logging.INFO)
 display = Display({"off": False, "asked": True}.get(sys.argv[1]))
 native = _native.Device("http://127.0.0.1:9", tempfile.mkdtemp(), "tacet", service, False, display.native)
-native.sign("made-up")
+native.sign("a-made-up-token-for-this-test")
 print(Tacet(native, display=display).session().state)
 """
 

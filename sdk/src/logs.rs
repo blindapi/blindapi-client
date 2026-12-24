@@ -71,10 +71,13 @@ pub(crate) fn which(whole: &str, one: &str, before: usize, to: usize, of: usize)
 /// ([`SetUpLines`], which also keeps an upload to a line every tenth of the way). For the
 /// rest of the keys (`rest`), only its first line and [`Progress::Whole`] are at INFO, the
 /// rest of its lines at DEBUG.
-pub(crate) fn said(mut tell: impl FnMut(Progress), rest: bool, shown: Option<Shown>) -> impl FnMut(Progress) {
+pub(crate) fn said(mut tell: impl FnMut(Progress), rest: bool, shown: Option<Shown>, quiet: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> impl FnMut(Progress) {
     let mut lines = SetUpLines::new();
     move |progress: Progress| {
-        if let Some(line) = lines.line(&progress) {
+        let quiet = quiet.as_ref().is_some_and(|quiet| quiet.load(std::sync::atomic::Ordering::Relaxed));
+        // (What a display shows as its note is not said over it a second time.)
+        let noted = shown.is_some() && matches!(progress, Progress::Replaces(_) | Progress::KeyRetired(_));
+        if let Some(line) = lines.line(&progress).filter(|_| !quiet && !noted) {
             let level = match &progress {
                 Progress::Replaces(_) | Progress::AtOnce(_) | Progress::KeyRetired(_) => log::Level::Warn,
                 Progress::Rest { sent: 0, .. } | Progress::Whole => log::Level::Info,

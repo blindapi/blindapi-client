@@ -39,7 +39,7 @@ async function serving(t: TestContext, way: (connection: net.Socket, request: nu
   const say = (line: string) => void lines.push(line);
   const client = new BlindAPI({
     baseUrl: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`,
-    token: 'made-up',
+    token: 'a-test-token-c41f9e0b72',
     store: new MemoryStore(),
     logger: { debug: say, info: say, warn: say, error: say },
     logLevel: 'debug',
@@ -77,7 +77,7 @@ test('a connection closed under a request is not noticed, and a body cut short i
 
 test('a program that ends with the service out of reach says so in one line, where it logs', () => {
   const source = `import { BlindAPI } from 'blindapi';
-const client = new BlindAPI({ baseUrl: 'http://127.0.0.1:9', token: 'made-up', logger: { ...console, warn: console.log } });
+const client = new BlindAPI({ baseUrl: 'http://127.0.0.1:9', token: 'a-test-token-c41f9e0b72', logger: { ...console, warn: console.log } });
 client.sessions.opened = { id: 'made-up' };
 `;
   const said = runProgram(source, { BLINDAPI_HOME: scratch('nothing-listens') }).trimEnd().split('\n');

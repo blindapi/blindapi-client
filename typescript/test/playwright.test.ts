@@ -58,7 +58,7 @@ test('a closed page is noticed before anything is asked of the service', async (
     asked.push(String(input));
     throw new TypeError('nothing is to be asked');
   };
-  const client = new BlindAPI({ baseUrl: 'http://127.0.0.1:9', token: 'made-up', store: new MemoryStore(), fetch: service });
+  const client = new BlindAPI({ baseUrl: 'http://127.0.0.1:9', token: 'a-test-token-c41f9e0b72', store: new MemoryStore(), fetch: service });
   const chrome = await chromium.launch();
   try {
     const page = await chrome.newPage();

@@ -23,7 +23,7 @@ async function used() {
   const service = new FakeService(PARAMS, undefined, FORMS);
   const store = new MemoryStore();
   const told: SetupProgress[] = [];
-  const client = () => new BlindAPI({ baseUrl: service.base, token: 'made-up', store, fetch: service.fetch, onSetUp: (progress) => void told.push(progress) });
+  const client = () => new BlindAPI({ baseUrl: service.base, token: 'a-test-token-c41f9e0b72', store, fetch: service.fetch, onSetUp: (progress) => void told.push(progress) });
   await client().device.setUp({ models: ['scribe'] });
   const key = async () => Buffer.from((await store.get(store.names().find((name) => name.startsWith('secret-'))!))!).toString('base64');
   return { service, store, client, told, key };

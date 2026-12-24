@@ -552,7 +552,7 @@ def test_the_package_exports_what_it_means_to_and_no_more():
     from blindapi import _native
 
     assert sorted(blindapi.__all__) == [
-        "AsyncBlindAPI", "BlindAPI", "BlindAPIError", "CapacityError", "KeyRetiredError", "KeysHeld", "NotFoundError",
+        "ApiKeyError", "AsyncBlindAPI", "BlindAPI", "BlindAPIError", "CapacityError", "KeyRetiredError", "KeysHeld", "NotFoundError",
         "NotSetUpError", "NotSignedInError", "ProtocolError", "RefusedError", "ReleaseError", "ServerError",
         "Session", "SetupProgress", "SignInOffer", "SignedIn", "StoreError", "UnreachableError", "UnusableError",
         "Usage", "Vault",
@@ -566,9 +566,9 @@ def test_the_package_exports_what_it_means_to_and_no_more():
     modules.remove("__main__")
     # The extension module: the device, a session, a task, the errors, and a few plain things.
     assert sorted(name for name in dir(_native) if not name.startswith("_")) == [
-        "BlindAPIError", "COMMIT", "CapacityError", "Device", "Display", "KeyRetiredError", "Leaving", "NotFoundError", "NotSetUpError", "NotSignedInError",
+        "API_KEY_PREFIX", "ApiKeyError", "BlindAPIError", "COMMIT", "CapacityError", "Device", "Display", "KeyRetiredError", "Leaving", "NotFoundError", "NotSetUpError", "NotSignedInError",
         "ProtocolError", "RefusedError", "ReleaseError", "ServerError", "Session", "SignInOffer", "StoreError",
-        "TEST_ONLY", "Task", "UnreachableError", "UnusableError", "check_vault", "kept_account", "probe", "program", "still_sending", "trouble", "write",
+        "TEST_ONLY", "Task", "UnreachableError", "UnusableError", "check_vault", "kept_account", "keys_cut_short", "probe", "program", "still_sending", "trouble", "well_formed_api_key", "write",
     ]  # fmt: skip
     assert sorted(name for name in dir(_native.Device) if not name.startswith("_")) == [
         "begin_sign_in", "check_classify_again", "check_embed_again", "check_teach", "check_text_again", "classify",

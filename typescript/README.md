@@ -34,6 +34,25 @@ console.log('signed in as', signed.account);
 
 In Node the address and the code are written on standard error, whether or not the client has a logger, and are never in the log. A program with its own way of showing them, and every page in a browser, passes `onOffer`, which is given `offer.addressWithCode` (or `offer.address`) and `offer.code`. The sign-in is kept in the client's store (`~/.blindapi` in Node), so the next `new BlindAPI()` finds this device signed in; `await client.isSignedIn()` says whether it is, and `client.signOut()` ends it.
 
+### A program that runs by itself
+
+A server, a scheduled job or CI signs with an API key that you make in the app at https://app.blindapi.ai, in place of a sign-in. Set `BLINDAPI_API_KEY` in its environment, or pass the key:
+
+```ts
+// A key made in the app signs a program's calls. Keep it out of the code, like a password.
+const client = new BlindAPI({ baseUrl: 'https://api.example', apiKey: process.env.BLINDAPI_API_KEY });
+```
+
+What the program passes comes first, then `BLINDAPI_API_KEY`, then `BLINDAPI_TOKEN`; passing both `apiKey` and `token` is an error. The key is never logged or shown. A key the service no longer takes throws `ApiKeyError`, which says whether it was revoked, has run out or isn't known, and where to make a new one. `client.signOut()` doesn't end a key, since other programs may use it: revoke it in the app. A page in a browser takes no API key, since anybody who opens the page could read it; it signs in.
+
+The device's secret key lives in its folder, `BLINDAPI_HOME`. On a machine that starts anew each time, such as a container, give that folder a volume that stays. Otherwise every start makes and sends all of the device's keys again, which takes minutes, and the log warns of it. With Docker, for example:
+
+```sh
+docker run -e BLINDAPI_API_KEY -e BLINDAPI_HOME=/data/blindapi -v blindapi:/data/blindapi your-image
+```
+
+For now one API key serves one machine: two machines with folders of their own take each other's keys away.
+
 ## Your first request
 
 ```ts
@@ -73,7 +92,7 @@ const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console, l
 
 Every line begins with the name of its kind (`blindapi.setup`, `blindapi.session`, `blindapi.request`, `blindapi.http`). A program's clients share one logger: the one given last. No level logs your keys, your token, the text you send or anything that comes back.
 
-**End your session when you are done.** A request opens a session, and an open session keeps a machine running for you until it has been idle for some minutes. `await client.close()` ends the one your client opened, and `client.sessions.end()` ends the account's. If a Node program has nothing left to do while this device's keys are still being sent, its session ends first and the program stays until they are there; Ctrl-C ends it at once, and the next run carries on where it stopped. A program that is ended with `process.exit()`, as Node's own prompt is by `.exit`, can't wait: at a terminal, or in the log, a line then says that the keys weren't all there yet, and the next run carries on.
+**End your session when you are done.** A request opens a session, and an open session keeps a machine running for you until it has been idle for some minutes. `await client.close()` ends the one your client opened, and `client.sessions.end()` ends the account's. If a Node program has nothing left to do while this device's keys are still being sent, its session ends first. With `progress: true` the program stays until they are there and shows how far they are, and Ctrl-C ends that wait at once; without it, the program doesn't wait, unless it waits for them itself (`await client.device.rest`, `setUp({ rest: 'wait' })` or `sendRest()`). Either way what has arrived stays, and the next run carries on where it stopped. A program that is ended with `process.exit()`, as Node's own prompt is by `.exit`, can't wait: at a terminal, or in the log, a line then says that the keys weren't all there yet, and the next run carries on.
 
 Nothing has to be set up by hand. The first request to a model sets this device up for it: the device makes its secret key, keeps it in its store, and sends the service the keys it computes with. That first request takes a while; requests after it take seconds. If you don't use this device for a long time, the service deletes its keys. The next request then says so, makes new ones and sends them by itself. A session can take a while to be ready too, and its first line says what the wait is. A program that shows progress its own way is told the same things through two callbacks (`describeProgress(progress)` and `session.describe()` are the lines; `session.coldStart` is the wait's explanation if you follow a session yourself):
 
@@ -317,12 +336,12 @@ With that in place the key is another origin's: a script on your main site, what
 
 ## Errors
 
-Every error of the service or of a request is a `BlindAPIError`; a wrong argument, or a package file that can't be loaded, throws an ordinary `Error`. What the browser could not do is a `BrowserError`, and a check on what leaves it that can't be set up or kept is a `NotGuardedError`; neither is a `BlindAPIError`. `RefusedError` carries the service's `code`, which is what a program reads; `NotSignedInError`, `NotSetUpError`, `UnreachableError` and `ServerError` say what to do next by their names. `CapacityError`, a kind of `ServerError`, means the service had no machine for your session and stopped looking: what was uploaded is still there, so try again after a while. `KeyRetiredError` means this device stopped using one of its secret keys in the middle of a request: the next request makes a new one first, by itself, and is then answered. What a device can refuse by itself, such as a text too long or labels it was never taught, is refused before it is sent and before a session is opened (the first use of a model sets the device up first).
+Every error of the service or of a request is a `BlindAPIError`; a wrong argument, or a package file that can't be loaded, throws an ordinary `Error`. What the browser could not do is a `BrowserError`, and a check on what leaves it that can't be set up or kept is a `NotGuardedError`; neither is a `BlindAPIError`. `RefusedError` carries the service's `code`, which is what a program reads; `ApiKeyError`, a kind of `NotSignedInError`, means the service no longer takes the API key and says where to make a new one; `NotSignedInError`, `NotSetUpError`, `UnreachableError` and `ServerError` say what to do next by their names. `CapacityError`, a kind of `ServerError`, means the service had no machine for your session and stopped looking: what was uploaded is still there, so try again after a while. `KeyRetiredError` means this device stopped using one of its secret keys in the middle of a request: the next request makes a new one first, by itself, and is then answered. What a device can refuse by itself, such as a text too long or labels it was never taught, is refused before it is sent and before a session is opened (the first use of a model sets the device up first).
 
 ## The source
 
-Everything this package does on your device can be read. The package holds its TypeScript source in `src`, beside the compiled files with their source maps. The WebAssembly module is compiled from Rust; `wasm/SOURCE.md` names the commit and says how to build it. All of it is at [github.com/blindapi/blindapi-client/tree/v0.1.0a5](https://github.com/blindapi/blindapi-client/tree/v0.1.0a5). What you may do with the source is in `LICENSE`.
+Everything this package does on your device can be read. The package holds its TypeScript source in `src`, beside the compiled files with their source maps. The WebAssembly module is compiled from Rust; `wasm/SOURCE.md` names the commit and says how to build it. All of it is at [github.com/blindapi/blindapi-client/tree/v0.1.0a6](https://github.com/blindapi/blindapi-client/tree/v0.1.0a6). What you may do with the source is in `LICENSE`.
 
 ## Changes
 
-What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a5/CHANGELOG.md).
+What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a6/CHANGELOG.md).

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use zeroize::Zeroize;
 
 use crate::class::Class;
-use crate::error::Error;
+use crate::error::{Error, KeyRefused};
 use crate::logs::{self, Clock};
 use crate::transport::{AsyncTransport, Method, Request, Response, Transport};
 pub use crate::wire::*;
@@ -21,9 +21,13 @@ const CALL_SECONDS: u32 = 60;
 /// Seconds a storage link may take: a part of a key bundle over a home connection.
 const LINK_SECONDS: u32 = 3600;
 
+/// The start of an API key, which a person makes in the app for a program; a device's token
+/// starts otherwise.
+pub const API_KEY_PREFIX: &str = "blindapi_key_";
+
 /// What signs an account's calls: the token a device was handed when it was signed in from
-/// a browser. It is never printed: `Debug` leaves it out, and the one
-/// way to its text is named for what it does.
+/// a browser, or an API key made in the app. It is never printed: `Debug` leaves it out, and
+/// the one way to its text is named for what it does.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Token(String);
 
@@ -36,6 +40,21 @@ impl Token {
     pub fn reveal(&self) -> &str {
         &self.0
     }
+
+    /// Whether it is meant as an API key rather than a device's sign-in, by its beginning.
+    pub fn is_api_key(&self) -> bool {
+        self.0.starts_with(API_KEY_PREFIX)
+    }
+
+    /// Whether it has an API key's whole form: the prefix and 49 letters and digits.
+    pub fn is_well_formed_api_key(&self) -> bool {
+        well_formed_api_key(&self.0)
+    }
+}
+
+/// Whether `text` has an API key's whole form: [`API_KEY_PREFIX`] and 49 of `0-9A-Za-z`.
+pub fn well_formed_api_key(text: &str) -> bool {
+    text.strip_prefix(API_KEY_PREFIX).is_some_and(|rest| rest.len() == 49 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 impl fmt::Debug for Token {
@@ -67,8 +86,27 @@ pub struct Call<T> {
 }
 
 impl<T> Call<T> {
+    /// The answer read. An answer to a signed request that repeats its credential is read for
+    /// nothing, whatever its status: what came back would otherwise carry the credential into
+    /// progress, logs and errors. And the credential is taken out of any error.
     pub fn read(&self, response: Response) -> Result<T, Error> {
-        (self.read)(response)
+        // Every credential, whatever its length: one the library was given is protected as it is.
+        let Some(secret) = self.signed_with().filter(|secret| !secret.is_empty()) else {
+            return (self.read)(response);
+        };
+        let repeats = |bytes: &[u8]| bytes.windows(secret.len()).any(|window| window == secret.as_bytes());
+        // Also as the library reads it: JSON's escapes undone and what can't be printed taken
+        // out, as `printable` does, so that an escaped or broken-up credential is found too.
+        let decoded = serde_json::from_slice::<Value>(&response.body).is_ok_and(|value| in_strings(&value, secret));
+        if decoded || repeats(&response.body) || response.headers.iter().any(|(name, value)| repeats(name.as_bytes()) || repeats(value.as_bytes())) {
+            return Err(Error::Backend("an answer that repeats the credential its request was signed with; it was not read".into()));
+        }
+        (self.read)(response).map_err(|error| without(error, secret))
+    }
+
+    /// The token or key the request is signed with.
+    fn signed_with(&self) -> Option<&str> {
+        self.request.headers.iter().find(|(name, _)| name == "Authorization").and_then(|(_, value)| value.strip_prefix("Bearer "))
     }
 
     pub fn send(self, transport: &impl Transport) -> Result<T, Error> {
@@ -88,6 +126,15 @@ impl<T> Call<T> {
     /// The answer read, and the request said to the log: method, route, status, sizes and
     /// time. Not the words of a request that got no answer, which can hold its address.
     fn answered(&self, response: Result<Response, String>, clock: Clock) -> Result<T, Error> {
+        // Whatever a service or a gateway says back, the token or key this request was signed
+        // with is in none of the library's errors: one that echoes it is not repeated.
+        self.heard(response, clock).map_err(|error| match self.signed_with() {
+            Some(secret) => without(error, secret),
+            None => error,
+        })
+    }
+
+    fn heard(&self, response: Result<Response, String>, clock: Clock) -> Result<T, Error> {
         let method = self.request.method.name();
         let up = self.request.body.as_ref().map_or(0, Vec::len);
         match response {
@@ -100,13 +147,41 @@ impl<T> Call<T> {
                     clock.took(),
                     response.body.len()
                 );
-                self.read(response)
+                // (A key the service doesn't take is told apart from a device's sign-in: signing
+                // in again is no help with it.)
+                let key = self.request.headers.iter().any(|(name, value)| name == "Authorization" && value.starts_with(&format!("Bearer {API_KEY_PREFIX}")));
+                let refused = key.then(|| KeyRefused::said(&response.body));
+                match (self.read(response), refused) {
+                    (Err(Error::NotSignedIn), Some(why)) => Err(Error::ApiKey(why)),
+                    (read, _) => read,
+                }
             }
             Err(why) => {
                 log::debug!(target: logs::HTTP, "{method} {} got no answer{}", self.route, clock.took());
                 Err(Error::Unreachable(why))
             }
         }
+    }
+}
+
+/// `error` with `secret` taken out of every word of it that came from outside.
+fn without(error: Error, secret: &str) -> Error {
+    if secret.is_empty() {
+        return error;
+    }
+    let clean = |text: String| text.replace(secret, "(not shown)");
+    match error {
+        Error::Refused(refusal) => Error::Refused(Refusal { code: clean(refusal.code), detail: clean(refusal.detail) }),
+        Error::Unreachable(why) => Error::Unreachable(clean(why)),
+        Error::Backend(why) => Error::Backend(clean(why)),
+        Error::Server(why) => Error::Server(clean(why)),
+        Error::Capacity(why) => Error::Capacity(clean(why)),
+        Error::Release(why) => Error::Release(clean(why)),
+        Error::NotSetUp(why) => Error::NotSetUp(clean(why)),
+        Error::Unusable(why) => Error::Unusable(clean(why)),
+        Error::Store(why) => Error::Store(clean(why)),
+        Error::KeyRetired(why) => Error::KeyRetired(clean(why)),
+        other @ (Error::NotSignedIn | Error::ApiKey(_) | Error::NotFound) => other,
     }
 }
 
@@ -384,17 +459,38 @@ impl Api {
 
     /// A new session, or the account's open one.
     pub fn open_session(&self) -> Call<Session> {
-        self.post("sessions/", json!({}))
+        self.open_session_for(None, None)
+    }
+
+    /// The same, with the model where one is named, and the key bundle this device computes with
+    /// where it knows one: an account may hold another device's too.
+    pub fn open_session_for(&self, model: Option<&str>, bundle: Option<&str>) -> Call<Session> {
+        let mut body = match model {
+            Some(model) => match Class::of(model) {
+                Some(class) => json!({"model": model, "class": class.name()}),
+                None => json!({"model": model}),
+            },
+            None => json!({}),
+        };
+        if let Some(bundle) = bundle {
+            body["bundle"] = json!(bundle);
+        }
+        // (Whether it was made by this request, or was open already: the service says by its status.)
+        let opened = |response: Response| {
+            let created = response.status == 201;
+            json::<Session>(response).map(|mut session| {
+                session.created = created;
+                session
+            })
+        };
+        self.call(Method::Post, format!("{API}sessions/"), Some(body), CALL_SECONDS, opened)
     }
 
     /// A new session with the model named, or the account's open one with it. An open
     /// session with another model is refused (`session_open`): end it first. With the class
     /// whose keys this library uses for the model, as [`Api::release_of`].
     pub fn open_session_with(&self, model: &str) -> Call<Session> {
-        self.post("sessions/", match Class::of(model) {
-            Some(class) => json!({"model": model, "class": class.name()}),
-            None => json!({"model": model}),
-        })
+        self.open_session_for(Some(model), None)
     }
 
     /// The session now (`wait` 0), or as soon as it is past revision `seen`.
@@ -572,6 +668,7 @@ fn worded(mut refusal: Refusal, body: &[u8]) -> Refusal {
         },
         "email_not_verified" => "this account still owes the code that was emailed to it when it was made; hand the code in first (signing up again sends a new one)",
         "session_not_ready" => "this session is over, or is not ready yet: ask for a new one and send this again",
+        "session_on_another_device" => "this account has a session open on another device, and an account has one at a time for now; it ends by itself after some idle minutes, or end it there",
         "session_open" => "this account has a session open with another model, and an account has one at a time; end that one first (it also ends by itself after some idle minutes)",
         "throttled" => "the service was asked too often in a short time from this account or address; wait a little and ask again",
         "too_many_sign_ins" => "too many sign-ins were begun from this network address in a short time; wait a few minutes and begin again",
@@ -650,6 +747,18 @@ fn json<T: DeserializeOwned>(response: Response) -> Result<T, Error> {
 
 /// An answer with no control character in any of its texts: some are shown to a person, and a
 /// terminal would take one for a command.
+/// Whether `secret` is in any string of `value`, a name of a field included, once what can't be
+/// printed is taken out.
+fn in_strings(value: &Value, secret: &str) -> bool {
+    let has = |text: &str| text.chars().filter(|c| !c.is_control()).collect::<String>().contains(secret);
+    match value {
+        Value::String(text) => has(text),
+        Value::Array(items) => items.iter().any(|item| in_strings(item, secret)),
+        Value::Object(fields) => fields.iter().any(|(name, value)| has(name) || in_strings(value, secret)),
+        _ => false,
+    }
+}
+
 fn printable(value: Value) -> Value {
     match value {
         Value::String(text) if text.chars().any(char::is_control) => Value::String(text.chars().filter(|c| !c.is_control()).collect()),
@@ -674,6 +783,99 @@ mod tests {
             status,
             headers: vec![("etag".into(), "\"abc\"".into())],
             body: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// One answer for every request.
+    struct Answers(u16, &'static str);
+
+    impl Transport for Answers {
+        fn send(&self, _: Request) -> Result<Response, String> {
+            Ok(answer(self.0, self.1))
+        }
+    }
+
+    /// An API key the service doesn't take says why and where a new one comes from; a device's
+    /// sign-in with the same answer is told to sign in again, and neither shows the key.
+    #[test]
+    fn a_refused_api_key_is_told_apart_from_a_sign_in() {
+        let key = "blindapi_key_madeUp0123456789madeUp0123456789madeUp0123456789x";
+        let with = |token: &str, status: u16, body: &'static str| {
+            let mut api = Api::new("http://127.0.0.1:1").unwrap();
+            api.sign(Token::new(token));
+            api.open_session().send(&Answers(status, body))
+        };
+        let revoked = r#"{"code": "signed_out", "reason": "revoked", "detail": "x"}"#;
+        for (body, why, words) in [
+            (revoked, KeyRefused::Revoked, "revoked"),
+            (r#"{"code": "signed_out", "reason": "expired"}"#, KeyRefused::Expired, "run out"),
+            (r#"{"code": "not_signed_in"}"#, KeyRefused::Unknown, "copied whole"),
+            ("", KeyRefused::Unknown, "copied whole"),
+        ] {
+            let said = with(key, 401, body);
+            assert_eq!(said, Err(Error::ApiKey(why)), "{body}");
+            let text = said.unwrap_err().to_string();
+            assert!(text.contains(words) && text.contains("https://app.blindapi.ai") && !text.contains("sign in again") && !text.contains(key), "{text}");
+        }
+        assert_eq!(with(key, 403, r#"{"code": "not_signed_in"}"#), Err(Error::ApiKey(KeyRefused::Unknown)));
+        assert_eq!(with("blindapi_madeUpDeviceToken", 401, revoked), Err(Error::NotSignedIn));
+        // Other refusals of a key are what they are.
+        assert!(matches!(with(key, 400, r#"{"code": "keys_in_use", "detail": "End that session first."}"#), Err(Error::Refused(refusal)) if refusal.is("keys_in_use") && refusal.detail.contains("End that session")));
+        assert!(Token::new(key).is_api_key() && !Token::new("blindapi_madeUp").is_api_key());
+    }
+
+    /// An answer that repeats the credential, refused or not, is read for nothing, also where a
+    /// caller reads it directly.
+    #[test]
+    fn an_answer_that_repeats_the_credential_is_not_read() {
+        let key = "blindapi_key_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLM";
+        assert!(well_formed_api_key(key) && !well_formed_api_key(&key[..key.len() - 1]) && !well_formed_api_key(&format!(" {key}")) && !well_formed_api_key("blindapi_key_x"));
+        let mut api = Api::new("http://127.0.0.1:1").unwrap();
+        api.sign(Token::new(key));
+        let named: &'static str = Box::leak(format!(r#"{{"id": "s", "release": "{key}", "state": "ready", "revision": 1, "created_at": ""}}"#).into_boxed_str());
+        for status in [200, 201, 400, 500] {
+            let said = api.current_session().send(&Answers(status, named)).unwrap_err();
+            assert!(matches!(&said, Error::Backend(why) if why.contains("repeats the credential")) && !format!("{said:?}").contains(key), "{status}: {said:?}");
+            let direct = api.current_session().read(answer(status, named)).unwrap_err();
+            assert!(!format!("{direct:?}").contains(key), "{status}: {direct:?}");
+        }
+        // Escaped, or broken up by what can't be printed: found as the library would read it.
+        let escaped = key.replacen('_', "\\u005f", 1);
+        let broken = format!("{}\\u0007{}", &key[..20], &key[20..]);
+        for hidden in [escaped, broken] {
+            let named: &'static str = Box::leak(format!(r#"{{"id": "s", "release": "{hidden}", "state": "ready", "revision": 1, "created_at": ""}}"#).into_boxed_str());
+            assert!(!named.contains(key));
+            let said = api.current_session().send(&Answers(200, named)).unwrap_err();
+            assert!(matches!(&said, Error::Backend(why) if why.contains("repeats the credential")), "{hidden}: {said:?}");
+        }
+        // An answer that doesn't is read as before.
+        assert!(api.current_session().read(answer(200, r#"{"id": "s", "release": "tacet-1", "state": "ready", "revision": 1, "created_at": ""}"#)).is_ok());
+    }
+
+    /// However short a credential the library was given, an answer that repeats it is not read.
+    #[test]
+    fn a_short_credential_is_protected_too() {
+        for token in ["x", "short-token", "nineteen-bytes-long"] {
+            let mut api = Api::new("http://127.0.0.1:1").unwrap();
+            api.sign(Token::new(token));
+            let named: &'static str = Box::leak(format!(r#"{{"id": "s", "release": "a{token}b", "state": "ready", "revision": 1, "created_at": ""}}"#).into_boxed_str());
+            let said = api.current_session().send(&Answers(200, named)).unwrap_err();
+            assert!(matches!(&said, Error::Backend(why) if why.contains("repeats the credential")), "{token}: {said:?}");
+        }
+    }
+
+    /// A gateway that repeats the request's own credential back gets it into no error.
+    #[test]
+    fn a_credential_echoed_back_is_in_no_error() {
+        for token in ["blindapi_key_madeUp0123456789madeUp0123456789madeUp0123456789x", "blindapi_madeUpDeviceToken0123456789"] {
+            let mut api = Api::new("http://127.0.0.1:1").unwrap();
+            api.sign(Token::new(token));
+            let echo: &'static str = Box::leak(format!(r#"{{"code": "x{token}", "detail": "Authorization: Bearer {token} refused"}}"#).into_boxed_str());
+            for status in [400, 403, 429, 500, 502] {
+                let said = api.open_session().send(&Answers(status, echo)).unwrap_err();
+                let shown = format!("{said} {said:?}");
+                assert!(!shown.contains(token) && shown.contains("repeats the credential"), "{status}: {shown}");
+            }
         }
     }
 

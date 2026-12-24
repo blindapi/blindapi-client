@@ -60,6 +60,13 @@ export interface RestResult {
   detail?: string;
 }
 
+/** One thing in the line of the rest's lanes: whether it is the one in them now, and whether
+ * a caller waits for it. */
+interface Turn {
+  running: boolean;
+  waitedFor: boolean;
+}
+
 /** The rest's upload as `device.rest` settles: a `RestResult`, or `failed` with what stopped it. */
 export type RestSettled = RestResult | { outcome: 'failed'; error: unknown };
 
@@ -130,16 +137,31 @@ export class Device {
   /**
    * The rest of the keys on its way, once `setUp` or `sendRest` started it. It never
    * rejects: it settles with how the upload came out, or with `failed` and what stopped it.
-   * A Node program that has nothing else left to do ends its session and stays until the
-   * upload is through; stopped before that (Ctrl-C, or a page that is closed), whatever has
-   * arrived stays, and the next `setUp` carries on.
+   * A Node program that has nothing else left to do ends its session; where it asked to see
+   * its progress it stays until the upload is through (Ctrl-C ends that wait at once), and
+   * elsewhere it doesn't, unless it waits for this. Stopped before it is through (or a page
+   * that is closed), whatever has arrived stays, and the next `setUp` carries on.
    */
-  rest?: Promise<RestSettled>;
+  get rest(): Promise<RestSettled> | undefined {
+    // The program may wait for it now, and so for everything in line before it.
+    const at = this.#restTurn ? this.#turns.indexOf(this.#restTurn) : -1;
+    for (const turn of this.#turns.slice(0, at + 1)) turn.waitedFor = true;
+    return this.#rest;
+  }
 
-  readonly #beside?: (upload: Promise<unknown>) => void;
+  #rest?: Promise<RestSettled>;
+  #restTurn?: Turn;
+  /** What goes on in the lanes of the rest of the keys and of renewals (`rest:`), one at a time
+   * in the order it was asked for: what is not over yet, and the end of the line. */
+  readonly #turns: Turn[] = [];
+  #line: Promise<unknown> = Promise.resolve();
 
-  /** @internal `beside` is told of every upload that goes on beside the device's work. */
-  constructor(devices: Devices, onSetUp?: (progress: SetupProgress) => void, beside?: (upload: Promise<unknown>) => void) {
+  readonly #beside?: (upload: Promise<unknown>, awaited: () => boolean, stop: () => void) => void;
+
+  /** @internal `beside` is told of every upload that goes on beside the device's work unasked
+   * for once it has begun, of whether the program may be waiting for it, and of what stops it
+   * (and nothing else). */
+  constructor(devices: Devices, onSetUp?: (progress: SetupProgress) => void, beside?: (upload: Promise<unknown>, awaited: () => boolean, stop: () => void) => void) {
     this.#devices = devices;
     this.#onSetUp = onSetUp;
     this.#beside = beside;
@@ -248,7 +270,7 @@ export class Device {
       } catch (failure) {
         if (failure instanceof KeyRetiredError) {
           const tell = this.#onSetUp && this.#told(this.#onSetUp);
-          await this.#renewing(model, tell, true, 'running');
+          await this.#inLine(() => this.#renewing(model, tell, true, 'running'), true).done;
           void this.#inBackground(this.#onSetUp && quietly(this.#onSetUp), false, model);
           return;
         }
@@ -373,10 +395,10 @@ export class Device {
    * does not wait for the service to have them prepared.
    */
   async renew(options: { onProgress?: (progress: SetupProgress) => void; model?: string; atOnce?: boolean } = {}): Promise<boolean> {
-    await this.rest;
     const model = this.#of(options.model);
     const tell = options.onProgress && this.#told(options.onProgress);
-    const renewed = await this.#devices.during(() => this.#renewing(model, tell, options.atOnce ?? false, 'running'));
+    // In line after what goes up already, and waited for, with all of that, by the caller.
+    const renewed = await this.#inLine(() => this.#devices.during(() => this.#renewing(model, tell, options.atOnce ?? false, 'running')), true).done;
     if (renewed) void this.#inBackground(options.onProgress && quietly(options.onProgress), false, model);
     return renewed;
   }
@@ -396,11 +418,13 @@ export class Device {
    * the rest of the keys, for `only` one model or for every one set up here, and first, with
    * `renew`, that model's next key. `shown` is `running` where a caller waits for it. */
   #inBackground(onProgress: ((progress: SetupProgress) => void) | undefined, again: boolean, only?: string, renew = false, shown: Shown = 'beside'): Promise<RestSettled> {
-    const earlier = this.rest;
-    const upload = (async (): Promise<RestSettled> => {
-      // One at a time: a second upload of the same rest would only abandon the first.
-      await earlier;
+    // One at a time: a second upload of the same rest would only abandon the first. One a
+    // caller waits for is the caller's: the program goes on when it is through.
+    const { done, turn } = this.#inLine(async (turn): Promise<RestSettled> => {
       this.#busy = true;
+      // What nobody asked for is told of once it is under way, with what stops it, and that
+      // only while it is the one in the lanes.
+      if (shown === 'beside') this.#beside?.(done, () => turn.waitedFor, () => turn.running && this.#devices.stop('rest:'));
       try {
         if (only !== undefined && renew) await this.#renewing(only, onProgress && this.#told(onProgress), false, shown);
         return await this.#restOfAll(onProgress, again, shown, only);
@@ -409,10 +433,29 @@ export class Device {
       } finally {
         this.#busy = false;
       }
-    })();
-    this.rest = upload;
-    this.#beside?.(upload);
-    return upload;
+    }, shown === 'running');
+    this.#rest = done;
+    this.#restTurn = turn;
+    return done;
+  }
+
+  /** `work` in its turn in the lanes of the rest and of renewals. `waited`: a caller waits for
+   * it, and so for everything in line before it. */
+  #inLine<T>(work: (turn: Turn) => Promise<T>, waited: boolean): { done: Promise<T>; turn: Turn } {
+    const turn: Turn = { running: false, waitedFor: waited };
+    if (waited) for (const before of this.#turns) before.waitedFor = true;
+    this.#turns.push(turn);
+    const done = this.#line.then(async () => {
+      turn.running = true;
+      try {
+        return await work(turn);
+      } finally {
+        turn.running = false;
+        this.#turns.splice(this.#turns.indexOf(turn), 1);
+      }
+    });
+    this.#line = done.catch(() => undefined);
+    return { done, turn };
   }
 
   async #restOfAll(onProgress: ((progress: SetupProgress) => void) | undefined, again: boolean, shown: Shown, only?: string): Promise<RestResult> {

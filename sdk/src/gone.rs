@@ -21,6 +21,12 @@
 //!   what was cut off or goes again under a fresh link. After that it sends none for these reasons by itself and says so. A set-up
 //!   that somebody asks for ([`Core::set_up`]) is not limited.
 //!
+//! A device may also find that the account holds keys, but not its own: it was signed in to another
+//! account and back, or another device sent its keys to the account. Pages sealed under its own key
+//! would then come back as replies that cannot be opened. So before every session the device asks
+//! which bundle the account holds, and where it is none it noted, it takes that as it takes keys that
+//! are gone ([`NOT_OURS`]): a new secret key, its keys, within the same limit.
+//!
 //! The note is asked where keys begin to go, and not only where a refusal is heard: one refusal may
 //! have another found on the way, and a sending that never got there is begun again by whichever
 //! program is started next. What a device's own count begins is none of the times: the renewal of a
@@ -34,7 +40,7 @@ use std::cell::Cell;
 use blindapi_crypto::{Chain, Secret};
 use serde::{Deserialize, Serialize};
 
-use crate::api::NoKeys;
+use crate::api::{NoKeys, Session};
 use crate::class::Class;
 use crate::device::{id_of, Core, Progress};
 use crate::error::Error;
@@ -42,11 +48,21 @@ use crate::logs;
 use crate::store::{self, AsyncStore};
 use crate::tally::{self, Retired};
 use crate::transport::AsyncTransport;
+use crate::upload::Upload;
 
 /// How often in [`GONE_DAYS`] days a device begins to send keys again by itself because the service
 /// no longer has the ones it had, or needs others.
 pub const GONE_LIMIT: usize = 3;
 pub const GONE_DAYS: u64 = 30;
+
+/// The refusal a session meets where the account's keys are not this device's: no word of the
+/// service's, but one the device gives itself, so that a caller mends it as any other ([`Core::mend`]).
+pub const NOT_OURS: &str = "keys_not_ours";
+pub(crate) const NOT_OURS_WORDS: &str = "the keys this account holds on the service are not this device's";
+
+pub(crate) fn not_ours() -> Error {
+    Error::Refused(crate::wire::Refusal { code: NOT_OURS.into(), detail: NOT_OURS_WORDS.into() })
+}
 
 /// A class's ([`store::of_class`]): [`Sendings`].
 pub(crate) const NOTE: &str = "sent-again.json";
@@ -136,7 +152,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// An error where the service has said too often that the keys are gone
     /// ([`GONE_LIMIT`]): nothing is made or sent then until somebody runs the set-up.
     pub async fn mend(&mut self, code: &str, now: u64) -> Result<Mend, Error> {
-        if !["bundle_outdated", "no_bundle", "bundle_expired"].contains(&code) {
+        if !["bundle_outdated", "no_bundle", "bundle_expired", NOT_OURS].contains(&code) {
             return Ok(Mend::Not);
         }
         let class = self.kept_release().await?.class()?;
@@ -152,8 +168,27 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         // Another program may have sent keys since.
         self.finish_switch(class).await?;
         self.settle_switch(class).await?;
-        let Err(why) = self.api.bundle_or_why(class.name()).ask(&self.transport).await? else {
-            return Ok(Mend::AskAgain);
+        // A folder of an earlier version, whose note says nothing of its key: once, and none of the times.
+        if code == NOT_OURS && self.noted_by_an_earlier_version(class).await? {
+            let (_, class, chain, _) = self.set_up_as().await?;
+            let (key, tally) = self.in_use(class, &chain).await?;
+            if tally.retired.is_none() {
+                let (counted_as, _) = tally::of_key(&mut self.store, class, chain.secret_id(), &key).await?;
+                self.loaded = None;
+                tally::retire(&mut self.store, &counted_as, Retired::Upgraded).await?;
+            }
+            self.mended = Some(now);
+            return Ok(Mend::SendKeys);
+        }
+        let why = match code {
+            NOT_OURS if self.keys_are_ours(class).await? => return Ok(Mend::AskAgain),
+            NOT_OURS => NoKeys::Unsaid,
+            // (Another device's keys in the account are none of this device's.)
+            _ => match self.api.bundle_or_why(class.name()).ask(&self.transport).await? {
+                Ok(current) if self.in_use_bundle(class).await?.as_deref() == Some(current.id.as_str()) => return Ok(Mend::AskAgain),
+                Ok(_) => NoKeys::Unsaid,
+                Err(why) => why,
+            },
         };
         let (_, class, chain, _) = self.set_up_as().await?;
         let (key, tally) = self.in_use(class, &chain).await?;
@@ -166,6 +201,107 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         }
         self.mended = Some(now);
         Ok(Mend::SendKeys)
+    }
+
+    /// The bundle of the key `key` for `class`, as this device noted it whole with that key. None where
+    /// nothing says so: no whole bundle noted, one of another key, a note of an earlier version that names
+    /// no key (what it was sent from is not known, and a secret key made since would take it for its own),
+    /// or a note from before the class went on to later parameters (a folder put back). A renewal's next
+    /// bundle is none of it until the switch is noted.
+    pub(crate) async fn own_bundle(&self, class: Class, key: &str) -> Result<Option<String>, Error> {
+        let noted = self.store.get(&store::of_class(class, store::UPLOAD)).await.map_err(Error::Store)?;
+        let Some(noted) = noted.and_then(|text| serde_json::from_slice::<Upload>(&text).ok()).filter(|upload| upload.done) else {
+            return Ok(None);
+        };
+        if noted.key.as_deref() != Some(key) {
+            return Ok(None);
+        }
+        if self.has_left_id(class, &noted.params_sha256).await? {
+            return Ok(None);
+        }
+        Ok(Some(noted.bundle))
+    }
+
+    /// The bundle the account holds for `class`, where it holds one.
+    pub(crate) async fn current_bundle(&self, class: Class) -> Result<Option<String>, Error> {
+        match self.api.current_bundle_of(class.name()).ask(&self.transport).await {
+            Ok(current) => Ok(Some(current.id)),
+            Err(Error::NotFound) => Ok(None),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Whether the bundle the account holds for `class` is this device's ([`Core::own_bundle`]). No where
+    /// the device has none noted, or the account holds none.
+    pub(crate) async fn keys_are_ours(&self, class: Class) -> Result<bool, Error> {
+        let Some(own) = self.in_use_bundle(class).await? else { return Ok(false) };
+        Ok(self.current_bundle(class).await? == Some(own))
+    }
+
+    /// Whether the note of this device's bundle for `class` is whole and of an earlier version: one that
+    /// names no key.
+    pub(crate) async fn noted_by_an_earlier_version(&self, class: Class) -> Result<bool, Error> {
+        let noted = self.store.get(&store::of_class(class, store::UPLOAD)).await.map_err(Error::Store)?;
+        Ok(noted.and_then(|text| serde_json::from_slice::<Upload>(&text).ok()).is_some_and(|upload| upload.done && upload.key.is_none()))
+    }
+
+    /// Whether the store holds a key for the release this device is set up for that the next request
+    /// would seal pages under as it is: not of parameters the class has gone on from (a folder put back),
+    /// not retired, and with no renewal of its under way. (Those are settled before a page, and the
+    /// request looks again then.)
+    pub(crate) async fn has_a_key(&self, class: Class) -> Result<bool, Error> {
+        let Ok((_, _, chain, _)) = self.set_up_as().await else { return Ok(false) };
+        if self.has_left_id(class, chain.id()).await? || self.stage(class).await?.is_some() {
+            return Ok(false);
+        }
+        let Some(secret) = self.secret(class, &chain).await? else { return Ok(false) };
+        Ok(crate::tally::seen(&self.store, class, chain.secret_id(), &crate::device::id_of(&secret)).await?.retired.is_none())
+    }
+
+    /// [`Core::own_bundle`] of the key the store holds for the release this device is set up for. None
+    /// where there is none.
+    pub(crate) async fn in_use_bundle(&self, class: Class) -> Result<Option<String>, Error> {
+        let Ok((_, _, chain, _)) = self.set_up_as().await else { return Ok(None) };
+        match self.secret(class, &chain).await? {
+            Some(secret) => self.own_bundle(class, &crate::device::id_of(&secret)).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Whether `session` is with `own`, this device's bundle: by what the service says of the session,
+    /// or where it says nothing, by the bundle the account holds, asked each time (it may have changed
+    /// since). Never where the device has none to tell by.
+    pub(crate) async fn with_own_keys(&self, class: Class, own: Option<&str>, session: &Session) -> Result<bool, Error> {
+        let Some(own) = own else { return Ok(false) };
+        if let Some(bundle) = &session.bundle {
+            return Ok(bundle == own);
+        }
+        Ok(self.current_bundle(class).await?.as_deref() == Some(own))
+    }
+
+    /// Whether the service has put in place the bundle a renewal of this device's asked for, though the
+    /// device has not noted it yet: what the session names, or where it names none what the account
+    /// holds, is that bundle, and the account holds it. (The next request notes the switch before it
+    /// seals anything.)
+    pub(crate) async fn switched_unnoted(&self, class: Class, session: &Session) -> Result<bool, Error> {
+        let Some(asked) = self.stage(class).await?.and_then(|stage| stage.asked_for().map(str::to_string)) else {
+            return Ok(false);
+        };
+        if session.bundle.as_ref().is_some_and(|bundle| *bundle != asked) {
+            return Ok(false);
+        }
+        Ok(self.current_bundle(class).await?.as_deref() == Some(asked.as_str()))
+    }
+
+    /// Before a page is sealed or counted, or a padding page sent in its place: the session is with the
+    /// bundle of the key in use. Asked the same way for every page of a task in a shape, so that what
+    /// goes to the service is the same whether a page is real or padding ([`crate::shape`]).
+    pub(crate) async fn session_is_ours(&self, class: Class, key: &str, session: &Session) -> Result<(), Error> {
+        let own = self.own_bundle(class, key).await?;
+        match self.with_own_keys(class, own.as_deref(), session).await? {
+            true => Ok(()),
+            false => Err(not_ours()),
+        }
     }
 
     /// The time for the note: what the caller said it is, a clock's that says it, or this machine's.
@@ -260,6 +396,6 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     ) -> Result<(), Error> {
         self.retire_gone(class, chain, &id_of(secret), why).await?;
         tell(Progress::KeyRetired(retired(why).words()));
-        self.renewed_by_set_up(any_encoder, tell).await.map(|_| ())
+        self.renewed_by_set_up(any_encoder, true, tell).await.map(|_| ())
     }
 }

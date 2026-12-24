@@ -14,6 +14,10 @@ pub enum Error {
     /// The service does not take the account's token, or no account is signed in. Sign
     /// in, and call again.
     NotSignedIn,
+    /// The service does not take the API key the calls were signed with: it was revoked, its
+    /// time is up, or it is no key of the service's. Signing in again does not help; a new
+    /// key does.
+    ApiKey(KeyRefused),
     /// The service has no such thing for this account: no model of that name in service,
     /// no open session, no keys yet.
     NotFound,
@@ -63,6 +67,11 @@ impl fmt::Display for Error {
         match self {
             Error::Unreachable(why) => write!(f, "the backend could not be reached: {why}"),
             Error::NotSignedIn => write!(f, "not signed in, or this device's sign-in was ended or has run out: sign in again"),
+            Error::ApiKey(why) => f.write_str(match why {
+                KeyRefused::Revoked => "this API key was revoked: make a new one at https://app.blindapi.ai",
+                KeyRefused::Expired => "this API key has run out: make a new one at https://app.blindapi.ai",
+                KeyRefused::Unknown => "the service does not know this API key: check that it was copied whole, or make a new one at https://app.blindapi.ai",
+            }),
             Error::NotFound => write!(f, "the backend has no such thing for this account"),
             Error::Refused(why) => {
                 write!(f, "the backend refused: {} ({})", why.detail, why.code)
@@ -79,6 +88,28 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// Why the service does not take an API key ([`Error::ApiKey`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRefused {
+    Revoked,
+    Expired,
+    /// Never one of the service's, copied wrongly, or of an account that is gone: it does not
+    /// say which.
+    Unknown,
+}
+
+impl KeyRefused {
+    /// From the answer's body: `signed_out` with its `reason`, or anything else.
+    pub(crate) fn said(body: &[u8]) -> KeyRefused {
+        let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        match (body["code"].as_str(), body["reason"].as_str()) {
+            (Some("signed_out"), Some("revoked")) => KeyRefused::Revoked,
+            (Some("signed_out"), Some("expired")) => KeyRefused::Expired,
+            _ => KeyRefused::Unknown,
+        }
+    }
+}
 
 impl From<blindapi_page::model::Error> for Error {
     fn from(error: blindapi_page::model::Error) -> Error {

@@ -28,7 +28,7 @@ const slow: typeof fetch = async (input, init) => {
   if (/sessions|pages/.test(String(input))) await new Promise((resolve) => setTimeout(resolve, 400));
   return service.fetch(input, init);
 };
-const client = new BlindAPI({ baseUrl: service.base, token: 'made-up', store, fetch: slow, ...JSON.parse(process.env.OPTIONS ?? '{}') });
+const client = new BlindAPI({ baseUrl: service.base, token: 'a-test-token-c41f9e0b72', store, fetch: slow, ...JSON.parse(process.env.OPTIONS ?? '{}') });
 `;
 
 interface Ended {
@@ -101,7 +101,7 @@ test('nothing is drawn unless it is asked for, and the argument goes before the 
   const silently = ['debug', 'info', 'warn', 'error'].map((level) => `${level}: () => undefined`).join();
   for (const own of [`logger: { ${silently} }`, 'onSession: () => undefined']) {
     for (const [env, drawn] of [[{ BLINDAPI_PROGRESS: undefined }, false], [{}, true]] as const) {
-      const { written, code } = await atATerminal(REQUEST.replaceAll('client.', `new BlindAPI({ baseUrl: service.base, token: 'made-up', store, fetch: slow, ${own} }).`), [], env);
+      const { written, code } = await atATerminal(REQUEST.replaceAll('client.', `new BlindAPI({ baseUrl: service.base, token: 'a-test-token-c41f9e0b72', store, fetch: slow, ${own} }).`), [], env);
       assert.ok(code === 0 && written.includes('RESULT act') && written.includes('Reading the page') === drawn, `${own}, ${drawn}: ${written}`);
     }
   }

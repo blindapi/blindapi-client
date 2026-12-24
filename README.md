@@ -12,7 +12,7 @@ Everything the service needs to compute on is encrypted here first, under a secr
 |---|---|
 | **Never sent** | Your secret keys. The numbers decrypted from a reply, and what was found in a text. The names of your own labels (Cascade), unless you write them into a description or an example. Whether a reply could be used, though the service can see that a device gave up a key, which happens after three that couldn't. |
 | **Not readable by the service: used here, or sent encrypted** | Your vault: the names, addresses, card numbers and passwords you give Scribe to type. The form's part of a page, with its address left out, and your task. The actions Scribe proposed in the step before, with the names of the vault's entries (`$email`) and not the values, and what went wrong with them in your browser, as one of nine fixed sentences of the library's ([sdk/src/browser.rs](sdk/src/browser.rs)), never in the browser's own words. Which kind of login you have for this site (`username`, `email` or `none`). Texts for Tacet, Heron, Cascade and Amber, and the descriptions and examples of the labels you teach Cascade. |
-| **Sent in the clear** | Your account's token. The model you use. When you sign in, open a session, send a request and end the session. How many ciphertexts each request has and how they are packed, which tells roughly how long a page or a text is. The public keys the service computes with, and their sizes and hashes; they are made from the secret key, and are meant to be public. Ids and hashes of your keys, sessions and requests, which kind of model a key is for, which encryption parameters it uses, and when it is replaced. When you sign a device in: a name for the device, which is your computer's name unless you give another (in a browser it is "a browser"), and the codes of the sign-in. As with any web request, your internet address. |
+| **Sent in the clear** | Your account's token, or the API key a program is signed with. The model you use. When you sign in, open a session, send a request and end the session. How many ciphertexts each request has and how they are packed, which tells roughly how long a page or a text is. The public keys the service computes with, and their sizes and hashes; they are made from the secret key, and are meant to be public. Ids and hashes of your keys, sessions and requests, which kind of model a key is for, which encryption parameters it uses, and when it is replaced. When you sign a device in: a name for the device, which is your computer's name unless you give another (in a browser it is "a browser"), and the codes of the sign-in. As with any web request, your internet address. |
 
 Two things to know about the vault:
 
@@ -86,23 +86,14 @@ These builds are made with the feature `test-only`, which lets in small made-up 
 **What you have to build.** The compiled Rust in the wheels, and the WebAssembly and JavaScript in the npm package:
 
 ```sh
-git clone --branch v0.1.0a5 https://github.com/blindapi/blindapi-client && cd blindapi-client
+git clone --branch v0.1.0a6 https://github.com/blindapi/blindapi-client && cd blindapi-client
 ci/build-release.sh ../built            # everything; needs a Mac, rustup, uv and Node
 shasum -a 256 ../built/*.whl ../built/*.tar.gz ../built/*.tgz
 ```
 
 `ci/build-release.sh ../built npm` builds the npm package alone. The versions of the compiler and the packaging tools are fixed in the repository, and every date is the commit's, so that the same commit gives the same files.
 
-**What we compared.** We built all six files of 0.1.0a5 and 0.1.0-alpha.3 twice from the tag `v0.1.0a5`, in two clones in different folders on one Apple silicon Mac (macOS 26.6.2, Xcode 27.2, Node 24.18.0, npm 11.16.0). The two builds are the same, byte for byte. Nobody has built them on a second machine yet. If yours differ, please tell us, with the versions you used. These are the SHA-256 of our builds:
-
-| File | SHA-256 |
-|---|---|
-| `blindapi-0.1.0a5-…-macosx_11_0_arm64.whl` | `28ed706a31fc0a3992e3b2742a3b07113e70dc17aa6679bcb63df0cb92b34abc` |
-| `blindapi-0.1.0a5-…-macosx_10_12_x86_64.whl` | `78ba4a5cfa91b4bdfacf8d5cdda51dacb00bb5025ecebfb94f31286dd74932d2` |
-| `blindapi-0.1.0a5-…-manylinux_2_17_aarch64.whl` | `389835ee7f413de05296480cf06ea298d64ddb76db73590c258216862772ce6c` |
-| `blindapi-0.1.0a5-…-manylinux_2_17_x86_64.whl` | `f127c0f27d4d2e9ace3540dcbee250c7fc6a1c58fcbae9396da5ec1a4ace4f6b` |
-| `blindapi-0.1.0a5.tar.gz` | `1ac790cd01544c9b9a1669ea6259ab8905356d3633965d8e6c668be7a121262c` |
-| `blindapi-0.1.0-alpha.3.tgz` | `7339aad03ff99f05cd8c6a2773222d8a3f8d019492ea819407ddb56f9dae9a61` |
+What we compared for this release is written here once its packages are built from the tag.
 
 ## Check it with your coding agent
 

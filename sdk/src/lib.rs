@@ -226,12 +226,12 @@ pub mod words;
 pub use blindapi_crypto as crypto;
 pub use blindapi_page as page;
 
-pub use api::{Session, Token, Usage};
+pub use api::{well_formed_api_key, Session, Token, Usage, API_KEY_PREFIX};
 pub use class::{Class, Work};
 pub use blocking::Device;
 pub use device::{Core, Progress};
 pub use embed::{Embedding, Known};
-pub use error::Error;
+pub use error::{Error, KeyRefused};
 pub use gone::Mend;
 pub use step::Keys;
 pub use store::Store;

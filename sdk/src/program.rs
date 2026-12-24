@@ -199,6 +199,26 @@ fn device_of(args: &Args, backend: Option<&str>) -> Result<Device<Http, Folder>,
     let kept = account
         .as_ref()
         .and_then(|a| Some((a["backend"].as_str()?, a["token"].as_str()?)));
+    // An API key in the environment signs a program that runs by itself, in place of the
+    // folder's sign-in. It goes only where it was told to: `--backend`, or else
+    // `$BLINDAPI_BASE_URL`, and never to the service the folder was signed in to.
+    let set = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+    // (Set and empty is a mistake, say a secret that wasn't there: never a reason to sign in
+    // as the folder does.)
+    if std::env::var("BLINDAPI_API_KEY").is_ok_and(|key| key.trim().is_empty()) {
+        return Err("$BLINDAPI_API_KEY is set but empty".into());
+    }
+    if let Some(key) = set("BLINDAPI_API_KEY") {
+        if !crate::api::well_formed_api_key(&key) {
+            return Err(format!("$BLINDAPI_API_KEY is not an API key: those are {} and 49 letters and digits", crate::api::API_KEY_PREFIX).into());
+        }
+        let named = backend.map(str::to_string).or_else(|| args.options.get("--backend").cloned());
+        let backend = named.or_else(|| set("BLINDAPI_BASE_URL"));
+        let backend = backend.ok_or("an API key needs the service's address: --backend URL or $BLINDAPI_BASE_URL")?;
+        let mut device = Device::new(&backend, Http::new(), folder)?;
+        device.sign(Token::new(key));
+        return Ok(device);
+    }
     match (backend, kept) {
         (Some(backend), _) => Ok(Device::new(backend, Http::new(), folder)?),
         (None, Some((backend, token))) => {
@@ -380,6 +400,8 @@ fn rest_in_background(args: &Args, folder: &mut Folder, what: &str) -> Result<()
         .arg("--home")
         .arg(&args.home)
         .args(["rest", "--in-background"])
+        // (The same service as this run, for a run signed with an API key.)
+        .args(args.options.get("--backend").map(|backend| ["--backend", backend.as_str()]).into_iter().flatten())
         .stdin(std::process::Stdio::null())
         .stdout(lines.try_clone()?)
         .stderr(lines);
@@ -460,7 +482,9 @@ fn rest(device: &mut Device<Http, Folder>, again: bool, in_view: bool) -> Result
         return Ok(());
     }
     let mut lines = crate::SetUpLines::new();
-    let shown = in_view && !log::log_enabled!(target: crate::logs::SETUP, log::Level::Debug);
+    // (A display shows them itself, in its bar.)
+    let displayed = TERMINAL.get().and_then(Option::as_ref).is_some();
+    let shown = in_view && !displayed && !log::log_enabled!(target: crate::logs::SETUP, log::Level::Debug);
     let tell = |progress: crate::Progress| {
         if shown && matches!(progress, crate::Progress::Rest { sent, .. } if sent > 0) {
             if let Some(line) = lines.line(&progress) {
@@ -768,6 +792,11 @@ fn carried_out(given: Vec<String>, again: Vec<String>, terminal: Option<Terminal
         }
         "sign-out" => {
             let mut device = device(&args, None)?;
+            // An API key is revoked in the app, and the folder's own sign-in is left as it is.
+            if device.token().is_some_and(Token::is_api_key) {
+                eprintln!("this run is signed with the API key in $BLINDAPI_API_KEY, which signing out doesn't end: revoke it in the app. The folder's own sign-in was left as it is");
+                return Ok(());
+            }
             let told = device.sign_out();
             device.store_mut().remove(ACCOUNT)?;
             eprintln!("signed out here; the secret key and the release's files were left in place");
@@ -778,7 +807,14 @@ fn carried_out(given: Vec<String>, again: Vec<String>, terminal: Option<Terminal
             if args.options.contains_key("--at-once") {
                 device = device.keys_at_once();
             }
-            device.set_up(|_| {})?;
+            match device.set_up(|_| {}) {
+                // A service with several models in service asks which: said as the command's own.
+                Err(Error::Refused(refusal)) if refusal.is("model_needed") && !args.options.contains_key("--model") => {
+                    let names: Vec<&str> = crate::class::MODELS.iter().map(|(name, ..)| *name).collect();
+                    return Err(format!("the service has several models: name one, blindapi setup --model NAME, NAME one of {}", names.join(", ")).into());
+                }
+                done => done?,
+            }
             match args.options.contains_key("--first-only") {
                 true => device.put_rest_off()?,
                 false => rest(&mut device, false, true)?,

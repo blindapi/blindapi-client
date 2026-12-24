@@ -766,7 +766,7 @@ fn known(step: &mut Step, share: f64, now: f64) {
 }
 
 /// Whether a display shows without the program asking for it: only where the environment asks,
-/// with `$BLINDAPI_PROGRESS` set to `1`, and only at a terminal. With nothing asked for, the
+/// with `$BLINDAPI_PROGRESS` set to `1`, `true`, `on` or `yes`, and only at a terminal. With nothing asked for, the
 /// library writes nothing by itself. A package that was told to show it or not goes by that
 /// and does not ask. `variable` reads the environment.
 pub fn by_itself(terminal: bool, variable: impl Fn(&str) -> Option<String>) -> bool {

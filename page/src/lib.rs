@@ -17,6 +17,7 @@
 
 pub mod actions;
 pub mod banner;
+pub mod dates;
 // The tests' shared support files name this crate as the crates beside it do.
 #[cfg(test)]
 extern crate self as blindapi_page;
@@ -39,6 +40,7 @@ use prompt::Prompt;
 use rules::{Case, Filled, Refusal};
 use snapshot::Page;
 use vault::Vault;
+use zeroize::Zeroize;
 
 /// One page, read for the model.
 #[derive(Clone, Debug, PartialEq)]
@@ -155,6 +157,14 @@ pub struct Outcome {
     pub filled: Filled,
 }
 
+/// The text in the form the control's own kind of date field takes ([`dates`]), where it is one and the
+/// text is not in that form already.
+fn in_its_form(case: &Case, action: &Action, text: &str) -> Option<String> {
+    let facts = case.facts.of(&action.control)?;
+    let kind = facts.kind.as_str();
+    (facts.tag == "input" && dates::KINDS.contains(&kind)).then(|| dates::for_field(kind, text, action.key() == Some("dob.us")))?
+}
+
 /// Check a step's actions against the rules and turn those that pass into browser calls.
 pub fn carry_out(case: &Case, actions: &[Action]) -> Outcome {
     let (verdicts, filled) = rules::judge_step(case, actions);
@@ -170,7 +180,16 @@ pub fn carry_out(case: &Case, actions: &[Action]) -> Outcome {
         match verdict.and_then(|()| {
             BrowserCall::of(action, case.page, case.vault).ok_or(Refusal::NoVaultEntry)
         }) {
-            Ok(call) => outcome.calls.push((action.clone(), call)),
+            Ok(mut call) => {
+                // A date goes into a browser's own date field in the one form that field takes.
+                if let BrowserCall::Type { text, .. } = &mut call {
+                    if let Some(mut made) = in_its_form(case, action, text) {
+                        std::mem::swap(text, &mut made);
+                        made.zeroize();
+                    }
+                }
+                outcome.calls.push((action.clone(), call))
+            }
             Err(refusal) => outcome.refused.push((action.clone(), refusal)),
         }
     }

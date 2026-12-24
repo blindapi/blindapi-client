@@ -15,7 +15,7 @@
 // module and the store, and are in no request, no error text and no log.
 
 import type * as Module from '../wasm/blindapi_wasm.js';
-import { fromModule } from './errors.js';
+import { UnusableError, fromModule } from './errors.js';
 import type { KeyWorkers } from './key-workers.js';
 import type { Live } from './live.js';
 import { Log } from './log.js';
@@ -133,12 +133,20 @@ export class Devices {
   readonly #keysAtOnce: boolean;
   readonly #workers?: LendWorkers;
   readonly #shows?: Shows;
+  readonly #keyRefused?: string;
+  /** The API key the client was given as one, which then has to be one. */
+  readonly #key?: string;
+  /** A token the client was given that is checked before it is installed (`account`): every
+   * one in a page, and an API key. */
+  #given?: string;
   #live?: Live;
   #token?: string;
   #wasm?: Promise<Wasm>;
   #loaded?: Wasm;
   readonly #devices = new Map<string, Module.Device>();
   readonly #lanes = new Map<string, Promise<unknown>>();
+  /** The lanes with a call under way. */
+  readonly #running = new Set<string>();
 
   constructor(
     base: string,
@@ -150,15 +158,20 @@ export class Devices {
     log = new Log(),
     workers?: LendWorkers,
     shows?: Shows,
+    keyRefused?: string,
+    asKey = false,
   ) {
     this.base = base;
     this.store = store;
     this.log = log;
     this.#load = load;
     this.#send = sender(fetch, log);
-    this.#token = token;
     this.#keysAtOnce = keysAtOnce;
     this.#shows = shows;
+    this.#keyRefused = keyRefused;
+    if (asKey) this.#key = token;
+    if (asKey || keyRefused !== undefined) this.#given = token;
+    else this.#token = token;
     // Asked once a key bundle, by the library.
     this.#workers =
       workers &&
@@ -219,6 +232,15 @@ export class Devices {
    */
   async account(): Promise<string | undefined> {
     this.#kept ??= (async () => {
+      const given = this.#given;
+      if (given !== undefined) {
+        this.#given = undefined;
+        // (One that can't be used here is an error of every call, and never installed.)
+        const refused = await this.refused(given);
+        if (refused) throw new UnusableError(refused);
+        if (this.#token === undefined) this.sign(given);
+        return;
+      }
       if (this.#token !== undefined) return;
       const kept = await this.store.get(ACCOUNT_FILE);
       if (kept === undefined) return;
@@ -229,8 +251,10 @@ export class Devices {
         return;
       }
       const same = typeof account.backend === 'string' && account.backend.replace(/\/+$/, '') === this.base;
+      // (An API key where none is taken, a page's, is not taken from the store either.)
+      if (!same || typeof account.token !== 'string' || !account.token || (await this.refused(account.token))) return;
       // Signed in meanwhile (a token given, a sign-in finished): that one stands.
-      if (same && typeof account.token === 'string' && account.token && this.#token === undefined) this.sign(account.token);
+      if (this.#token === undefined) this.sign(account.token);
     })();
     await this.#kept;
     return this.#token;
@@ -250,6 +274,33 @@ export class Devices {
 
   get token(): string | undefined {
     return this.#token;
+  }
+
+  /** Why `token` is not taken here, if it is not: spaces around it, an API key that is not
+   * whole, an API key where none is (a page), or the key the client was given as one that is
+   * none. The library tells a key from a device's sign-in, and a whole key from a part. */
+  async refused(token: string): Promise<string | undefined> {
+    const wasm = await this.wasm();
+    if (!token.trim()) return 'the API key or token is empty';
+    if (token !== token.trim()) return 'the API key or token has spaces around it: check how it was copied';
+    const key = wasm.isApiKey(token);
+    if (key && !wasm.isWholeApiKey(token)) return 'the API key is not whole: check that it was copied whole, or make a new one in the app';
+    if (key && this.#keyRefused !== undefined) return this.#keyRefused;
+    if (!key && token === this.#key) return 'the API key is not one made in the app: check that it was copied whole';
+    return undefined;
+  }
+
+  /** Whether the calls are signed with an API key, which the library tells from a device's
+   * sign-in. */
+  async signedWithKey(): Promise<boolean> {
+    const token = await this.account();
+    return token !== undefined && (await this.wasm()).isApiKey(token);
+  }
+
+  /** Stop what the devices of the lanes named so (`rest:`) are doing now, at their next
+   * request. A device with nothing under way is left alone. */
+  stop(lanes: string): void {
+    for (const lane of this.#running) if (lane.startsWith(lanes)) this.#devices.get(lane)?.stop();
   }
 
   /** The token that signs every device's calls from now on; with none, nobody is signed in. */
@@ -274,6 +325,8 @@ export class Devices {
     const turn = async (): Promise<T> => {
       const wasm = await this.wasm();
       await this.account();
+      const refused = this.#token !== undefined && (await this.refused(this.#token));
+      if (refused) throw new UnusableError(refused);
       let device = this.#devices.get(lane);
       if (!device) {
         try {
@@ -288,10 +341,13 @@ export class Devices {
         if (shown === 'nowhere') device.showNowhere();
         else device.showOn(this.#live.shown, shown === 'beside');
       }
+      this.#running.add(lane);
       try {
         return await work(device);
       } catch (thrown) {
         throw raised(thrown);
+      } finally {
+        this.#running.delete(lane);
       }
     };
     const after = this.#lanes.get(lane) ?? Promise.resolve();

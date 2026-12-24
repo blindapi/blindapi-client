@@ -146,6 +146,10 @@ pub trait Store {
     /// (a folder) lets nobody else read or write the thing between the two, so that what
     /// is counted in it ([`crate::tally`]) is never counted short; a store with one user
     /// needs no more than this, a read and then a write.
+    ///
+    /// `change` may be called more than once, as by a store that tries again where another write
+    /// came between, and each time it is given what is kept then: what the library passes depends
+    /// on nothing else.
     fn update(&mut self, name: &str, change: &mut dyn FnMut(Option<&[u8]>) -> Vec<u8>) -> Result<(), String> {
         let kept = Store::get(self, name)?.map(Zeroizing::new);
         Store::put(self, name, &Zeroizing::new(change(kept.as_ref().map(|kept| &kept[..]))))

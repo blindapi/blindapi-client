@@ -164,23 +164,22 @@ export class Sessions {
   /** @internal End the session this client opened, if it is still the account's open one. */
   async endWhatWasOpened(): Promise<void> {
     const opened = this.opened;
-    this.opened = undefined;
     if (!opened) return;
+    // (Forgotten only once it is over: one whose end failed can be ended again.)
     const current = await this.current();
-    if (!current) return;
-    const now = await this.#devices.run(this.openedBy, async (device) => device.sessionNow(opened.json()));
-    if (current.id === now) await this.end(current);
+    if (current && current.id === (await this.#devices.run(this.openedBy, async (device) => device.sessionNow(opened.json())))) await this.end(current);
+    if (this.opened === opened) this.opened = undefined;
   }
 
-  /** @internal The same as the program ends, when nobody is left to hear an error: what went
-   * wrong is a line for whoever logs, since the session then keeps its machine. Whether it
-   * went right. */
-  async endWithProgram(): Promise<boolean> {
+  /** @internal The same as the program ends, when nobody is left to hear an error: with `last`
+   * (no more tries after this one), what went wrong is a line for whoever logs, since the
+   * session then keeps its machine. Whether it went right. */
+  async endWithProgram(last = true): Promise<boolean> {
     try {
       await this.endWhatWasOpened();
       return true;
     } catch (failure) {
-      this.#devices.log.say('warn', 'blindapi.session', `the session was not ended with the program (${(failure as Error).message}): one left alone ends after a few idle minutes`);
+      if (last) this.#devices.log.say('warn', 'blindapi.session', `the session was not ended with the program (${(failure as Error).message}): one left alone ends after a few idle minutes`);
       return false;
     }
   }

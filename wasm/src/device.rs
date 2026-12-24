@@ -286,6 +286,8 @@ fn session_json(session: &blindapi::Session) -> String {
         "idle_ends_at": session.idle_ends_at,
         "ended_at": session.ended_at,
         "plan": session.plan,
+        // (The keys it is with, which the library checks again when it is handed back.)
+        "bundle": session.bundle,
         "words": session.describe(),
         "cold_start": session.cold_start(),
         "explains_wait": session.explain_wait && session.cold_start().is_some(),
@@ -524,6 +526,14 @@ impl Device {
             core = core.with_part_maker(crate::workers::lend(workers));
         }
         Ok(Device { core: Rc::new(RefCell::new(core)), model: model.to_string(), stopped })
+    }
+
+    /// Stop the call under way at its next request, as a callback of the caller's that threw
+    /// would: nothing more is sent, what has arrived stays, and the call's promise rejects. For
+    /// an upload beside the program's work that nobody waits for, once the program is at its
+    /// end.
+    pub fn stop(&self) {
+        self.stopped.unless(Err(js_sys::Error::new("the upload was stopped as the program ended").into()));
     }
 
     // The account.

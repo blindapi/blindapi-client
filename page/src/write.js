@@ -109,9 +109,14 @@ async (el, text) => {
     const sorted = (words) => [...words].sort().join('');
     return short === long || ([short, long].every((one) => /^\d{7,}$/.test(one)) && (long.endsWith(short) || sorted(short) === sorted(long)));
   };
+  // A field of the browser's own for a date or a time keeps its value in one form, and may write it shorter
+  // than it was given (no seconds where they are none): it holds what it was given or nothing. (Only the
+  // seconds go, and only where they are nought: `09:00` stays `09:00`.)
+  const timeless = (words) => words.replace(/(\d\d:\d\d):00(\.0+)?$/, '$1');
   const there = () => {
     const now = holds();
     if (now === text) return true;
+    if (PICKED.includes(type)) return now !== '' && timeless(now) === timeless(text);
     if (exact || now === '') return false;
     if (before.includes(now) && !alike(now)) return false;
     // What this text has put into the next boxes counts, and never what was there: one sign of a code in each,

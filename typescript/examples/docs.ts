@@ -17,6 +17,12 @@ export async function signIn(): Promise<BlindAPI> {
   return client;
 }
 
+export function apiKey(): BlindAPI {
+  // A key made in the app signs a program's calls. Keep it out of the code, like a password.
+  const client = new BlindAPI({ baseUrl: 'https://api.example', apiKey: process.env.BLINDAPI_API_KEY });
+  return client;
+}
+
 export async function signInShown(show: (offer: SignInOffer) => void): Promise<BlindAPI> {
   const client = new BlindAPI({ baseUrl: 'https://api.example' });
   // A program with its own way of showing the address and the code is given them.

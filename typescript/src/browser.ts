@@ -4,7 +4,7 @@
 import init, * as wasm from '../wasm/blindapi_wasm.js';
 import { Client } from './client.js';
 import type { ClientOptions } from './client.js';
-import { StoreError } from './errors.js';
+import { StoreError, UnusableError } from './errors.js';
 import { keyWorkers } from './key-workers.js';
 import { notKept } from './store.js';
 import type { Room, Store } from './store.js';
@@ -260,6 +260,9 @@ function same(one: Uint8Array | Wrapped | undefined, other: Uint8Array | Wrapped
   return a.length === b.length && a.every((byte, at) => byte === b[at]);
 }
 
+/** An API key in a page is one that anybody who opens the page can read. */
+const KEY_REFUSED = 'an API key is for a program that runs by itself, not for a page: anybody who opens the page can read it. A page signs in (signIn)';
+
 export interface BlindAPIOptions extends Omit<ClientOptions, 'store'> {
   /** Where the device keeps its things, instead of this origin's IndexedDB. */
   store?: Store;
@@ -272,10 +275,12 @@ export interface BlindAPIOptions extends Omit<ClientOptions, 'store'> {
  */
 export class BlindAPI extends Client {
   constructor(options: BlindAPIOptions) {
+    if ((options as { apiKey?: unknown }).apiKey !== undefined) throw new UnusableError(KEY_REFUSED);
     // A page shows a sign-in's address and code itself (`onOffer`): nobody reads its console.
     super({ ...options, store: options.store ?? new IndexedDBStore() }, load, {
       deviceName: 'a browser',
       workers: async () => keyWorkers(await compiled()),
+      keyRefused: KEY_REFUSED,
     });
   }
 }

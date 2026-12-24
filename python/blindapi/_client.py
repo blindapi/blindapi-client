@@ -91,8 +91,9 @@ class RestUpload:
 
     Where the service takes a device's keys in two uploads, ``device.set_up()`` returns
     after the smaller first one and starts this. Requests do not wait for it. A program that
-    ends before it does ends its session and stays until it is through; Ctrl-C ends that
-    wait at once, whatever has arrived stays, and the next ``set_up`` carries on.
+    ends before it does ends its session; where it asked to see its progress it stays until
+    this is through (Ctrl-C ends that wait at once), and elsewhere it doesn't. Whatever has
+    arrived stays, and the next ``set_up`` carries on.
 
     ``outcome`` is ``None`` while it runs, then one of ``arrived``, ``not_needed``,
     ``gone`` (the account's keys are no longer this device's), ``refused`` (the service
@@ -223,8 +224,10 @@ _uploads: "weakref.WeakSet[RestUpload]" = weakref.WeakSet()
 def _end_at_exit() -> None:
     """The program is ending. First the sessions its clients opened: one try to end them, so
     that their machine does not run on, and never a wait of more than a few seconds for it.
-    Then the keys that are still going up, however long they take: a device sends them once.
-    Ctrl-C leaves at once; what has arrived stays, and the next run carries on."""
+    Then the keys that are still going up: where the program asked to see its progress, it
+    stays for them, however long they take, and shows how far they are; Ctrl-C leaves at
+    once. Elsewhere it doesn't stay. Either way what has arrived stays, and the next run
+    carries on."""
     ended = []
 
     def end(held: "Sessions") -> None:
@@ -232,23 +235,40 @@ def _end_at_exit() -> None:
             held._end_what_was_opened()
             ended.append(held)
         except Exception as failed:  # noqa: BLE001 - a transport of the caller's own raises what it likes
-            # A line for who logs, and no traceback under a program that did its work.
-            session_log.warning("the session was not ended with the program (%s): one left alone ends after a few idle minutes", failed)
+            # A line for who logs, and no traceback under a program that did its work. Only the
+            # kind of error: a transport of the caller's own may have put anything in its words.
+            session_log.warning("the session was not ended with the program (%s): one left alone ends after a few idle minutes", type(failed).__name__)
 
     open_ = set(_ended_with_program.values())
     ending = [threading.Thread(target=end, args=(held,), daemon=True) for held in open_]
     sending = [upload for upload in list(_uploads) if not upload.done]
     try:
+        started = []
         for thread in ending:
-            thread.start()
+            try:
+                thread.start()
+                started.append(thread)
+            except RuntimeError:
+                # A Python that starts no more threads while it ends: the session is left, and
+                # ends by itself after some idle minutes. Ending it here could keep the program
+                # from ending for as long as the service or the caller's transport takes.
+                session_log.warning("the session was not ended with the program: one left alone ends after a few idle minutes")
         until = time.monotonic() + 5
-        for thread in ending:
+        for thread in started:
             thread.join(max(0.0, until - time.monotonic()))
-        if len(ended) == len(open_) and any(upload._ends_session for upload in sending):
+        # (Looked at after the sessions: one may have finished meanwhile.)
+        staying = [upload for upload in sending if upload._display.on and not upload.done]
+        if staying and len(ended) == len(open_) and any(upload._ends_session for upload in staying):
             session_log.info(_native.still_sending())
-        for upload in sending:
+        for upload in staying:
             with upload._display.staying():
                 upload._thread.join()
+        # (Looked at again: one may have finished while the others were waited for.)
+        leaving = [upload for upload in sending if not upload._display.on and not upload.done]
+        if leaving:
+            session_log.info(_native.keys_cut_short())
+        for upload in leaving:
+            upload.stop(timeout=0)
     except KeyboardInterrupt:
         for upload in sending:
             upload.stop(timeout=0)
@@ -588,12 +608,49 @@ class Sessions:
         self._opened = None
 
 
+def _credential(api_key: Optional[str], token: Optional[str]) -> Optional[str]:
+    """What signs the calls: what was passed, then ``BLINDAPI_API_KEY``, then ``BLINDAPI_TOKEN``.
+    One that was passed and can't be used is an error, never a reason to take another; its words
+    hold nothing of it."""
+    not_a_key = f"is not an API key: those are {_native.API_KEY_PREFIX} and 49 letters and digits"
+    for name, given in (("api_key", api_key), ("token", token)):
+        if given is not None and not given.strip():
+            raise ValueError(f"{name} is empty")
+        if given is not None and given != given.strip():
+            raise ValueError(f"{name} has spaces around it")
+    if api_key is not None and token is not None:
+        raise ValueError("pass api_key or token, not both")
+    if api_key is not None:
+        chosen, named = api_key, "api_key"
+    elif token is not None:
+        chosen, named = token, "token"
+    else:
+        # A variable that is set and empty is a mistake (a secret that wasn't there), never a
+        # reason to take another credential.
+        for name in ("BLINDAPI_API_KEY", "BLINDAPI_TOKEN"):
+            if name in os.environ and not os.environ[name].strip():
+                raise ValueError(f"{name} is set but empty")
+        named = "BLINDAPI_API_KEY" if "BLINDAPI_API_KEY" in os.environ else "BLINDAPI_TOKEN"
+        chosen = os.environ.get(named)
+        if chosen is None:
+            return None
+    if chosen != chosen.strip():
+        raise ValueError(f"{named} has spaces around it")
+    # What is meant as a key, by its beginning, has a key's whole form, wherever it was given.
+    if (named in ("api_key", "BLINDAPI_API_KEY") or chosen.startswith(_native.API_KEY_PREFIX)) and not _native.well_formed_api_key(chosen):
+        raise ValueError(f"{named} {not_a_key}")
+    return chosen
+
+
 class BlindAPI:
     """A BlindAPI account, on this device.
 
-    ``base_url`` is the service's address and ``token`` signs the account's calls (it comes
-    from ``sign_in``; keep it as you would a password). Without them the client reads
-    ``BLINDAPI_BASE_URL`` and ``BLINDAPI_TOKEN``. ``home`` is the folder this device keeps
+    ``base_url`` is the service's address and ``api_key`` signs the account's calls: a key made
+    in the app, for a program that runs by itself. ``token`` is a device's sign-in, from
+    ``sign_in``, and does the same; give one of the two, and keep either as you would a
+    password. Without them the client reads ``BLINDAPI_BASE_URL``, then ``BLINDAPI_API_KEY``
+    or else ``BLINDAPI_TOKEN``, and else the sign-in kept in ``home``: what the program passes
+    comes first, then the API key, then the token. ``home`` is the folder this device keeps
     its secret key in: ``$BLINDAPI_HOME``, or ``~/.blindapi``.
 
     Use it in a ``with`` block (``with BlindAPI(...) as client:``): a request opens a
@@ -637,6 +694,7 @@ class BlindAPI:
         self,
         base_url: Optional[str] = None,
         *,
+        api_key: Optional[str] = None,
         token: Optional[str] = None,
         home: Union[str, os.PathLike, _Home] = DEFAULT_HOME,
         transport: Optional[Transport] = None,
@@ -651,13 +709,13 @@ class BlindAPI:
             home = os.environ.get("BLINDAPI_HOME") or Path.home() / ".blindapi"
         home = Path(home).expanduser()
         base_url = base_url or os.environ.get("BLINDAPI_BASE_URL")
-        token = token or os.environ.get("BLINDAPI_TOKEN")
+        token = _credential(api_key, token)
         # The sign-in this folder keeps (``client.sign_in()``, or the ``blindapi`` command's
-        # ``sign-in``) is used where no token was given, for the service it was made with.
+        # ``sign-in``) is used where no token was given, for the service it was made with. A
+        # token or key given here never goes to that service unless it is named.
         kept = _native.kept_account(home)
-        if kept is not None and (base_url is None or base_url.rstrip("/") == kept[0].rstrip("/")):
-            base_url = base_url or kept[0]
-            token = token or kept[1]
+        if token is None and kept is not None and (base_url is None or base_url.rstrip("/") == kept[0].rstrip("/")):
+            base_url, token = base_url or kept[0], kept[1]
         if not base_url:
             raise ValueError(
                 "no service address: pass base_url or set BLINDAPI_BASE_URL, or sign this "
@@ -804,9 +862,11 @@ class BlindAPI:
 
     def sign_out(self) -> None:
         """End this sign-in on the service's side and forget it in the ``home`` folder.
-        The secret key stays on the device."""
-        self._native.sign_out()
-        self._native.forget_account()
+        The secret key stays on the device. A client signed with an API key only stops using
+        it: the key stays valid for other programs, and is revoked in the app."""
+        if not (self.token or "").startswith(_native.API_KEY_PREFIX):
+            self._native.sign_out()
+            self._native.forget_account()
         for device in self._models.values():
             device.unsign()
 

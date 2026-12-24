@@ -258,6 +258,11 @@ impl Drop for Stage {
 }
 
 impl Stage {
+    /// The id of the bundle this renewal sends, once it has asked the service to put it in place.
+    pub(crate) fn asked_for(&self) -> Option<&str> {
+        self.asked.then_some(self.upload.bundle.as_str())
+    }
+
     /// The note with something changed in it.
     fn with(&self, change: impl FnOnce(&mut Stage)) -> Option<Stage> {
         let mut changed = self.clone();
@@ -358,12 +363,16 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             return Err(Error::NotSignedIn);
         }
         let (mut lines, shown) = (SetUpLines::new(), self.shown.clone());
+        // (A set-up that runs this has said why already, where `why_told`.)
+        let why_told = self.why_told;
+        // (In a set-up, which somebody waits for, its upload is told as a set-up's is.)
+        let in_set_up = self.quiet.load(std::sync::atomic::Ordering::Relaxed);
         let mut tell = move |renewal: Renewal| {
-            if let Some(line) = renewal.line(&mut lines) {
+            if let Some(line) = renewal.line(&mut lines).filter(|_| !(why_told && matches!(renewal, Renewal::Due(_)))) {
                 // Its start and its end, as with the rest of the keys: it mostly runs while
                 // its user does something else.
                 let level = match &renewal {
-                    Renewal::Upload(Progress::Uploading { sent, .. }) if *sent > 0 => log::Level::Debug,
+                    Renewal::Upload(Progress::Uploading { sent, .. }) if *sent > 0 && !in_set_up => log::Level::Debug,
                     _ => log::Level::Info,
                 };
                 log::log!(target: logs::SETUP, level, "{line}");
@@ -788,6 +797,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 done: false,
                 digest: None,
                 seeds: SEEDS,
+                key: Some(id_of(secret)),
             },
             standby: registered.standby,
             asked: false,

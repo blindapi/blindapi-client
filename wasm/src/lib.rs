@@ -57,6 +57,7 @@ pub(crate) fn thrown(error: Error) -> JsValue {
     let (kind, refusal) = match &error {
         Error::Unreachable(_) => ("unreachable", None),
         Error::NotSignedIn => ("not_signed_in", None),
+        Error::ApiKey(_) => ("api_key", None),
         Error::NotFound => ("not_found", None),
         Error::Refused(refusal) => ("refused", Some(refusal.clone())),
         Error::Backend(_) => ("protocol", None),
@@ -123,6 +124,18 @@ pub(crate) fn task_with(text: &str, vault_json: &str, options_json: &str) -> Res
 #[wasm_bindgen(js_name = testOnly)]
 pub fn test_only() -> bool {
     blindapi::crypto::TEST_ONLY
+}
+
+/// Whether a token is an API key made in the app rather than a device's sign-in.
+#[wasm_bindgen(js_name = isApiKey)]
+pub fn is_api_key(token: &str) -> bool {
+    blindapi::Token::new(token).is_api_key()
+}
+
+/// Whether a token is a whole API key: the form a key made in the app has, and no part of one.
+#[wasm_bindgen(js_name = isWholeApiKey)]
+pub fn is_whole_api_key(token: &str) -> bool {
+    blindapi::well_formed_api_key(token)
 }
 
 /// The library's sentence for a program that has ended its session and stays until the

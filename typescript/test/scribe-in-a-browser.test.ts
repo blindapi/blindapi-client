@@ -55,7 +55,7 @@ async function signIn(more: string, answers: FixturePage[], options: TaskOptions
   const service = new FakeService(PARAMS, undefined, FORMS);
   const store = new MemoryStore();
   await answering(service, store, answers, PARAMS);
-  const client = new BlindAPI({ baseUrl: service.base, token: 'made-up', store, fetch: service.fetch });
+  const client = new BlindAPI({ baseUrl: service.base, token: 'a-test-token-c41f9e0b72', store, fetch: service.fetch });
   const page = await (await chrome.newContext()).newPage();
   try {
     await prepared(page);
@@ -115,7 +115,7 @@ test('a login is typed only where the driver says that the field is on its site'
       const service = new FakeService(PARAMS, undefined, FORMS);
       const store = new MemoryStore();
       await answering(service, store, [FORM], PARAMS);
-      const client = new BlindAPI({ baseUrl: service.base, token: 'made-up', store, fetch: service.fetch });
+      const client = new BlindAPI({ baseUrl: service.base, token: 'a-test-token-c41f9e0b72', store, fetch: service.fetch });
       const result = await client.scribe.run(new Telling(page), FORM.task, VAULT, { wholePage: true, maxSteps: 1 });
       assert.deepEqual([result.calls, await page.inputValue('#f-email'), await page.inputValue('#f-password'), site.submitted], [0, '', '', []], String(why));
       assert.ok(result.heldBack.some((held) => why.test(held.why)), JSON.stringify(result.heldBack));
@@ -183,7 +183,7 @@ test('whatever a driver throws, what was typed is not in the error that comes ou
       const service = new FakeService(PARAMS, undefined, FORMS);
       const store = new MemoryStore();
       await answering(service, store, [FORM], PARAMS);
-      const client = new BlindAPI({ baseUrl: service.base, token: 'made-up', store, fetch: service.fetch });
+      const client = new BlindAPI({ baseUrl: service.base, token: 'a-test-token-c41f9e0b72', store, fetch: service.fetch });
       const browser = new Failing(page);
       browser.fails = fails;
       const task = client.scribe.task(FORM.task, VAULT, { wholePage: true, maxSteps: 1 });
@@ -289,7 +289,7 @@ test('a task whose hold cannot be put on, or not be kept on, ends before anythin
     const service = new FakeService(PARAMS, undefined, FORMS);
     const store = new MemoryStore();
     await answering(service, store, [FORM, FORM], PARAMS);
-    const client = new BlindAPI({ baseUrl: service.base, token: 'made-up', store, fetch: service.fetch });
+    const client = new BlindAPI({ baseUrl: service.base, token: 'a-test-token-c41f9e0b72', store, fetch: service.fetch });
     try {
       await page.goto(`${site.url}/signin`);
       const ended = await client.scribe.run(new PlaywrightBrowser(page), FORM.task, VAULT, { wholePage: true }).then(

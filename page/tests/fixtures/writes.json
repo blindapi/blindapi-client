@@ -70,6 +70,76 @@
   "answer": "written"
  },
  {
+  "what": "a time with its seconds at nought",
+  "page": "<input id=p type=time>",
+  "text": "09:30:00",
+  "holds": "09:30:00",
+  "answer": "written"
+ },
+ {
+  "what": "a date and time without its seconds",
+  "page": "<input id=p type=datetime-local>",
+  "text": "1991-04-23T09:30:00",
+  "holds": "1991-04-23T09:30",
+  "answer": "written"
+ },
+ {
+  "what": "a date and time on the hour",
+  "page": "<input id=p type=datetime-local>",
+  "text": "1991-04-23T09:00:00",
+  "holds": "1991-04-23T09:00",
+  "answer": "written"
+ },
+ {
+  "what": "a date and time at midnight",
+  "page": "<input id=p type=datetime-local>",
+  "text": "1991-04-23T00:00:00.000",
+  "holds": "1991-04-23T00:00",
+  "answer": "written"
+ },
+ {
+  "what": "a time on the hour",
+  "page": "<input id=p type=time>",
+  "text": "09:00",
+  "holds": "09:00",
+  "answer": "written"
+ },
+ {
+  "what": "a time with seconds",
+  "page": "<input id=p type=time step=1>",
+  "text": "09:30:15",
+  "holds": "09:30:15",
+  "answer": "written"
+ },
+ {
+  "what": "a month",
+  "page": "<input id=p type=month>",
+  "text": "2029-07",
+  "holds": "2029-07",
+  "answer": "written"
+ },
+ {
+  "what": "a date, and the focus goes to another field",
+  "page": "<input id=p type=date><input id=o><script>p.addEventListener('focus',()=>{o.focus()})</script>",
+  "text": "1991-04-23",
+  "holds": "1991-04-23",
+  "answer": "written"
+ },
+ {
+  "what": "a time, and the focus goes to another field",
+  "page": "<input id=p type=time><input id=o><script>p.addEventListener('focus',()=>{o.focus()})</script>",
+  "text": "21:30",
+  "holds": "21:30",
+  "answer": "written"
+ },
+ {
+  "what": "a date that the page changes",
+  "page": "<input id=p type=date><script>p.addEventListener('change',()=>{p.value='2000-01-01'})</script>",
+  "text": "1991-04-23",
+  "holds": "2000-01-01",
+  "answer": "The control did not take the value."
+ },
+ {
   "what": "a date that is none",
   "page": "<input id=p type=date>",
   "text": "23.4.1991",

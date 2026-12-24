@@ -140,12 +140,29 @@ export interface Surrounds {
   /** What makes the device's keys beside the client, where there is such a thing: a page's
    * web workers. They are handed the secret key. */
   workers?: LendWorkers;
-  /** Told of every upload of keys that goes on beside the client's work, and of what says a
-   * line for it (the library's own sentences): `say` once the program's sessions have ended,
-   * and `cutShort`, which waits for nothing, where the program ends before the upload does. */
-  uploading?: (upload: Promise<unknown>, say: () => void, cutShort: () => void) => void;
+  /** Told of every upload of keys that goes on beside the client's work, unasked for (not one a
+   * caller waits for, as `setUp`'s `rest: 'wait'` and `sendRest` are). */
+  uploading?: (beside: Beside) => void;
   /** The display of how far things are, where a person watches. */
   shows?: Shows;
+  /** Why an API key is refused here, where it is (in a page anybody can read it). */
+  keyRefused?: string;
+  /** Whether the token was given as an API key, which it then has to be. */
+  asKey?: boolean;
+}
+
+/** An upload of keys beside the client's work, as the client's surroundings are told of it. */
+export interface Beside {
+  upload: Promise<unknown>;
+  /** Says, once the program's sessions have ended, that it stays for the upload (the
+   * library's sentence), and shows the upload where there is a display. */
+  say: () => void;
+  /** Says that the upload is cut short (the library's sentence): the program ends first. */
+  cutShort: () => void;
+  /** Stops the upload at its next request; what has arrived stays. */
+  stop: () => void;
+  /** Whether the program has read `device.rest` for it, and so may be waiting for it. */
+  awaited: () => boolean;
 }
 
 /** The model whose device makes the account's own calls, which are no model's. */
@@ -191,7 +208,7 @@ export class Client {
     this.#surrounds = surrounds;
     const send = options.fetch ?? globalThis.fetch.bind(globalThis);
     const log = new Log(options.logger, options.logLevel);
-    this.#devices = new Devices(this.baseUrl, options.store, load, send, options.token, options.keysAtOnce ?? false, log, surrounds.workers, surrounds.shows);
+    this.#devices = new Devices(this.baseUrl, options.store, load, send, options.token, options.keysAtOnce ?? false, log, surrounds.workers, surrounds.shows, surrounds.keyRefused, surrounds.asKey);
     const { uploading } = surrounds;
     const cutShort = () => this.#devices.cutShort();
     // The module is there by the time any keys are sent.
@@ -202,7 +219,7 @@ export class Client {
       live.shown.staying();
       await live.during(() => upload);
     };
-    this.device = new Device(this.#devices, options.onSetUp, uploading && ((upload) => uploading(upload, () => void stillSending(upload), cutShort)));
+    this.device = new Device(this.#devices, options.onSetUp, uploading && ((upload, awaited, stop) => uploading({ upload, say: () => void stillSending(upload), cutShort, stop, awaited })));
     this.sessions = new Sessions(this.#devices);
     const around: Surroundings = {
       devices: this.#devices,
@@ -323,14 +340,29 @@ export class Client {
       shown,
     )) as [string, string, string | undefined];
     if (token === undefined) throw new UnusableError('the sign-in was finished and the device has no token');
+    // (What the service hands back is taken only if it may be taken here: no API key in a page.)
+    const refused = await devices.refused(token);
+    if (refused) {
+      // (The device that finished the sign-in holds it: it goes, with the others.)
+      devices.sign(undefined);
+      throw new UnusableError(refused);
+    }
     devices.sign(token);
     if (options.keep ?? true) await devices.keepAccount();
     return { account, expiresAt };
   }
 
   /** End this sign-in on the service's side and forget it in the store. The secret key
-   * stays on the device. */
+   * stays on the device. A client signed with an API key only stops using it: the key stays
+   * valid for other programs (it is revoked in the app), and the store is left as it is. */
   async signOut(): Promise<void> {
+    // Nobody signed in, or signed out already: nothing to end, and nothing kept is touched.
+    const token = await this.#devices.account();
+    if (token === undefined) return;
+    // A credential that is not taken here leaves everything as it is, the kept sign-in too.
+    const refused = await this.#devices.refused(token);
+    if (refused) throw new UnusableError(refused);
+    if (await this.#devices.signedWithKey()) return this.#devices.sign(undefined);
     try {
       await this.#devices.run(ACCOUNT, (device) => device.signOut(), 'account');
     } finally {

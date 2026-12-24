@@ -271,7 +271,9 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let mut earlier = None;
         let mut there = false;
         let salt = kept[..SALT].to_vec();
+        // (A store may call this more than once, each time with what it holds then.)
         let mut keep = |now: Option<&[u8]>| {
+            earlier = None;
             let mut table = now.map(<[u8]>::to_vec).unwrap_or_default();
             there = is_one(&table) && table[..SALT] == salt[..];
             if there {

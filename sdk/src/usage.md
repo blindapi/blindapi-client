@@ -22,7 +22,7 @@ No level says the secret key, the token, a vault value, the text sent or what ca
 
 Each command is for one model: `step` for `scribe`, `find` for `tacet`, `teach` and
 `classify` for `cascade`, `embed` for `amber`. `--model NAME` names another (`find --model heron`), and names
-the model for `setup`. `status` and `rest` speak for the folder: every model it is set
+the model for `setup`, which needs one where the service has several. `status` and `rest` speak for the folder: every model it is set
 up for, or the one named with `--model`. A model is named without its number. The
 fast one of a job is `tacet-fast`, `heron-fast` or `cascade-fast`, where the service has
 it. `blindapi --help` prints this.
@@ -75,6 +75,12 @@ script, since the service learns from it that its earlier reply could not be use
 Everything is kept in one folder that only its owner can read: `--home DIR`, or
 `$BLINDAPI_HOME`, or `~/.blindapi`. The secret key and the account's token are in it and
 are never printed; neither is any value of the vault (a step names the vault's entry).
+
+A program that runs by itself (a server, a job, CI) can be signed with an API key made in
+the app in place of a sign-in: `$BLINDAPI_API_KEY`, with the service's address in
+`--backend URL` or `$BLINDAPI_BASE_URL`. It is used before the folder's sign-in and is never
+printed. Its folder keeps the secret key as any other does: give it one that stays, or each
+new machine makes and sends its keys again.
 
 `sign-in` prints an address on the service and a short code. Open the address in a
 browser, on this computer or any other, sign in there, enter the code and check that

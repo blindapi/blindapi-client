@@ -7,6 +7,7 @@ export { Device, describeProgress } from './device.js';
 export type { KeysHeld, RestResult, RestSettled, SetupProgress } from './device.js';
 export { Model, Session, Sessions } from './sessions.js';
 export {
+  ApiKeyError,
   BlindAPIError,
   CapacityError,
   KeyRetiredError,

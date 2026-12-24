@@ -15,6 +15,7 @@ use crate::api::PageState;
 use crate::wire::TOO_LONG;
 use crate::class::{Class, Work, MODELS};
 use crate::error::Error;
+use crate::gone;
 use crate::logs;
 use crate::model_files::{self, ModelFile};
 use crate::onward::file_of;
@@ -91,6 +92,8 @@ struct Moved {
     to: String,
     /// The release that one is with.
     release: Option<String>,
+    /// And the bundle, as its last answer said, where it says.
+    bundle: Option<String>,
 }
 
 /// What the release was when its files were fetched.
@@ -214,6 +217,10 @@ pub struct Core<T: AsyncTransport, S: AsyncStore> {
     pub(crate) by_itself: Option<u64>,
     /// Somebody asked for the keys that are being sent ([`crate::gone`]).
     pub(crate) asked_for: bool,
+    /// While a set-up runs a renewal: the renewal says each line itself, in its own words, and the
+    /// set-up only passes them on ([`logs::said`]). With `why_told`, the set-up has said why already.
+    pub(crate) quiet: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) why_told: bool,
 }
 
 /// A request on its way, for the log and for whoever watches: what it is called, what it is
@@ -268,6 +275,8 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             mended: None,
             by_itself: None,
             asked_for: false,
+            quiet: Default::default(),
+            why_told: false,
         })
     }
 
@@ -377,7 +386,12 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         self.api.token()
     }
 
+    /// Ends a device's sign-in on the service's side. An API key is not ended so: other programs
+    /// may use it, and it is revoked in the app. Then nothing is asked.
     pub async fn sign_out(&mut self) -> Result<(), Error> {
+        if self.api.token().is_some_and(Token::is_api_key) {
+            return Ok(());
+        }
         self.api.sign_out().ask(&self.transport).await
     }
 
@@ -425,7 +439,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     }
 
     async fn set_up_onto(&mut self, any_encoder: bool, tell: impl FnMut(Progress)) -> Result<(), Error> {
-        let mut tell = logs::said(tell, false, self.shown.clone());
+        let mut tell = logs::said(tell, false, self.shown.clone(), Some(self.quiet.clone()));
         // Before anything is made or kept: keys are for an account.
         if !self.api.signed_in() {
             return Err(Error::NotSignedIn);
@@ -476,7 +490,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 if let Some(chain) = chain.filter(|_| used) {
                     // (Unless the class has gone on already, with another of its models or
                     // before the folder was put back: its key is there, and this one only goes.)
-                    if !self.has_left(class, &chain).await? && self.renewed_by_set_up(any_encoder, &mut tell).await? == Renewed::Done {
+                    if !self.has_left(class, &chain).await? && self.renewed_by_set_up(any_encoder, false, &mut tell).await? == Renewed::Done {
                         return Ok(());
                     }
                     left = Some(chain);
@@ -501,11 +515,15 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             let (_, tally) = tally::of_key(&mut self.store, class, chain.secret_id(), &id_of(&secret)).await?;
             if let Some(retired) = tally.retired {
                 tell(Progress::KeyRetired(retired.words()));
-                self.renewed_by_set_up(any_encoder, &mut tell).await?;
+                self.renewed_by_set_up(any_encoder, true, &mut tell).await?;
                 return Ok(());
             }
         }
-        let secret = match self.secret(class, &chain).await? {
+        let kept_secret = self.secret(class, &chain).await?;
+        // A program signed with an API key whose folder is new: on a machine that is set up anew
+        // each time (a container whose folder is not kept), every start sends all keys again.
+        let anew = kept_secret.is_none() && self.api.token().is_some_and(Token::is_api_key);
+        let secret = match kept_secret {
             Some(secret) => secret,
             None => {
                 self.enough_room(0).await?;
@@ -534,6 +552,12 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 secret
             }
         };
+        let mut tell = |progress: Progress| {
+            if anew && matches!(progress, Progress::Replaces(_)) {
+                log::warn!(target: logs::SETUP, "This folder had no keys yet, so this device sends all of its keys again, and they replace the ones the account had. A program signed with an API key on a machine that starts anew each time (a container, a job) does this at every start: keep its folder ($BLINDAPI_HOME) on a disk that stays.");
+            }
+            tell(progress);
+        };
         if let Bundled::Gone(why) = self.bundle(class, &release, &chain, first.as_ref(), &secret, &mut tell).await? {
             return self.set_up_after_gone(class, &chain, &secret, why, any_encoder, &mut tell).await;
         }
@@ -542,8 +566,9 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         Ok(())
     }
 
-    /// A renewal that a set-up runs, told as a set-up's progress.
-    pub(crate) async fn renewed_by_set_up(&mut self, any_encoder: bool, tell: &mut impl FnMut(Progress)) -> Result<Renewed, Error> {
+    /// A renewal that a set-up runs, told as a set-up's progress. `why_told` where the set-up has said
+    /// why already: each line is said once.
+    pub(crate) async fn renewed_by_set_up(&mut self, any_encoder: bool, why_told: bool, tell: &mut impl FnMut(Progress)) -> Result<Renewed, Error> {
         let mut drawn = false;
         let sent = |renewal: Renewal| {
             if let Renewal::Upload(progress) = renewal {
@@ -553,7 +578,12 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 tell(progress);
             }
         };
-        let renewed = self.renew_onto(any_encoder, true, async |_| {}, sent).await?;
+        let quiet = self.quiet.clone();
+        quiet.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.why_told = why_told;
+        let renewed = self.renew_onto(any_encoder, true, async |_| {}, sent).await;
+        (quiet.store(false, std::sync::atomic::Ordering::Relaxed), self.why_told = false);
+        let renewed = renewed?;
         if renewed == Renewed::Done {
             tell(Progress::Ready);
         }
@@ -989,7 +1019,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         changed |= self.last_key.as_ref().is_some_and(|last| *last != key);
         if changed {
             let next = self.session_after(true, |_| {}).await?;
-            self.moved = Some(Moved { from: session.id.clone(), to: next.id, release: next.release });
+            self.moved = Some(Moved { from: session.id.clone(), to: next.id, release: next.release, bundle: next.bundle });
         }
         self.last_key = Some(key);
         // And the files are the ones of the release that serves it.
@@ -997,7 +1027,17 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             Some(moved) if moved.from == session.id => moved.release.clone(),
             _ => session.release.clone(),
         };
-        self.on_release_of(served.as_deref()).await
+        self.on_release_of(served.as_deref()).await?;
+        // Last, before anything is counted or sealed: the session it goes to is with the bundle of the
+        // key now in use, whichever session the caller has and however it came by it, and the one the
+        // library opened in its place as its last answer named it ([`crate::gone`]).
+        let mut effective = session.clone();
+        if let Some(moved) = self.moved.as_ref().filter(|moved| moved.from == session.id) {
+            (effective.id, effective.bundle) = (moved.to.clone(), moved.bundle.clone());
+        }
+        let loaded = self.loaded.as_ref().expect("just loaded");
+        let (class, key) = (loaded.kept.class()?, loaded.key.clone());
+        self.session_is_ours(class, &key, &effective).await
     }
 
     /// The id of the session that stands for `session` now: its own, or that of the one the
@@ -1075,6 +1115,8 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// whose wait is worded as what it is.
     async fn session_after(&self, switching: bool, mut tell: impl FnMut(&Session)) -> Result<Session, Error> {
         let mut session = self.open_session().await?;
+        // Whether the request made it, kept for the whole wait: later answers don't say.
+        let (made, created) = (session.id.clone(), session.created);
         let now = || self.clock.map(|clock| clock());
         let since = |then: Option<f64>| Some((now()? - then?).max(0.0));
         let began = now();
@@ -1132,7 +1174,16 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             // No longer than until something is to be said again.
             let longest = self.wait_seconds();
             let wait = since(said_at).map_or(longest, |quiet| (SESSION_QUIET - quiet).ceil().clamp(1.0, longest));
-            let next = self.api.session(self.session_now(&session), wait, Some(session.revision)).ask(&self.transport).await?;
+            let next = match self.api.session(self.session_now(&session), wait, Some(session.revision)).ask(&self.transport).await {
+                Ok(next) => next,
+                Err(failed) => {
+                    // One this request made is ended: nobody else knows of it. The error is the one told.
+                    if created {
+                        let _ = self.api.end_session(&made).ask(&self.transport).await;
+                    }
+                    return Err(failed);
+                }
+            };
             answers += 1;
             no_news = if next.revision == session.revision { no_news + 1 } else { 0 };
             session = next;
@@ -1160,15 +1211,46 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         // here (set up by an earlier version, or by a file that has since changed).
         let kept = self.store.get(&self.kept_as(store::RELEASE)).await.map_err(Error::Store)?;
         let kept = kept.and_then(|text| serde_json::from_slice::<Kept>(&text).ok());
-        if kept.and_then(|kept| kept.class().ok()) == Some(Class::Embeddings) {
+        let class = kept.and_then(|kept| kept.class().ok());
+        if class == Some(Class::Embeddings) {
             let kept = self.kept_release().await?;
             of_use(Class::Embeddings, &ModelFile::of(&kept.name, self.kept(&self.kept_as(store::CLIENT_MODEL)).await?)?)?;
         }
-        match self.wanted().await? {
-            Some(model) => self.api.open_session_with(&model),
-            None => self.api.open_session(),
+        // The keys this device computes with are named, and before a page is sealed, the session
+        // has to be with them ([`crate::gone`]).
+        let own = match class {
+            Some(class) => self.in_use_bundle(class).await?,
+            None => None,
+        };
+        // A device that has a key and nothing that says which bundle is that key's (a note of an earlier
+        // version, or none) asks for no session: its keys are sent first ([`Core::mend`]), as where the
+        // account holds another device's.
+        if let (Some(class), None) = (class, &own) {
+            if self.has_a_key(class).await? {
+                return Err(gone::not_ours());
+            }
         }
-        .ask(&self.transport).await
+        let session = self.api.open_session_for(self.wanted().await?.as_deref(), own.as_deref()).ask(&self.transport).await?;
+        let (Some(class), Some(own)) = (class, own) else {
+            // (Not set up: the service says what is missing.)
+            return Ok(session);
+        };
+        let checked = match self.with_own_keys(class, Some(&own), &session).await {
+            Ok(true) => return Ok(session),
+            // A switch the service made and nobody noted: settled before the first page.
+            Ok(false) => match self.switched_unnoted(class, &session).await {
+                Ok(true) => return Ok(session),
+                Ok(false) => gone::not_ours(),
+                Err(failed) => failed,
+            },
+            Err(failed) => failed,
+        };
+        // One that this request made is ended, whatever went wrong after: nobody else knows of it. One
+        // that was open already may be another program's.
+        if session.created {
+            let _ = self.api.end_session(&session.id).ask(&self.transport).await;
+        }
+        Err(checked)
     }
 
     /// Wait once for news of a session: the answer comes when it has changed, or after
@@ -1208,6 +1290,14 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     ) -> Result<Step, Error> {
         if task.shape().is_some() {
             return Err(Error::Unusable("this task has a shape, and its pages need a pace to go at (`step_in_shape`)".into()));
+        }
+        // A task that is over is told so from what this device holds, and the service is asked nothing.
+        if task.stopped().is_some() {
+            self.load().await?;
+            let model = &self.loaded.as_ref().expect("just loaded").tagger()?.model;
+            if let Next::Stop(stop) = task.read(model, snapshot)? {
+                return Ok(Step::Stop(stop));
+            }
         }
         self.current(session).await?;
         self.nothing_owed().await?;

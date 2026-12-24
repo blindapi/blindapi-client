@@ -252,11 +252,15 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         if owed.left == 0 {
             return Ok(false);
         }
-        let (sealed, counted_as) = self.padding(owed.streams).await?;
+        let (sealed, counted_as, counted_key) = self.padding(owed.streams).await?;
         if !pace.turn(false).await {
             // A page of the task's own had the moment.
             return Ok(true);
         }
+        // (Looked at as a page of the task's own is, and so with the same requests: a padding page under
+        // other keys gives nothing away, but it would show which pages are real.)
+        let kept = self.kept_release().await?;
+        self.session_is_ours(kept.class()?, &counted_key, session).await?;
         let sent = match self.take_slot(&owed.task).await {
             Ok(true) => {
                 tally::padded(&mut self.store, &counted_as).await?;
@@ -279,7 +283,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// counted. It is counted as sent (a renewal's moment is reckoned from everything a
     /// server saw go) and not as a page of the key's budget: nothing is ever opened that
     /// answers it. A retired key seals these and nothing else.
-    async fn padding(&mut self, streams: u32) -> Result<(Sealed, String), Error> {
+    async fn padding(&mut self, streams: u32) -> Result<(Sealed, String, String), Error> {
         let kept = self.kept_release().await?;
         let class = kept.class()?;
         self.finish_switch(class).await?;
@@ -298,7 +302,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             fill(&keys.model, &mut rows, streams)?;
             keys.seal_rows(rows)?
         };
-        Ok((sealed, counted_as))
+        Ok((sealed, counted_as, id_of(&secret)))
     }
 
     async fn owed_name(&self) -> Result<String, Error> {

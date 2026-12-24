@@ -28,7 +28,7 @@ class Small extends MemoryStore {
 test('a place with too little room is found out before anything is fetched or made', async () => {
   const service = new FakeService(PARAMS, undefined, FORMS);
   const store = new Small();
-  const client = new BlindAPI({ baseUrl: service.base, token: 'made-up', store, fetch: service.fetch });
+  const client = new BlindAPI({ baseUrl: service.base, token: 'a-test-token-c41f9e0b72', store, fetch: service.fetch });
   store.left = { free: 3_000_000, place: 'a small place', setting: 'Or put it elsewhere.' };
   await assert.rejects(client.device.setUp({ models: ['scribe'] }), (failure: Error) => {
     assert.ok(failure instanceof StoreError);
@@ -74,7 +74,7 @@ test('an answer that does not end is not read past the limit', async () => {
   let [given, cancelled] = [0, false];
   const endless: typeof fetch = async () =>
     new Response(new ReadableStream({ pull: (into) => (given += 1, into.enqueue(piece)), cancel: () => void (cancelled = true) }, { highWaterMark: 0 }));
-  const client = new BlindAPI({ baseUrl: 'http://127.0.0.1:9', token: 'made-up', store: new MemoryStore(), fetch: endless });
+  const client = new BlindAPI({ baseUrl: 'http://127.0.0.1:9', token: 'a-test-token-c41f9e0b72', store: new MemoryStore(), fetch: endless });
   await assert.rejects(client.usage(), (failure: Error) => failure instanceof UnreachableError && failure.message.includes('AnswerTooLargeError'));
   assert.deepEqual([given, cancelled], [(1 << 30) / piece.length + 1, true]);
 });

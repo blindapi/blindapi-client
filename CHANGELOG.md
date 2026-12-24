@@ -1,5 +1,26 @@
 # Changes
 
+## 0.1.0a6 (Python), 0.1.0-alpha.4 (npm)
+
+**New**
+
+- **API keys.** A program that runs by itself (a server, a job, CI) can be signed with a key made in the app at https://app.blindapi.ai, in place of a sign-in: `BlindAPI(..., api_key=...)`, `new BlindAPI({ ..., apiKey })` or `BLINDAPI_API_KEY`, which the `blindapi` command takes too. What the program passes comes first, then `BLINDAPI_API_KEY`, then `BLINDAPI_TOKEN`, and passing both a key and a token is an error. The key is never logged or shown.
+- A key the service no longer takes raises `ApiKeyError` (a kind of `NotSignedInError`), which says whether it was revoked, has run out or isn't known, and where to make a new one. Signing out doesn't end a key, since other programs may use it: revoke it in the app.
+- Where a program signed with a key starts with a new folder and its keys would replace the account's, the log warns before they go: on a machine that starts anew each time, keep `BLINDAPI_HOME` on a disk that stays.
+
+**Changed**
+
+- **A program no longer waits at its end for the rest of its keys unless it asked to see its progress.** With `progress=True` (`progress: true`) it stays and shows how far they are, as before, and Ctrl-C ends that wait. Without it the program ends its session and leaves, unless it waits for the keys itself (`client.device.rest.wait()` in Python, `await client.device.rest` in Node, or a set-up told to wait). Either way what has arrived stays, and the next run carries on.
+- Before a session, the device checks that the keys the service holds for the account are its own, and sends its own where they aren't.
+- **The first session after updating sends this device's keys once more**, because notes from earlier versions don't say which key they belong to: about 2.3 MB for Scribe; for Tacet, Heron and Cascade (one key between them) the smaller first part, with the rest following in the background. It doesn't count toward the three times in 30 days.
+- `blindapi setup` says to name the model with `--model` where the service has several.
+
+**Fixed**
+
+- Date and time fields get the value in the form the field takes (a date as `1991-04-23`), whatever form the saved detail has. 0.1.0a4 left such a field empty without saying so; 0.1.0a5 said it wasn't written.
+- A token or key that a service or a gateway repeats back is in none of the library's errors.
+- An empty or malformed API key or token is an error, instead of falling back to another credential.
+
 ## 0.1.0a5 (Python), 0.1.0-alpha.3 (npm)
 
 **New**

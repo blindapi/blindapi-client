@@ -29,7 +29,7 @@ test('the packed package installs as the README says and works from there', (t) 
   // one's code nor its types, so no path into an installed package reaches one.
   const types = fs.readFileSync(path.join(PACKAGE, 'wasm/blindapi_wasm.d.ts'), 'utf8');
   const exported = [...types.matchAll(/^export (?:default )?(?:class|function) (\w+)/gm)].map((found) => found[1]!).sort();
-  assert.deepEqual(exported, ['Device', 'Display', 'Form', 'SignInOffer', '__wbg_init', 'cutShort', 'initSync', 'makePart', 'probe', 'setLogger', 'showsByItself', 'stillSending', 'testOnly', 'trouble', 'write']);
+  assert.deepEqual(exported, ['Device', 'Display', 'Form', 'SignInOffer', '__wbg_init', 'cutShort', 'initSync', 'isApiKey', 'isWholeApiKey', 'makePart', 'probe', 'setLogger', 'showsByItself', 'stillSending', 'testOnly', 'trouble', 'write']);
   const shipped = fs.readFileSync(path.join(PACKAGE, 'wasm/blindapi_wasm.js'), 'utf8');
   for (const absent of ['Sealer', 'finishOnASavedSnapshotWithNoLookAtThePage', 'sealer_', 'keys_new', 'countPage', 'freshSecret']) {
     assert.ok(!shipped.includes(absent), `the module has ${absent}`);
@@ -67,7 +67,7 @@ test('the packed package installs as the README says and works from there', (t) 
 import { PlaywrightBrowser } from 'blindapi/playwright';
 
 const send: typeof fetch = async () => new Response('{"totals": {"pages": 0, "ciphertexts": 0, "compute_seconds": 0}, "pages": []}');
-const client = new BlindAPI({ baseUrl: 'https://api.example', token: 'made-up', store: new MemoryStore(), fetch: send });
+const client = new BlindAPI({ baseUrl: 'https://api.example', token: 'a-test-token-c41f9e0b72', store: new MemoryStore(), fetch: send });
 const usage = await client.usage();
 console.log(usage.totals.pages, String(new Vault({ email: 'maya@example.com' })), typeof PlaywrightBrowser, import.meta.resolve('blindapi'));
 `,

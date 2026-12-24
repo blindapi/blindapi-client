@@ -609,6 +609,7 @@ class AsyncBlindAPI:
         self,
         base_url: Optional[str] = None,
         *,
+        api_key: Optional[str] = None,
         token: Optional[str] = None,
         home: Union[str, os.PathLike, _Home] = DEFAULT_HOME,
         transport: Optional[Transport] = None,
@@ -620,6 +621,7 @@ class AsyncBlindAPI:
     ):
         self._client = BlindAPI(
             base_url,
+            api_key=api_key,
             token=token,
             home=home,
             transport=transport,

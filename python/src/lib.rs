@@ -37,6 +37,8 @@ use task::{said_of, Earlier, PyLook, Task};
 create_exception!(_native, BlindAPIError, PyException);
 create_exception!(_native, UnreachableError, BlindAPIError);
 create_exception!(_native, NotSignedInError, BlindAPIError);
+// An API key the service doesn't take is not signed in either: whoever handles that handles this.
+create_exception!(_native, ApiKeyError, NotSignedInError);
 create_exception!(_native, NotFoundError, BlindAPIError);
 create_exception!(_native, RefusedError, BlindAPIError);
 create_exception!(_native, ProtocolError, BlindAPIError);
@@ -57,6 +59,7 @@ fn raised(py: Python<'_>, error: Error) -> PyErr {
     match error {
         Error::Unreachable(_) => UnreachableError::new_err(words),
         Error::NotSignedIn => NotSignedInError::new_err(words),
+        Error::ApiKey(_) => ApiKeyError::new_err(words),
         Error::NotFound => NotFoundError::new_err(words),
         Error::Refused(refusal) => {
             let error = RefusedError::new_err(words);
@@ -1069,6 +1072,18 @@ fn still_sending() -> &'static str {
     blindapi::words::still_sending()
 }
 
+/// Whether `text` has an API key's whole form (`blindapi::well_formed_api_key`).
+#[pyfunction]
+fn well_formed_api_key(text: &str) -> bool {
+    blindapi::well_formed_api_key(text)
+}
+
+/// What is said where a program ends while keys are still going up and does not stay for them.
+#[pyfunction]
+fn keys_cut_short() -> &'static str {
+    blindapi::words::cut_short()
+}
+
 /// What kind of trouble a browser driver's error is, in one of the library's sentences
 /// (`blindapi::browser::trouble`): nothing of the driver's own words, which may repeat what was
 /// typed.
@@ -1119,6 +1134,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write, module)?)?;
     module.add_function(wrap_pyfunction!(trouble, module)?)?;
     module.add_function(wrap_pyfunction!(still_sending, module)?)?;
+    module.add_function(wrap_pyfunction!(keys_cut_short, module)?)?;
+    module.add_function(wrap_pyfunction!(well_formed_api_key, module)?)?;
     module.add_function(wrap_pyfunction!(program, module)?)?;
     module.add_function(wrap_pyfunction!(task::check_vault, module)?)?;
     module.add_class::<Display>()?;
@@ -1126,6 +1143,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("BlindAPIError", py.get_type::<BlindAPIError>())?;
     module.add("UnreachableError", py.get_type::<UnreachableError>())?;
     module.add("NotSignedInError", py.get_type::<NotSignedInError>())?;
+    module.add("ApiKeyError", py.get_type::<ApiKeyError>())?;
     module.add("NotFoundError", py.get_type::<NotFoundError>())?;
     module.add("RefusedError", py.get_type::<RefusedError>())?;
     module.add("ProtocolError", py.get_type::<ProtocolError>())?;
@@ -1139,5 +1157,6 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // Whether this is a build for tests, which takes the made-up chain the tests run on.
     module.add("TEST_ONLY", blindapi::crypto::TEST_ONLY)?;
     module.add("COMMIT", COMMIT)?;
+    module.add("API_KEY_PREFIX", blindapi::API_KEY_PREFIX)?;
     Ok(())
 }

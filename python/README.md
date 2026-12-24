@@ -32,6 +32,25 @@ print("signed in as", signed.account)
 
 The address and the code are written on standard error, whether or not you turned logging on, and are never in the log. A program with its own way of showing them passes `on_offer`, which is given `offer.address_with_code` (or `offer.address`) and `offer.code`. The sign-in is kept in `~/.blindapi`, a folder only you can read, so the next `BlindAPI()` finds this device signed in; `client.sign_out()` ends it. From a terminal, `blindapi sign-in --backend https://api.example` does the same.
 
+### A program that runs by itself
+
+A server, a scheduled job or CI signs with an API key that you make in the app at https://app.blindapi.ai, in place of a sign-in. Set `BLINDAPI_API_KEY` in its environment, or pass the key:
+
+```python
+# A key made in the app signs a program's calls. Keep it out of the code, like a password.
+client = BlindAPI("https://api.example", api_key=os.environ["BLINDAPI_API_KEY"])
+```
+
+What the program passes comes first, then `BLINDAPI_API_KEY`, then `BLINDAPI_TOKEN`; passing both `api_key` and `token` is an error, and so is an empty one or a key that isn't one. A key goes only to the service the program names, never to the one a folder was signed in to. The key is never logged or shown. A key the service no longer takes raises `ApiKeyError`, which says whether it was revoked, has run out or isn't known, and where to make a new one. `client.sign_out()` doesn't end a key, since other programs may use it: revoke it in the app. The `blindapi` command takes `BLINDAPI_API_KEY` too.
+
+The device's secret key lives in its folder, `BLINDAPI_HOME`. On a machine that starts anew each time, such as a container, give that folder a volume that stays. Otherwise every start makes and sends all of the device's keys again, which takes minutes, and the log warns of it. With Docker, for example:
+
+```sh
+docker run -e BLINDAPI_API_KEY -e BLINDAPI_HOME=/data/blindapi -v blindapi:/data/blindapi your-image
+```
+
+For now one API key serves one machine: two machines with folders of their own take each other's keys away.
+
 ## Your first request
 
 ```python
@@ -75,7 +94,7 @@ logging.getLogger("blindapi").setLevel(logging.WARNING)
 
 No level logs your keys, your token, the text you send or anything that comes back.
 
-**End your session when you are done.** A request opens a session, and an open session keeps a machine running for you until it has been idle for some minutes. Leaving the `with` block ends it; outside one, `client.close()` or `client.sessions.end()` does. A session your program opened is also ended when the program exits. If this device's keys are still being sent then, the session ends first and the program stays until they are there; Ctrl-C ends it at once, and the next run carries on where it stopped.
+**End your session when you are done.** A request opens a session, and an open session keeps a machine running for you until it has been idle for some minutes. Leaving the `with` block ends it; outside one, `client.close()` or `client.sessions.end()` does. A session your program opened is also ended when the program exits. If this device's keys are still being sent then, the session ends first. With `progress=True` the program stays until they are there and shows how far they are, and Ctrl-C ends that wait at once; without it, the program doesn't wait. Either way what has arrived stays, and the next run carries on where it stopped.
 
 Nothing has to be set up by hand. The first request to a model sets this device up for it: the device makes its secret key, keeps it in `~/.blindapi`, and sends the service the keys it computes with. That first request takes a while; requests after it take seconds. If you don't use this device for a long time, the service deletes its keys. The next request then says so, makes new ones and sends them by itself. A session can take a while to be ready too, and its first line says what the wait is. A program that shows progress its own way is told the same things through two callbacks (`progress.describe()` and `session.describe()` are the lines; `session.cold_start` is the wait's explanation if you follow a session yourself):
 
@@ -332,8 +351,8 @@ Every error of the service or of a request is a `BlindAPIError`; a wrong argumen
 
 ## The source
 
-Everything this package does on your device can be read. Its source, Python and Rust, is at [github.com/blindapi/blindapi-client/tree/v0.1.0a5](https://github.com/blindapi/blindapi-client/tree/v0.1.0a5), the tag the package was built from, and in the source distribution on PyPI. `blindapi --version` names the commit. What you may do with the source is in `LICENSE`.
+Everything this package does on your device can be read. Its source, Python and Rust, is at [github.com/blindapi/blindapi-client/tree/v0.1.0a6](https://github.com/blindapi/blindapi-client/tree/v0.1.0a6), the tag the package was built from, and in the source distribution on PyPI. `blindapi --version` names the commit. What you may do with the source is in `LICENSE`.
 
 ## Changes
 
-What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a5/CHANGELOG.md).
+What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a6/CHANGELOG.md).

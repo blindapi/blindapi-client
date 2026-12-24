@@ -261,6 +261,10 @@ pub struct Session {
     /// that says nothing means) or `enterprise`. Only for wording a wait: nothing a device
     /// does rests on it.
     pub plan: Option<String>,
+    /// The key bundle the session computes with, where the service says.
+    pub bundle: Option<String>,
+    /// The request that gave it made it (`201`), where it was not open already.
+    pub created: bool,
     /// What the service said was neither that it waits nor that it starts: it is on its way,
     /// and that is all there is to say of it.
     under_way: bool,
@@ -301,6 +305,8 @@ struct SessionAsSent {
     ended_at: Option<String>,
     #[serde(default)]
     plan: Option<String>,
+    #[serde(default)]
+    bundle: Option<String>,
 }
 
 /// A number of seconds, by itself or with more said of it.
@@ -342,6 +348,8 @@ impl From<SessionAsSent> for Session {
             idle_ends_at: sent.idle_ends_at,
             ended_at: sent.ended_at,
             plan: sent.plan,
+            bundle: sent.bundle,
+            created: false,
             under_way,
             explain_wait: false,
             switching: false,

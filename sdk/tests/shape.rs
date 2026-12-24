@@ -642,7 +642,10 @@ fn a_keeper_sends_the_rest_of_the_shape_after_the_result() {
         device.sign(blindapi::Token::new(fake::TOKEN));
         device
     };
-    let session: Session = support::shared::ready_session();
+    // (With the keys this device noted, as a service says of a session.)
+    let mut session: Session = support::shared::ready_session();
+    let noted: serde_json::Value = serde_json::from_slice(&site.store.get(&support::kept(blindapi::store::UPLOAD)).unwrap().unwrap()).unwrap();
+    session.bundle = noted["bundle"].as_str().map(str::to_string);
     let all = pages();
     let page = form(&all, "signin-5")[0];
     let mut task = Task::new(text(page, "task"), vault(page)).whole_page().in_shape(Shape { every: 1, ..Shape::default() });
@@ -664,4 +667,20 @@ fn a_keeper_sends_the_rest_of_the_shape_after_the_result() {
     drop(unused);
     keeper.finish().unwrap();
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Where the service doesn't say which keys a session is with, the device asks which the account holds
+/// before every page: before a padding page as well, so that the requests are as many whether the task
+/// was done or left. (A lookup came with each real page only.)
+#[test]
+fn a_service_that_does_not_name_a_sessions_keys_sees_the_same_requests() {
+    let site = Site::new();
+    site.bench.fake.state.borrow_mut().knobs.sessions_name_no_bundle = true;
+    let mut requests = Vec::new();
+    for how in [Goes::Well, Goes::LeftAt(0)] {
+        let (_, seen, bodies) = site.task("signin-5", Shape::default(), how);
+        let lookups = seen.iter().filter(|(_, route, _, _)| route.contains("/bundles/current")).count();
+        requests.push((seen.len(), lookups, bodies.len()));
+    }
+    assert_eq!(requests[0], requests[1], "{requests:?}");
 }

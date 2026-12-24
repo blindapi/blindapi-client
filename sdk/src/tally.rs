@@ -131,6 +131,10 @@ pub enum Retired {
     /// In the one count there was for a class and a set of parameters before each key had its
     /// own: its numbers have gone to the key's own count.
     CountedByKey,
+    /// Its bundle was sent by an earlier version, whose note of it says nothing of the key it is of: once,
+    /// on the first request after the update, the device makes a new key and sends its keys
+    /// ([`crate::gone`]). Not the service's doing, and none of the times it may say so.
+    Upgraded,
 }
 
 impl Retired {
@@ -139,7 +143,8 @@ impl Retired {
         let why = match self {
             Retired::KeysDeleted => return format!("You deleted the keys the service held for this device. {NEW_ONES}"),
             Retired::KeysExpired => return format!("The service has deleted this device's keys, which it keeps for a limited time. {NEW_ONES}"),
-            Retired::KeysGone => return format!("The service has no keys of this device any more. {NEW_ONES}"),
+            Retired::KeysGone => return format!("The service holds no keys of this device for this account. {NEW_ONES}"),
+            Retired::Upgraded => return "This device's keys were sent by an earlier version of the library, which noted no word of which key they are of. New ones are made and sent now, once after the update, which takes several minutes.".to_string(),
             Retired::FailedReplies => format!("{FAILED_REPLIES} replies under it did not pass this device's checks"),
             Retired::PageBudget => format!("{PAGE_BUDGET} pages were sent under it, which is as many as one key is used for"),
             Retired::ReleaseBudget => format!("{RELEASE_BUDGET} texts were sent under it to be embedded, which is as many as one key is used for when its vectors leave the device (fewer than for other models, since each vector handed out says a little of the key)"),

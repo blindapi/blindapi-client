@@ -5,6 +5,7 @@ service's address and the made-up site's swapped for the local ones.
 """
 
 import logging
+import os
 import urllib.error
 import urllib.request
 from typing import Optional
@@ -50,6 +51,12 @@ def sign_in() -> BlindAPI:
     # browser, sign in there and allow the sign-in. No password is typed here.
     signed = client.sign_in()
     print("signed in as", signed.account)
+    return client
+
+
+def api_key() -> BlindAPI:
+    # A key made in the app signs a program's calls. Keep it out of the code, like a password.
+    client = BlindAPI("https://api.example", api_key=os.environ["BLINDAPI_API_KEY"])
     return client
 
 

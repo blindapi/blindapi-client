@@ -101,6 +101,10 @@ struct Page {
 /// What a test can turn on.
 #[derive(Default)]
 pub struct Knobs {
+    /// A session's answer does not say which bundle it is with, as before the server did.
+    pub sessions_name_no_bundle: bool,
+    /// The bundle the last session was asked for with.
+    pub named: Option<String>,
     /// The next attempt to send this part gets no answer at all.
     pub lose_part: Option<u32>,
     /// The next attempt to send this part is told its link no longer works.
@@ -182,6 +186,8 @@ pub const DEVICE_SECRET: &str = "a-made-up-device-secret";
 pub const USER_CODE: &str = "WDJB-MJHT";
 /// The token a device is handed for it: its own kind, which goes in `Authorization`.
 pub const DEVICE_TOKEN: &str = "blindapi_a-made-up-token-of-a-device-0123456789abcde";
+/// An API key made in the app, which signs a program's calls as a token does.
+pub const API_KEY: &str = "blindapi_key_madeUp0123456789madeUp0123456789madeUp0123456789x";
 
 pub struct State {
     pub release: String,
@@ -219,6 +225,16 @@ pub struct State {
     pub parts_received: Vec<u32>,
     /// The same for the parts of a bundle's rest.
     pub rest_parts_received: Vec<u32>,
+}
+
+/// What the service holds for one account, of the class in hand.
+#[derive(Default)]
+pub struct Account {
+    uploading: Option<Bundle>,
+    standby: Option<Bundle>,
+    current: Option<Bundle>,
+    session: Option<(String, u64)>,
+    pages: Vec<Page>,
 }
 
 pub struct Fake {
@@ -341,6 +357,21 @@ impl Fake {
         state.pages.iter_mut().for_each(|page| page.ended = true);
     }
 
+    /// The device signs in to another account, which has never had keys, or back to one it had: what
+    /// the service holds for the one it leaves is handed out, and `next` is what it holds for the other.
+    pub fn change_account(&self, next: Account) -> Account {
+        let mut state = self.state.borrow_mut();
+        state.knobs.no_keys = Some("never_sent");
+        let Account { uploading, standby, current, session, pages } = next;
+        Account {
+            uploading: std::mem::replace(&mut state.uploading, uploading),
+            standby: std::mem::replace(&mut state.standby, standby),
+            current: std::mem::replace(&mut state.current, current),
+            session: std::mem::replace(&mut state.session, session),
+            pages: std::mem::replace(&mut state.pages, pages),
+        }
+    }
+
     /// Another device's keys take the place of the account's bundle.
     pub fn replace_bundle(&self) {
         self.state.borrow_mut().replace_bundle();
@@ -381,6 +412,11 @@ impl Fake {
     pub fn forget_uploading(&self) {
         let mut state = self.state.borrow_mut();
         (state.uploading, state.standby) = (None, None);
+    }
+
+    /// The account holds no bundle any more, and its session goes on as it was.
+    pub fn forget_current(&self) {
+        self.state.borrow_mut().current = None;
     }
 
     pub fn current_id(&self) -> Option<String> {
@@ -630,6 +666,8 @@ impl State {
             "reason_kind": if asked == 0 { "capacity" } else if asked > 4 { "ended_by_account" } else { "" },
             "estimate": estimate, "created_at": "2026-01-01T00:00:00Z", "ready_at": null,
             "idle_ends_at": null, "ended_at": null,
+            // (Not where the server is one from before it said so.)
+            "bundle": if self.knobs.sessions_name_no_bundle { Value::Null } else { json!(self.current.as_ref().map(|bundle| bundle.id.clone())) },
         })
     }
 
@@ -925,7 +963,7 @@ impl Fake {
             signed_out.body = json!({"code": "signed_out", "detail": "This device was signed out.", "reason": "revoked"}).to_string().into_bytes();
             return Ok(signed_out);
         }
-        if token != Some(TOKEN) && token != Some(DEVICE_TOKEN) {
+        if token != Some(TOKEN) && token != Some(DEVICE_TOKEN) && token != Some(API_KEY) {
             return Ok(refusal(
                 401,
                 "not_signed_in",
@@ -1216,6 +1254,7 @@ impl Fake {
                 }
             }
             (Method::Post, ["sessions"]) => {
+                state.knobs.named = body["bundle"].as_str().map(str::to_string);
                 let Some(current) = state.current.as_ref().filter(|_| !state.knobs.always_gone) else {
                     return Ok(state.no_bundle(400, state.knobs.none_called.unwrap_or("no_bundle")));
                 };

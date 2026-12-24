@@ -9,8 +9,8 @@ import { homedir, hostname } from 'node:os';
 import path from 'node:path';
 
 import { Client, describeOffer } from './client.js';
-import type { ClientOptions } from './client.js';
-import { StoreError } from './errors.js';
+import type { Beside, ClientOptions } from './client.js';
+import { StoreError, UnusableError } from './errors.js';
 import { Live } from './live.js';
 import type { Session, Sessions } from './sessions.js';
 import { notKept } from './store.js';
@@ -190,6 +190,11 @@ async function dead(lock: string, held: string): Promise<boolean> {
 }
 
 export interface BlindAPIOptions extends Omit<ClientOptions, 'store'> {
+  /** An API key made in the app, which signs the calls of a program that runs by itself (a
+   * server, a job, CI) in place of a sign-in. Without it or a `token`, `$BLINDAPI_API_KEY` is
+   * used, then `$BLINDAPI_TOKEN`, then the sign-in the folder keeps. Give a key or a token, not
+   * both, and keep either as you would a password. */
+  apiKey?: string;
   /** The folder this device keeps its secret key in: `$BLINDAPI_HOME`, or `~/.blindapi`. */
   home?: string;
   /** Where the device keeps its things, instead of a folder. */
@@ -239,27 +244,65 @@ function shows(options: BlindAPIOptions): (wasm: Wasm) => Live | undefined {
 const endedWithProgram = new Map<string, Sessions>();
 let listening = false;
 
-/** The program has nothing left to do: one try to end the sessions its clients opened.
- * Whether none is left open. */
-async function endAll(): Promise<boolean> {
-  listening = false;
-  const open = new Set(endedWithProgram.values());
-  endedWithProgram.clear();
-  return (await Promise.all([...open].map((sessions) => sessions.endWithProgram()))).every(Boolean);
+/** How often the end of a session is tried with the program before it is left to end by
+ * itself after its idle minutes. */
+const END_TRIES = 3;
+const tries = new Map<string, number>();
+let ending: Promise<Ended> | undefined;
+let givenUp = false;
+
+/** `ended` once no session of the program's is open, `trying` while one may still be, and
+ * `failed` once one was given up on. */
+type Ended = 'ended' | 'trying' | 'failed';
+
+/** The program has nothing left to do: one try to end each session its clients opened, one
+ * call at a time. A session is forgotten only once it is over, or once it was tried
+ * `END_TRIES` times, or with `final` (at `beforeExit`, which Node does not reliably come back
+ * to after a failed request) after this one try. */
+function endAll(final = false): Promise<Ended> {
+  ending ??= (async (): Promise<Ended> => {
+    for (const [id, sessions] of [...endedWithProgram]) {
+      const tried = (tries.get(id) ?? 0) + 1;
+      const last = final || tried >= END_TRIES;
+      // (Said once, when it is given up on.)
+      const over = await sessions.endWithProgram(last);
+      if (!over && !last) {
+        tries.set(id, tried);
+        continue;
+      }
+      givenUp ||= !over;
+      endedWithProgram.delete(id);
+      tries.delete(id);
+    }
+    if (endedWithProgram.size) {
+      listen();
+      return 'trying';
+    }
+    return givenUp ? 'failed' : 'ended';
+  })().finally(() => (ending = undefined));
+  return ending;
 }
 
 /** One listener, however many clients there are and sessions they open. */
+function listen(): void {
+  if (listening) return;
+  listening = true;
+  process.once('beforeExit', () => {
+    listening = false;
+    void endAll(true);
+  });
+}
+
 function endWithProgram(sessions: Sessions, opened: Session | undefined): void {
   for (const [id, held] of endedWithProgram) if (held === sessions) endedWithProgram.delete(id);
   if (!opened) return;
   endedWithProgram.set(opened.id, sessions);
-  if (listening) return;
-  listening = true;
-  process.once('beforeExit', () => void endAll());
+  listen();
 }
 
-/** The uploads of keys that go on beside the programs' work, and what says a line for each. */
-const uploads = new Map<Promise<unknown>, () => void>();
+/** The uploads of keys that go on beside the programs' work unasked for, each with whether the
+ * program stays for it (its client shows how far things are) and what was done about it. */
+const uploads = new Map<Promise<unknown>, Beside & { stays: boolean; ends: boolean; said?: boolean; stopped?: boolean }>();
 const LOOK_MS = 200;
 /** This many looks in a row have to find nothing but uploads. */
 const LOOKS = 5;
@@ -284,25 +327,55 @@ function onlyUploading(): boolean {
   return Object.entries(seen).every(([what, count]) => (what in most ? count <= most[what]! : /^((TCP)?Connect|TLS|SimpleWrite|Write|Shutdown|GetAddrInfoReq)Wrap$/.test(what)));
 }
 
-/** While keys go up beside the program's work: once that is all there is, the sessions are
- * ended, and the program ends when the upload does. */
-function endBefore(upload: Promise<unknown>, say: () => void): void {
-  uploads.set(upload, say);
+/**
+ * While keys go up beside the program's work: once that is all there is, the sessions are
+ * ended. Where the program asked to see its progress it stays until the upload is through;
+ * where it reads `device.rest` it may be waiting for it, and is left to; elsewhere the upload
+ * is stopped at its next request, and the program ends by itself once that is out. What has
+ * arrived stays either way. Nothing here ends the program: what it awaits, its `finally`
+ * blocks and its `beforeExit` all run. A client that leaves its session open (`ends` false)
+ * has its uploads looked after the same way, and no session ended or said to be.
+ */
+function endBefore(beside: Beside, stays: boolean, ends: boolean): void {
+  uploads.set(beside.upload, { ...beside, stays, ends });
   if (uploads.size === 1) {
     let looks = 0;
-    const looking = setInterval(async () => {
+    let looking: NodeJS.Timeout | undefined = undefined;
+    let busy = false;
+    looking = setInterval(async () => {
       if (!uploads.size) return clearInterval(looking);
-      looks = onlyUploading() ? looks + 1 : 0;
-      if (looks !== LOOKS || !(await endAll())) return;
-      // Once for each upload, whatever the program does after it.
-      for (const [upload, say] of uploads) {
-        say();
-        uploads.set(upload, () => undefined);
+      if (busy) return;
+      // An upload the program awaits is work of the program's: it is not at its end.
+      looks = onlyUploading() && ![...uploads.values()].some((one) => one.awaited()) ? looks + 1 : 0;
+      if (looks < LOOKS) return;
+      busy = true;
+      try {
+        // (A session that could not be ended is tried again at the next look.)
+        const ended = await endAll();
+        if (ended === 'trying') return;
+        // Each upload as it is now: one may have finished, or the program found work meanwhile.
+        if (!onlyUploading() || [...uploads.values()].some((one) => one.awaited())) return void (looks = 0);
+        for (const one of uploads.values()) {
+          if (one.stays) {
+            // "The session has ended" only where it has, and where the client ends it at all.
+            if (!one.said && ended === 'ended' && one.ends) one.say();
+            one.said = true;
+          } else if (!one.stopped) {
+            one.stopped = true;
+            one.stop();
+          }
+        }
+      } finally {
+        busy = false;
       }
     }, LOOK_MS);
     looking.unref();
   }
-  void upload.finally(() => uploads.delete(upload));
+  void beside.upload.then((settled) => {
+    // Said where the stop cut it short, and not where it was through all the same.
+    if (uploads.get(beside.upload)?.stopped && (settled as { outcome?: string }).outcome === 'failed') beside.cutShort();
+    uploads.delete(beside.upload);
+  });
 }
 
 /** The uploads that are not through yet, each with what says so if the program ends now. */
@@ -325,19 +398,41 @@ function sayIfCutShort(upload: Promise<unknown>, cutShort: () => void): void {
  * Then a namespace a model, such as `client.tacet`: its first request sets this device up for it.
  */
 export class BlindAPI extends Client {
-  constructor(options: BlindAPIOptions) {
-    // `$BLINDAPI_TOKEN` signs a program that was given no token, as in the Python package.
-    const token = options.token ?? (process.env.BLINDAPI_TOKEN || undefined);
+  constructor({ apiKey, ...options }: BlindAPIOptions) {
+    // (An empty one, as from a secret that was not set, is a mistake, never a reason to sign
+    // with whatever the environment has.)
+    if (apiKey !== undefined && !apiKey.trim()) throw new UnusableError('apiKey is empty: pass a key, or leave it out');
+    if (options.token !== undefined && !options.token.trim()) throw new UnusableError('token is empty: pass a token, or leave it out');
+    if (apiKey !== undefined && options.token !== undefined) throw new UnusableError('pass apiKey or token, not both');
+    // (Set and empty is a mistake as well, where it would be used; unset is not.)
+    const fromEnvironment = apiKey === undefined && options.token === undefined ? process.env.BLINDAPI_API_KEY : undefined;
+    if (fromEnvironment !== undefined && !fromEnvironment.trim()) throw new UnusableError('BLINDAPI_API_KEY is set but empty: put a key in it, or unset it');
+    // What the program passes comes first, then `$BLINDAPI_API_KEY`, then `$BLINDAPI_TOKEN`, as
+    // in the Python package.
+    const key = apiKey ?? fromEnvironment;
+    const fromTokens = options.token === undefined && key === undefined ? process.env.BLINDAPI_TOKEN : undefined;
+    if (fromTokens !== undefined && !fromTokens.trim()) throw new UnusableError('BLINDAPI_TOKEN is set but empty: put a token in it, or unset it');
+    const token = key ?? options.token ?? fromTokens;
+    if (token !== undefined && token !== token.trim()) throw new UnusableError('the API key or token has spaces around it: check how it was copied');
+    // Whether this client shows how far things are: a program stays for its keys only then.
+    const showing = shows(options);
+    let shown = false;
     super({ ...options, token, store: options.store ?? new FolderStore(options.home) }, load, {
       deviceName: hostname() || 'a Node program',
+      asKey: key !== undefined,
       // A prompt for the person, on standard error, and never a log line: a sign-in is not
       // wanted in a log that is kept.
       showOffer: (offer) => void process.stderr.write(`${describeOffer(offer)}\n`),
-      uploading: (upload, say, cutShort) => {
-        sayIfCutShort(upload, cutShort);
-        if (!options.leaveSessionAtExit) endBefore(upload, say);
+      uploading: (beside) => {
+        sayIfCutShort(beside.upload, beside.cutShort);
+        // Looked after whether or not the client leaves its session open at the end.
+        endBefore(beside, shown, !options.leaveSessionAtExit);
       },
-      shows: shows(options),
+      shows: (wasm) => {
+        const live = showing(wasm);
+        shown = live !== undefined;
+        return live;
+      },
     });
     if (!options.leaveSessionAtExit) {
       // What is held is what ends the session, and not this client.

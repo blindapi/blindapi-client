@@ -94,6 +94,10 @@ pub(crate) struct Upload {
     /// [`SEEDS`], of the version that began it.
     #[serde(default)]
     pub(crate) seeds: u32,
+    /// The secret key the bundle is of ([`crate::tally::key_id`]): a session is used only where it is
+    /// with the bundle of the key in use ([`crate::gone`]). Not in notes of earlier versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) key: Option<String>,
 }
 
 /// What a set-up found or did about its bundle ([`Core::bundle`]).
@@ -406,7 +410,10 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         }
         let files: Vec<&Chain> = [Some(whole), first].into_iter().flatten().collect();
         let ids: Vec<&str> = files.iter().map(|chain| chain.id()).collect();
-        let noted = self.noted(class, &ids).await?;
+        // Only a note of this key's: one of another (a secret key made since) or of an earlier version,
+        // which names none, says nothing of the bundle this key needs.
+        let key = id_of(secret);
+        let noted = self.noted(class, &ids).await?.filter(|upload| upload.key.as_deref() == Some(key.as_str()));
         let root_name = store::of_class(class, store::ROOT);
         // The file the noted bundle was made for; a new one is for the first if there is one.
         let made_for = |upload: &Upload| files.iter().copied().find(|chain| chain.id() == upload.params_sha256);
@@ -497,6 +504,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             done: false,
             digest: None,
             seeds: SEEDS,
+            key: Some(id_of(secret)),
         };
         self.still_in_use(class, chain, secret).await?;
         // The root before the note: a note without its root starts over, never the reverse.
@@ -764,13 +772,13 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// It works from what the set-up kept and asks the service for no release: both files
     /// are read from the store and held to the library's list again.
     pub async fn send_rest(&mut self, tell: impl FnMut(Progress)) -> Result<RestOutcome, Error> {
-        self.rest(false, logs::said(tell, true, self.shown.clone())).await
+        self.rest(false, logs::said(tell, true, self.shown.clone(), None)).await
     }
 
     /// The same, when a person asks for it: a rest is made and sent again even after two
     /// were refused.
     pub async fn send_rest_again(&mut self, tell: impl FnMut(Progress)) -> Result<RestOutcome, Error> {
-        self.rest(true, logs::said(tell, true, self.shown.clone())).await
+        self.rest(true, logs::said(tell, true, self.shown.clone(), None)).await
     }
 
     async fn rest_note(&self, class: Class, bundle: &str) -> Result<RestNote, Error> {

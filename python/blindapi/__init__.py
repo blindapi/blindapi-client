@@ -30,6 +30,7 @@ from blindapi._aio import AsyncBlindAPI
 from blindapi._client import BlindAPI
 from blindapi._native import Session, SignInOffer
 from blindapi.errors import (
+    ApiKeyError,
     BlindAPIError,
     CapacityError,
     KeyRetiredError,
@@ -62,6 +63,7 @@ if _native.TEST_ONLY:
     )
 
 __all__ = [
+    "ApiKeyError",
     "AsyncBlindAPI",
     "BlindAPI",
     "BlindAPIError",
