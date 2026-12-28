@@ -598,6 +598,16 @@ impl Device {
         })
     }
 
+    /// Keep the sign-in in the store, and end the one that was there before (the core's
+    /// `keep_sign_in`): `undefined`, or what is left to do, in a sentence.
+    #[wasm_bindgen(js_name = keepSignIn)]
+    pub fn keep_sign_in(&self) -> Promise {
+        self.promise(|core, _| async move {
+            let mut core = core.try_borrow_mut().map_err(|_| busy())?;
+            core.keep_sign_in().await.map(|note| note.map_or(JsValue::UNDEFINED, Into::into))
+        })
+    }
+
     #[wasm_bindgen(js_name = signOut)]
     pub fn sign_out(&self) -> Promise {
         self.promise(|core, _| async move {
@@ -896,7 +906,7 @@ impl Device {
         })
     }
 
-    /// The account's open session, if it has one. Asks for nothing.
+    /// This device's open session, if it has one. Asks for nothing.
     #[wasm_bindgen(js_name = currentSession)]
     pub fn current_session(&self) -> Promise {
         self.promise(|core, _| async move {
@@ -906,7 +916,7 @@ impl Device {
         })
     }
 
-    /// A new session, or the account's open one, as it is now.
+    /// A new session, or this device's open one, as it is now.
     #[wasm_bindgen(js_name = openSession)]
     pub fn open_session(&self) -> Promise {
         self.promise(|core, _| async move {

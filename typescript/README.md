@@ -6,8 +6,9 @@ The TypeScript client for [BlindAPI](https://blindapi.ai): models that run in th
 - **Tacet** finds personal and health information in a text. The cloud never sees the text.
 - **Heron** finds the named entities in a text: people, organizations, places and more. The cloud never sees the text.
 - **Cascade** sorts a text into labels of your own. The cloud never sees the text, and your labels stay on your device.
+- **Amber** turns a text into a vector, for searching and comparing texts by meaning. The cloud never sees the text.
 
-Access to the service is by request. An account works once it has been switched on for the service; until then its requests are refused.
+Make an account at [app.blindapi.ai](https://app.blindapi.ai/register) with your Google account, and add funds there: requests are paid from the account's balance. Then sign this device in (below), or make an API key in the app for a program that runs by itself.
 
 The package runs in Node and in a browser, from the same import.
 
@@ -45,26 +46,34 @@ const client = new BlindAPI({ baseUrl: 'https://api.example', apiKey: process.en
 
 What the program passes comes first, then `BLINDAPI_API_KEY`, then `BLINDAPI_TOKEN`; passing both `apiKey` and `token` is an error. The key is never logged or shown. A key the service no longer takes throws `ApiKeyError`, which says whether it was revoked, has run out or isn't known, and where to make a new one. `client.signOut()` doesn't end a key, since other programs may use it: revoke it in the app. A page in a browser takes no API key, since anybody who opens the page could read it; it signs in.
 
-The device's secret key lives in its folder, `BLINDAPI_HOME`. On a machine that starts anew each time, such as a container, give that folder a volume that stays. Otherwise every start makes and sends all of the device's keys again, which takes minutes, and the log warns of it. With Docker, for example:
+The device's secret key lives in its folder, `BLINDAPI_HOME`. On a machine that starts anew each time, such as a container, give that folder a volume that stays. Otherwise every start makes and sends all of the device's keys again, which takes minutes, and counts as another machine of the account's (below). With Docker, for example:
 
 ```sh
 docker run -e BLINDAPI_API_KEY -e BLINDAPI_HOME=/data/blindapi -v blindapi:/data/blindapi your-image
 ```
 
-For now one API key serves one machine, unless the machines share one store (below): two machines with folders of their own take each other's keys away.
+One API key may serve several machines, each with a folder of its own: each keeps its own keys beside the others', up to five machines for each kind of model. Past that, the one unused longest makes room, but never one used in the last day: then a sixth is refused (a `RefusedError` with the code `too_many_machines`) until one has been idle for a day. Machines that share one store (below) are one device and count once. Set a new folder or store up once for each kind of model you use before several programs start on it, so that they don't each send keys of their own. A folder or a store belongs to one credential at a time: sign every program that shares it with the same API key, or with the same sign-in. Signing in again on a folder (`client.signIn()` or `blindapi sign-in`) ends the sign-in it had, and the device goes on with its keys; one that goes from a sign-in to an API key, or back, makes and sends new keys. To replace an API key, revoke the old one in the app before you use the new one.
 
 ### A store of your own
 
-On a platform whose disk is wiped at every restart, such as Heroku, a folder loses the device's secret key, and every start makes and sends all of its keys again; past a few times a month the service then stops taking them. Give the client a store of your own instead, a database, Redis or a bucket, and the device keeps its secret key, its counts and everything else there:
+On a platform whose disk is wiped at every restart, such as Heroku, a folder loses the device's secret key, and every start makes and sends all of its keys again and counts as another machine: a sixth start within a day is refused (`too_many_machines`). Give the client a store of your own instead, a database, Redis or a bucket, and the device keeps its secret key, its counts and everything else there:
 
 ```ts
 // Everything goes into the store sealed with BLINDAPI_STORE_KEY; the API key signs the calls.
 const client = new BlindAPI({ baseUrl: 'https://api.example', store: new PostgresStore(db) });
 ```
 
-A store is any object with four methods, each a promise: `get(name)`, `put(name, value)`, `remove(name)` and `compareAndSet(name, expected, value)`. The last keeps `value` only if what is there is `expected` byte for byte (`undefined` for nothing), in one step that no other write comes between, and says whether it did. The library counts what it sends under a key through it, so that two programs on one store never count short; a store without it is refused. Two more promises the library can't check, and depends on: `get` sees every write that has completed, from any program, so never a replica or a cache that lags behind (DynamoDB only with consistent reads, Redis only from its primary); and `compareAndSet` is one step for each name. The largest thing a store holds is a model's file of about 50 MB, which rules out stores with small limits on one value. For Postgres, with `db` a `pg` Pool:
+A store is any object with four methods, each a promise: `get(name)`, `put(name, value)`, `remove(name)` and `compareAndSet(name, expected, value)`. The last keeps `value` only if what is there is `expected` byte for byte (`undefined` for nothing), in one step that no other write comes between, and says whether it did. The library counts what it sends under a key through it, so that two programs on one store never count short; a store without it is refused. Two more promises the library can't check, and depends on: `get` sees every write that has completed, from any program, so never a replica or a cache that lags behind (DynamoDB only with consistent reads, Redis only from its primary); and `compareAndSet` is one step for each name. It has to hold values of up to 100 MB, which rules out stores with small limits on one value. For Postgres, with `db` a `pg` Pool (or Client):
 
 ```ts
+import { BlindAPI } from 'blindapi';
+import type { OwnStore } from 'blindapi';
+
+/** What is used of a `pg` Pool or Client. */
+interface Postgres {
+  query(text: string, values: unknown[]): Promise<{ rows: { value: Uint8Array }[]; rowCount: number | null }>;
+}
+
 export class PostgresStore implements OwnStore {
   // One table: CREATE TABLE blindapi (name text PRIMARY KEY, value bytea NOT NULL).
   readonly db: Postgres;
@@ -140,7 +149,7 @@ const client = new BlindAPI({ baseUrl: 'https://api.example', logger: console, l
 
 Every line begins with the name of its kind (`blindapi.setup`, `blindapi.session`, `blindapi.request`, `blindapi.http`). A program's clients share one logger: the one given last. No level logs your keys, your token, the text you send or anything that comes back.
 
-**End your session when you are done.** A request opens a session, and an open session keeps a machine running for you until it has been idle for some minutes. `await client.close()` ends the one your client opened, and `client.sessions.end()` ends the account's. If a Node program has nothing left to do while this device's keys are still being sent, its session ends first. With `progress: true` the program stays until they are there and shows how far they are, and Ctrl-C ends that wait at once; without it, the program doesn't wait, unless it waits for them itself (`await client.device.rest`, `setUp({ rest: 'wait' })` or `sendRest()`). Either way what has arrived stays, and the next run carries on where it stopped. A program that is ended with `process.exit()`, as Node's own prompt is by `.exit`, can't wait: at a terminal, or in the log, a line then says that the keys weren't all there yet, and the next run carries on. An account has one session at a time: a page or program that signs in again is a device of its own, and its request is refused (`session_on_another_device`) until the other device's session has ended, by itself after some idle minutes or with `client.close()` there.
+**End your session when you are done.** A request opens a session, and an open session keeps a machine running for you until it has been idle for some minutes. `await client.close()` ends the one your client opened, and `client.sessions.end()` ends this device's open session, the one `client.sessions.current()` finds. `client.sessions.follow(session)` and `client.sessions.end(session)` take only a session of this device's: another device's is refused (`RefusedError`, `keys_not_ours`), and nothing of it is ended. If a Node program has nothing left to do while this device's keys are still being sent, its session ends first. With `progress: true` the program stays until they are there and shows how far they are, and Ctrl-C ends that wait at once; without it, the program doesn't wait, unless it waits for them itself (`await client.device.rest`, `setUp({ rest: 'wait' })` or `sendRest()`). Either way what has arrived stays, and the next run carries on where it stopped. A program that is ended with `process.exit()`, as Node's own prompt is by `.exit`, can't wait: at a terminal, or in the log, a line then says that the keys weren't all there yet, and the next run carries on. Each device has a session of its own, and an account as many at once as the service allows: past that a request is refused (`too_many_sessions`) until another device's session has ended, by itself after some idle minutes or with `client.close()` there. Signing in again on the same folder, or in the same site's storage, is still the same device; any other new sign-in is a device of its own.
 
 Nothing has to be set up by hand. The first request to a model sets this device up for it: the device makes its secret key, keeps it in its store, and sends the service the keys it computes with. That first request takes a while; requests after it take seconds. If you don't use this device for a long time, the service deletes its keys. The next request then says so, makes new ones and sends them by itself. A session can take a while to be ready too, and its first line says what the wait is. A program that shows progress its own way is told the same things through two callbacks (`describeProgress(progress)` and `session.describe()` are the lines; `session.coldStart` is the wait's explanation if you follow a session yourself):
 
@@ -361,9 +370,11 @@ Several programs on one computer may use the same folder at once, Node programs,
 
 ## Room on the disk
 
-Before a model's files are downloaded or keys are made, the client looks at how much is free where it keeps its things, and stops there if that is too little: a model's files take some tens of megabytes. In a browser it goes by the browser's own estimate for your site. The keys that are uploaded are never on your disk.
+Before a model's files are downloaded or keys are made, the client looks at how much is free where it keeps its things. If that is too little, it stops there and says how much it needs. In a browser it goes by the browser's own estimate for your site. The keys that are uploaded are never on your disk.
 
 ## In a browser
+
+In a page, either give the client a `token` or let the user sign in, not both on one site. Going back and forth between the two in the same storage makes and sends new keys each time. Each time counts towards the three in 30 days that the client does by itself, and each set of keys stays as one of the account's machines. When the user signs in again, another open tab of the site gets a `NotSignedInError` until it is loaded again.
 
 In a browser the secret key is kept in the site's own storage (IndexedDB), sealed under a key that the browser makes for that storage and will not export. What is stored is the sealed form only; a key left by a version from before this was so is sealed when it is next read.
 
@@ -388,8 +399,8 @@ Every error of the service or of a request is a `BlindAPIError`; a wrong argumen
 
 ## The source
 
-Everything this package does on your device can be read. The package holds its TypeScript source in `src`, beside the compiled files with their source maps. The WebAssembly module is compiled from Rust; `wasm/SOURCE.md` names the commit and says how to build it. All of it is at [github.com/blindapi/blindapi-client/tree/v0.1.0a7](https://github.com/blindapi/blindapi-client/tree/v0.1.0a7). What you may do with the source is in `LICENSE`.
+Everything this package does on your device can be read. The package holds its TypeScript source in `src`, beside the compiled files with their source maps. The WebAssembly module is compiled from Rust; `wasm/SOURCE.md` names the commit and says how to build it. All of it is at [github.com/blindapi/blindapi-client/tree/v0.1.0a8](https://github.com/blindapi/blindapi-client/tree/v0.1.0a8). What you may do with the source is in `LICENSE`.
 
 ## Changes
 
-What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a7/CHANGELOG.md).
+What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a8/CHANGELOG.md).

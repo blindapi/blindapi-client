@@ -607,8 +607,8 @@ pub fn class_of(model: &str) -> Result<String, JsError> {
 }
 
 /// The name a device keeps one of a class's own things under: the note and the root of its
-/// bundle's upload (`upload.json`, `upload-root.bin`) and of the rest's (`rest.json`,
-/// `rest-root.bin`), for the class `model` is in. The native library's names.
+/// bundle's upload (`upload.json`, `upload-root.bin`) and the note of the rest's, with its root
+/// (`rest.json`), for the class `model` is in. The native library's names.
 #[wasm_bindgen(js_name = ofClass)]
 pub fn of_class(model: &str, name: &str) -> Result<String, JsError> {
     Ok(blindapi::store::of_class(Class::for_model(model).map_err(told)?, name))

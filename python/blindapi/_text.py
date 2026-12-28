@@ -99,7 +99,7 @@ class TextModel(Model):
         whole answer, or use ``found.redacted``, which marks what was not checked.
 
         ``on_progress`` hears how far the text has got. ``session`` is the session to use;
-        without it the account's open one is, and is waited for. A text too long for one
+        without it this device's open one is, and is waited for. A text too long for one
         call raises ``UnusableError`` before a session is asked for or any of the text is
         sent: send it as several texts. A
         network or server failure raises, and the text may be sent again after it.

@@ -8,8 +8,8 @@ use blindapi::Store;
 
 use super::shared::Shared;
 
-/// Which step: `get` or `update` (and `put`), on a thing whose name begins so, and after how many such
-/// steps on it.
+/// Which step: `get`, `update` (and `put`) or `remove`, on a thing whose name begins so, and after how
+/// many such steps on it.
 pub struct Fault {
     pub step: &'static str,
     pub at: String,
@@ -90,6 +90,7 @@ impl Store for Faulty {
         self.inner.size(name)
     }
     fn remove(&mut self, name: &str) -> Result<(), String> {
+        self.due("remove", name)?;
         self.inner.clone().remove(name)
     }
     fn update(&mut self, name: &str, change: &mut dyn FnMut(Option<&[u8]>) -> Vec<u8>) -> Result<(), String> {

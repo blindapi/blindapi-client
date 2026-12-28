@@ -53,8 +53,9 @@ class SetupProgress:
 
     For a program that draws its own progress, ``stage`` is one of ``release`` (the release
     in service, in ``name``), ``fetching`` (one of the release's files, ``total`` bytes),
-    ``secret_made``, ``replaces`` (the account already has keys, whose id is in ``name``,
-    and the ones about to be sent take their place), ``making_keys`` (``done`` of ``total``
+    ``secret_made``, ``replaces`` (only on a service from before several devices: the account
+    already has keys, whose id is in ``name``, and the ones about to be sent take their
+    place), ``making_keys`` (``done`` of ``total``
     keys), ``uploading`` (``done`` of ``total`` bytes) and ``ready``.
 
     Where the service takes a device's keys in two uploads, ``ready`` comes after the
@@ -89,19 +90,23 @@ class SetupProgress:
 @dataclass(frozen=True)
 class SignedIn:
     """How a sign-in came out, for showing: the account and until when the sign-in lasts,
-    both as the service states them."""
+    both as the service states them. ``note`` is ``None``, or a sentence with something left
+    to do: this device's sign-in from before could not be ended."""
 
     account: str
     expires_at: str
+    note: Optional[str] = None
 
 
 @dataclass(frozen=True)
 class KeysHeld:
-    """What the service holds of the account's keys.
+    """What the service holds of this device's keys.
 
-    ``mine`` is whether they are this device's (if not, another device's keys took their
-    place and this one needs ``device.set_up()`` again). ``whole`` is whether they are
-    every key the model asks for, or the first part only: requests work either way.
+    ``mine`` is whether they are this device's own. If not, this device has sent none
+    yet, they are the account's one set of keys, from another device or an older version,
+    and this one needs ``device.set_up()``. Where this device's own keys are gone, or the
+    account holds only other devices' keys, there is nothing to show (``None``). ``whole`` is whether they are every key the model asks
+    for, or the first part only: requests work either way.
     ``rest_state`` is ``None`` when no rest was sent,
     else ``uploading``, ``ready`` or ``refused``, with ``rest_sent`` of ``rest_size`` bytes
     arrived.

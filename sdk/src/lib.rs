@@ -182,6 +182,7 @@ pub mod api;
 pub mod ask;
 pub mod class;
 mod device;
+mod bound;
 pub mod blocking;
 pub mod browser;
 mod check;

@@ -209,7 +209,9 @@ fn a_server_that_lies_about_a_class_changes_no_key() {
     // models' class, it hands over the form model's. The device knows its own bundles by the
     // ids it noted for each class, so it takes that one for nothing: the text model gets a
     // key of its own and a bundle made from it.
+    // (A server from before classes is one from before several devices too: it replaces what it holds.)
     bench.fake.state.borrow_mut().knobs.one_bundle_for_all = true;
+    bench.fake.state.borrow_mut().knobs.no_alongside = true;
     let forms_bundle = bench.fake.current_id().unwrap();
     let forms_keys = bench.fake.bundle().unwrap();
     let mut device = signed_in(&bench.fake, &mut memory, "tacet");

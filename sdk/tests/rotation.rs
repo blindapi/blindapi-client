@@ -13,7 +13,7 @@ use blindapi::tally::key_id;
 use blindapi::{Class, Core, Device, Error, Progress, Renewal, Renewed, Retired, Session, Stop, Store, Tally, Task, FAILED_REPLIES, PAGE_BUDGET, RELEASE_BUDGET};
 use support::bench::{answerer, Bench};
 use support::fake::{self, Fake};
-use support::shared::{Between, Shared, GOING};
+use support::shared::{asking, Between, Shared, GOING};
 use support::{count_name, form, looked, pages, secret_name, text, vault};
 
 type Shares<'a> = Device<&'a Fake, Shared>;
@@ -134,6 +134,22 @@ fn renew(device: &mut Shares<'_>, at_once: bool, mut pause: impl FnMut(u64)) -> 
     let core: &mut Core<&Fake, Shared> = device.core();
     let ended = finished(core.renew(at_once, async |seconds| pause(seconds), |renewal| said.push(renewal)));
     (ended, said)
+}
+
+/// A session as a caller asks for one, the program and the packages alike: one that is refused is asked for
+/// once more, after what the library says is to be done about the refusal.
+fn session(device: &mut Shares<'_>) -> Result<Session, Error> {
+    match device.session(|_| {}) {
+        Err(Error::Refused(refusal)) => match device.mend(&refusal.code)? {
+            blindapi::Mend::Not => Err(Error::Refused(refusal)),
+            blindapi::Mend::AskAgain => device.session(|_| {}),
+            blindapi::Mend::SendKeys => {
+                device.set_up_by_itself(|_| {})?;
+                device.session(|_| {})
+            }
+        },
+        session => session,
+    }
 }
 
 fn has_a_page(calls: &[String]) -> bool {
@@ -278,7 +294,8 @@ fn a_renewal_that_does_not_go_through_leaves_the_old_key_retired_and_is_carried_
     // The connection is back: the rest of the parts, for the key drawn before.
     assert_eq!(two.page(&mut device, &session, false).unwrap(), None);
     assert_eq!(two.key(), next);
-    let received = fake.state.borrow().parts_received.clone();
+    let mut received = fake.state.borrow().parts_received.clone();
+    received.sort();
     assert_eq!(received, (1..=received.len() as u32).collect::<Vec<_>>(), "each part once");
     two.at_rest(1);
 }
@@ -419,7 +436,9 @@ fn a_renewal_stopped_at_any_write_is_carried_to_its_end_by_the_next_program() {
         let mut key_changes = 1;
         match writes % 3 {
             0 => {
-                let session = device.session(|_| {}).unwrap();
+                // (Stopped in the middle of the switch, the store's key has no bundle noted yet: the
+                // session is refused for that, and settled as a caller settles it.)
+                let session = session(&mut device).unwrap();
                 assert_eq!(two.page(&mut device, &session, false).unwrap(), None, "after {writes} writes");
                 assert_eq!(two.count().pages, 1);
             }
@@ -478,7 +497,8 @@ fn what_is_left_of_another_renewal_is_thrown_away() {
     two.store.clone().remove(&count_name(&two.store, &two.bench.params)).unwrap();
     assert!(two.program().renewal_due().unwrap().unwrap().contains("could not be read"));
     let mut device = two.program();
-    let session = device.session(|_| {}).unwrap();
+    // (No bundle is noted for that key: the session is refused for it, and a caller sends keys first.)
+    let session = session(&mut device).unwrap();
     assert_eq!(two.page(&mut device, &session, false).unwrap(), None);
     assert_ne!(two.key(), other);
     two.at_rest(1);
@@ -509,7 +529,7 @@ fn where_keys_go_in_two_parts_the_rest_follows_the_switch() {
     // The old bundle's rest was cut off: its root and its note are there.
     fake.state.borrow_mut().knobs.lose_rest_part = Some(1);
     assert!(two.program().send_rest(|_| {}).is_err());
-    let old_root = two.store.get(&support::kept(store::REST_ROOT)).unwrap().unwrap();
+    let old_root = support::rest_root(&two.store).unwrap();
     two.set_count(Tally { pages: renew_from(Class::Actions), ..Tally::default() });
     assert_eq!(renew(&mut two.program(), true, |_| {}).0, Ok(Renewed::Done));
     two.at_rest(1);
@@ -518,7 +538,7 @@ fn where_keys_go_in_two_parts_the_rest_follows_the_switch() {
     // The rest of the new key's keys, from a root of its own.
     fake.state.borrow_mut().knobs.lose_rest_part = Some(1);
     assert!(two.program().send_rest(|_| {}).is_err());
-    assert_ne!(two.store.get(&support::kept(store::REST_ROOT)).unwrap().unwrap(), old_root);
+    assert_ne!(support::rest_root(&two.store).unwrap(), old_root);
     assert_eq!(two.program().send_rest(|_| {}), Ok(blindapi::RestOutcome::Arrived));
     assert!(two.program().keys_held().unwrap().unwrap().whole);
     two.at_rest(1);
@@ -541,9 +561,8 @@ fn a_request_on_its_way_at_the_switch_is_sent_once_more_under_the_new_key() {
             let between = Between::new(fake, at, || {
                 let mut other = two.program();
                 if stopped {
-                    // As far as asking for the switch, and no further: the writes up to there
-                    // are the note, and the note that it is about to be asked.
-                    two.store.writes_left.set(Some(GOING + 2));
+                    // As far as asking for the switch, and no further.
+                    two.store.writes_left.set(Some(GOING + asking(true)));
                 }
                 let ended = renew(&mut other, true, |_| {}).0;
                 two.store.writes_left.set(None);
@@ -648,9 +667,9 @@ fn a_request_after_a_switch_nobody_noted_goes_under_the_key_the_service_has() {
             two.set_count(Tally { pages: renew_from(Class::Actions), ..Tally::default() });
             let (old, old_bundle) = (two.key(), fake.current_id());
             if made {
-                // The note, and the note that it is about to be asked; the third write, that it
-                // was made, finds no room.
-                two.store.writes_left.set(Some(GOING + 2));
+                // As far as the note that it is about to be asked; the next write, that it was
+                // made, finds no room.
+                two.store.writes_left.set(Some(GOING + asking(standby)));
             } else if standby {
                 fake.state.borrow_mut().knobs.lose_promote = true;
             } else {
@@ -821,7 +840,9 @@ fn a_session_made_for_a_request_that_then_fails_is_ended() {
         }));
         assert!(device.open_session().is_err());
         *fake.state.borrow().rewrite.borrow_mut() = None;
-        assert_eq!(device.current_session().unwrap().is_some(), open_already, "open already: {open_already}");
+        // (Asked of the service as it is: a session that names no bundle is none of the device's to find.)
+        let open = device.api().current_session().send(device.transport()).is_ok();
+        assert_eq!(open, open_already, "open already: {open_already}");
     }
 }
 
@@ -862,8 +883,9 @@ fn a_session_made_for_a_request_is_ended_whatever_fails_while_it_is_waited_for()
         fn send(&self, request: blindapi::transport::Request) -> Result<blindapi::transport::Response, String> {
             let failed = blindapi::transport::Response { status: 500, headers: Vec::new(), body: b"{}".to_vec() };
             match self.1 {
-                "the lookup answers 500" if request.url.contains("bundles/current/") => return Ok(failed),
-                "the lookup gets no answer" if request.url.contains("bundles/current/") => return Err("no answer".into()),
+                // (The lookup of the device's own bundle, by its id.)
+                "the lookup answers 500" if request.url.contains("/bundles/") && matches!(request.method, blindapi::transport::Method::Get) => return Ok(failed),
+                "the lookup gets no answer" if request.url.contains("/bundles/") && matches!(request.method, blindapi::transport::Method::Get) => return Err("no answer".into()),
                 "a later answer is 500" if request.url.contains("/sessions/") && request.url.contains("?wait=") => return Ok(failed),
                 _ => {}
             }
@@ -881,7 +903,10 @@ fn a_session_made_for_a_request_is_ended_whatever_fails_while_it_is_waited_for()
             let mut device = Device::new(fake::BASE, Trouble(fake, how), two.store.clone()).unwrap();
             device.sign(blindapi::Token::new(fake::TOKEN));
             assert!(device.session(|_| {}).is_err(), "{how}");
-            assert_eq!(two.program().current_session().unwrap().is_some(), open_already, "{how}, open already: {open_already}");
+            // (Asked of the service as it is: a session that names no bundle is none of the device's to find.)
+            let program = two.program();
+            let open = program.api().current_session().send(program.transport()).is_ok();
+            assert_eq!(open, open_already, "{how}, open already: {open_already}");
         }
     }
 }

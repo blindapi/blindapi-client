@@ -1,8 +1,7 @@
 //! Whether there is room for what a device is about to keep, asked before a model's files are
 //! fetched or keys are made: a disk that is full is found out at the start, and not after minutes.
 //!
-//! What takes room is a model's two files, some tens of megabytes, which lie there twice while
-//! they are put in their place; a secret key and the notes around it are far under a megabyte,
+//! What takes room is a model's two files, which lie there twice while they are put in their place; a secret key and the notes around it are far under a megabyte,
 //! the old and the next one of a renewal together. **The keys that are sent are never on the
 //! disk:** they are made and sent a part at a time.
 //!

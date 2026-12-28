@@ -107,8 +107,7 @@ pub struct Bundle {
     #[serde(default)]
     pub arrived: Vec<Arrived>,
     /// While it is being uploaded: the account's ready bundle, which completing this one
-    /// replaces. An account has one a class, so these are another device's keys for the class,
-    /// or this device's for another chain.
+    /// replaces: only for keys that are not sent `alongside` the account's others.
     #[serde(default)]
     pub replaces: Option<String>,
     /// On the answer that completes it: the bundle it replaced.

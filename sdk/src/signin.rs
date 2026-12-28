@@ -23,17 +23,20 @@
 //!
 //! The calls are the device-authorisation pattern (RFC 8628), under `device/`. The token a device is handed goes in `Authorization` on
 //! every call from then on and is ended by [`Core::sign_out`]; a token that was ended or
-//! has run out is [`Error::NotSignedIn`], and the library begins no sign-in by itself.
+//! has run out is [`Error::NotSignedIn`], and the library begins no sign-in by itself. A device has one
+//! sign-in at a time: [`Core::keep_sign_in`] keeps it, and ends the one that was kept before it.
 
 use std::fmt;
 
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::api::Token;
 use crate::device::Core;
 use crate::error::Error;
+use crate::logs;
 use crate::shown::News;
-use crate::store::AsyncStore;
+use crate::store::{self, AsyncStore};
 use crate::transport::AsyncTransport;
 use crate::wire::Refusal;
 
@@ -181,6 +184,34 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 _ => return Err(Error::Refused(refused)),
             }
         }
+    }
+
+    /// Keep this device's sign-in in its store ([`store::ACCOUNT`]), where the next program on it finds the
+    /// device signed in; and then end the sign-in that was kept there before, if it is another one for the
+    /// same service. The service holds a device's keys to the sign-in that sent them for as long as that is
+    /// good, so a device that signs in again goes on with its keys once the one before is over.
+    ///
+    /// Only the sign-in this store kept is ended: never another device's, nor an API key. The new one counts
+    /// whatever becomes of that: where the earlier one could not be ended, the value is a sentence for the
+    /// person, which the log has too, with what to do.
+    pub async fn keep_sign_in(&mut self) -> Result<Option<String>, Error> {
+        let token = self.token().map(|token| Zeroizing::new(token.reveal().to_string())).ok_or(Error::NotSignedIn)?;
+        let kept = self.store.get(store::ACCOUNT).await.map_err(Error::Store)?.map(Zeroizing::new);
+        let kept = kept.and_then(|text| serde_json::from_slice::<Value>(&text).ok()).unwrap_or_default();
+        let base = self.api.base().to_string();
+        let account = Zeroizing::new(serde_json::json!({"backend": base, "token": *token}).to_string());
+        self.store.put(store::ACCOUNT, account.as_bytes()).await.map_err(Error::Store)?;
+        let same_service = kept["backend"].as_str().is_some_and(|kept| kept.trim_end_matches('/') == base.trim_end_matches('/'));
+        let earlier = kept["token"].as_str().filter(|kept| same_service && !kept.is_empty() && *kept != *token).map(Token::new).filter(|kept| !kept.is_api_key());
+        let Some(earlier) = earlier else { return Ok(None) };
+        let why = match self.api.sign_out_of(earlier).ask(&self.transport).await {
+            // (Over already.)
+            Ok(()) | Err(Error::NotSignedIn | Error::NotFound) => return Ok(None),
+            Err(why) => why,
+        };
+        let said = format!("This device is signed in, but its sign-in from before could not be ended ({why}). Until that one is over, the service keeps this device's keys for it, and new ones would be made and sent. Sign it out in the app, at https://app.blindapi.ai, under Devices.");
+        log::warn!(target: logs::SETUP, "{said}");
+        Ok(Some(said))
     }
 }
 

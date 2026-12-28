@@ -1,5 +1,25 @@
 # Changes
 
+## 0.1.0a8 (Python), 0.1.0-alpha.6 (npm)
+
+**What a program has to change**
+
+- **Update every machine of an account.** Once a machine on 0.1.0a8 (npm 0.1.0-alpha.6) has sent its keys, a machine of the same account on 0.1.0a6 or 0.1.0a7 (npm alpha.4 or alpha.5) can go on with requests on the keys it has, but is asked to update (`update_needed`, a `RefusedError`) the next time it renews or sends keys, or checks them. One on 0.1.0a5 (npm alpha.3) or older can't open another session: it is asked to update at its next one. And set a new machine up with this version: an earlier one is asked to update before it has sent anything, or at its first session at the latest, while another machine of the account is signed in and has keys.
+
+**New**
+
+- **Several machines under one account each keep their own keys,** up to five for each kind of model, and don't take each other's away any more. Past five, the one unused longest makes room, but never one used in the last day: then the sixth is refused with `too_many_machines`. Each machine has a session of its own, up to as many as the service allows (`too_many_sessions` past that). Machines that share one store are still one device.
+
+**Changed**
+
+- On an account allowed one session at a time, a second machine is refused (`too_many_sessions`) while the first one's session is open, until it ends. Before, the second machine's keys pushed the first one out.
+- **A device takes only its own session.** `client.sessions.follow(session)` and `client.sessions.end(session)` are for a session of this device's: passed another device's, they are refused (`keys_not_ours`, a `RefusedError`) and nothing is asked of the service. If the service answers a `follow` with another session than the one asked after, that is a `ProtocolError` and no session is returned. A session that has ended is still returned by `follow`, so that a program hears why, and `end` on it does nothing. Where this device's key was renewed since, both go by the session that took the place of the one passed.
+- **Signing in again on the same folder, or in the same site's storage in a browser, ends the sign-in it had before,** once the new one works, so that the device goes on with the keys it has sent. Before, the earlier sign-in stayed good; the READMEs of 0.1.0a7 called the new one a device of its own, which wasn't so. A program still running with the earlier sign-in has to be started again, and an open tab loaded again. Where the earlier one can't be ended, the new one still counts, and the log and `SignedIn.note` say what to do. Another device's sign-in is never ended, nor an API key.
+- Programs that share one folder or store and renew its key at the same moment share the work, so that each part of the new keys is normally sent once; on a slow connection, and more often in npm, some parts go more than once. Before, each could send all of them, and one could fail once with `link_refused`. If a dozen or more programs start on one store over a slow connection, the second upload can stop for good. The device goes on working with the keys of the first; `client.device.send_rest(again=True)` (`client.device.sendRest({ again: true })`) sends the rest. All of those programs have to be on this version: one on an earlier version still sends everything itself. The very first set-up is not shared so: set a new folder or store up once for each kind of model you use (`blindapi setup`, or one program's first request) before you start several programs on it.
+- In a page, use a `token` given to the client or a sign-in, not both on one site: going back and forth between them in the same storage makes and sends new keys each time, each time counts towards the three in 30 days, and each set of keys stays as one of the account's machines.
+- In Python, `sign_out()` takes every step even when Ctrl-C comes in the middle, and then raises the interrupt.
+- `Taught`'s old `cut_short` (`cutShort`), which 0.1.0a5 said would go in the next version, is still there; use `texts_cut_short` (`textsCutShort`).
+
 ## 0.1.0a7 (Python), 0.1.0-alpha.5 (npm)
 
 **What a program has to change**
@@ -44,7 +64,7 @@
 - **Keys the service no longer has are sent again by themselves.** The service deletes keys that aren't used for a while, and you can delete them there. The next request then says why, makes new ones and sends them. Before, it was an error. A device does this at most three times in 30 days for each kind of key: Scribe has one, and Tacet, Heron and Cascade share another.
 - **At a terminal you can see how far things are:** each step with its time, and a bar for the one that is running. It shows when you ask for it, with `BlindAPI(..., progress=True)`, `new BlindAPI({ ..., progress: true })` or `BLINDAPI_PROGRESS=1` at a terminal; without that the library writes nothing by itself apart from a sign-in's address and code.
 - Where something lies over what Scribe wants to press and it gets no further, `in_the_way` (`inTheWay`) on the result says so.
-- **A disk with too little room is found out first.** Before a model's files are downloaded or keys are made, the library looks at how much is free where it keeps its things. If that is too little, it stops there and says how much it needs. A model's files take some tens of megabytes. The keys that are uploaded are never on your disk. In a browser it goes by the browser's own estimate for your site, and a store of your own is asked only if it has `room()`.
+- **A disk with too little room is found out first.** Before a model's files are downloaded or keys are made, the library looks at how much is free where it keeps its things. If that is too little, it stops there and says how much it needs. The keys that are uploaded are never on your disk. In a browser it goes by the browser's own estimate for your site, and a store of your own is asked only if it has `room()`.
 - A task whose session is over goes on in a new one, where it had opened the session itself.
 - A task that is called off in the middle of a step (Ctrl-C, or a cancelled task of `asyncio`) is over: its page may have been sent, and it is not sent again.
 

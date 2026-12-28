@@ -73,6 +73,8 @@ export class FakeService {
   alwaysGone = false;
   /** This many requests from now on find their session over. */
   sessionsOver = 0;
+  /** A session's answer does not say which bundle it is with, as before the service did. */
+  sessionsNameNoBundle = false;
   /** Pages registered, counting every one. */
   pages = 0;
   /** A server that writes what it likes into its answers: every JSON answer of the
@@ -247,7 +249,8 @@ export class FakeService {
         this.sessionsOver -= 1;
         return refusal(400, 'session_not_ready');
       }
-      const session = { id: 'session1', state: 'ready', revision: 1, created_at: '2026-01-01T00:00:00Z', chain: whole };
+      // (A session says which bundle it is with: a device takes none for its own that names another's, or none.)
+      const session = { id: 'session1', state: 'ready', revision: 1, created_at: '2026-01-01T00:00:00Z', chain: whole, bundle: this.sessionsNameNoBundle ? null : (this.current?.id ?? null) };
       if (third !== 'pages') return answer(200, session);
       this.pages += 1;
       const page = `page${this.pages}`;
@@ -269,7 +272,8 @@ export class FakeService {
     }
     if (method === 'GET' && id === 'current') return this.current ? answer(200, this.#json(this.current)) : answer(404, { code: 'no_bundle', detail: 'no_bundle', ...(this.gone && { keys: this.gone }) });
     const held = [this.#uploading, this.current].find((bundle) => bundle?.id === id);
-    if (method === 'GET' && call.length === 2) return held ? answer(200, this.#json(held)) : refusal(404, 'not_found');
+    // (A device asks after its own bundle by its id; why one is gone, where this service says.)
+    if (method === 'GET' && call.length === 2) return held ? answer(200, this.#json(held)) : answer(404, { code: 'not_found', detail: 'Not found.', ...(this.gone && { keys: this.gone }) });
     if (method === 'DELETE' && call.length === 2) {
       if (!held) return refusal(404, 'not_found');
       if (held === this.current) this.current = undefined;

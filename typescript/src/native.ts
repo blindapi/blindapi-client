@@ -277,10 +277,11 @@ export class Devices {
   }
 
   /** Keep the sign-in in the store, where the next client of the store finds it (not in a
-   * store of the program's own). */
-  async keepAccount(): Promise<void> {
-    if (this.#token === undefined || !this.#plain) return;
-    await this.#plain.put(ACCOUNT_FILE, new TextEncoder().encode(JSON.stringify({ backend: this.base, token: this.#token })));
+   * store of the program's own). The library does it, and ends the one that was there before:
+   * a device's keys go with its one sign-in. What is left to do where it could not. */
+  async keepAccount(): Promise<string | undefined> {
+    if (this.#token === undefined || !this.#plain) return undefined;
+    return (await this.run('scribe', (device) => device.keepSignIn(), 'sign-in')) as string | undefined;
   }
 
   /** Forget the sign-in the store keeps, and sign every device out. */

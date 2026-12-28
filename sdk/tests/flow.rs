@@ -75,7 +75,7 @@ fn first_run_then_a_session_then_a_form_through_real_ciphertexts() {
         bench.fake.since(mark),
         [
             "GET /api/blindapi/release/",
-            "GET /api/blindapi/bundles/current/"
+            "GET /api/blindapi/bundles/*/"
         ]
     );
     assert_eq!(
@@ -270,12 +270,16 @@ fn an_upload_cut_short_carries_on_with_the_parts_still_missing() {
         bench.fake.since(mark),
         [
             "GET /api/blindapi/release/",
-            "GET /api/blindapi/bundles/current/",
             "GET /api/blindapi/bundles/*/",
             "POST /api/blindapi/bundles/*/parts/",
             "PUT /blobs/PUT/part/*/*",
             "POST /api/blindapi/bundles/*/parts/",
             "PUT /blobs/PUT/part/*/*",
+            // The part that was on its way may still be, from another program: it is asked after first.
+            "GET /api/blindapi/bundles/*/",
+            "GET /api/blindapi/bundles/*/",
+            "GET /api/blindapi/bundles/*/",
+            "GET /api/blindapi/bundles/*/",
             "POST /api/blindapi/bundles/*/parts/",
             "PUT /blobs/PUT/part/*/*",
             "POST /api/blindapi/bundles/*/complete/",
@@ -283,7 +287,7 @@ fn an_upload_cut_short_carries_on_with_the_parts_still_missing() {
     );
     assert_eq!(
         bench.fake.state.borrow().parts_received,
-        [1, 2, 3],
+        [1, 3, 2],
         "no part was sent twice"
     );
     assert!(
@@ -319,35 +323,27 @@ fn an_upload_cut_short_carries_on_with_the_parts_still_missing() {
         Some(opened.id)
     );
 
-    // A second device on the same account: its keys take the first's place, and it is
-    // told so before it sends a byte.
+    // A second device on the same account: its keys go alongside the first's and take the place
+    // of none, so it is told of nothing it replaces.
     let first = bench.fake.current_id().unwrap();
     let mut other = Memory::new();
     let mut second = Device::new(fake::BASE, &bench.fake, &mut other).unwrap();
     second.sign(blindapi::Token::new(fake::TOKEN));
     told.clear();
     second.set_up(|progress| told.push(progress)).unwrap();
-    let replaces = told
-        .iter()
-        .position(|p| *p == Progress::Replaces(first.clone()))
-        .expect("the device is told whose keys it replaces");
-    let uploading = told
-        .iter()
-        .position(|p| matches!(p, Progress::Uploading { .. }))
-        .unwrap();
-    assert!(replaces < uploading);
+    assert!(!told.iter().any(|p| matches!(p, Progress::Replaces(_))), "{told:?}");
+    assert!(told.iter().any(|p| matches!(p, Progress::Uploading { .. })));
     assert_ne!(bench.fake.current_id().unwrap(), first);
+    assert_eq!(bench.fake.beside(), [first.clone()]);
     drop(second);
 
-    // The second device's keys took the place of this one's, and a new release is out: at
-    // its next set-up this device makes a bundle again, from the same secret key.
-    bench.fake.state.borrow_mut().release = "scribe-2".into();
+    // This device's keys are still held: its next set-up makes and sends nothing, from the same
+    // secret key.
+    let mark = bench.fake.log().len();
     told.clear();
     device.set_up(|progress| told.push(progress)).unwrap();
-    assert!(
-        told.contains(&Progress::MakingKeys { made: 1, of: 1 })
-            && !told.contains(&Progress::SecretMade)
-    );
+    assert!(!told.iter().any(|p| matches!(p, Progress::MakingKeys { .. } | Progress::SecretMade)), "{told:?}");
+    assert_eq!(bench.fake.since(mark), ["GET /api/blindapi/release/", "GET /api/blindapi/bundles/*/"]);
     assert_eq!(
         device
             .store()
@@ -358,7 +354,7 @@ fn an_upload_cut_short_carries_on_with_the_parts_still_missing() {
     );
     assert_eq!(
         bench.fake.state.borrow().parts_received,
-        [1, 2, 3, 1, 2, 3, 1, 2, 3]
+        [1, 3, 2, 1, 2, 3]
     );
 }
 

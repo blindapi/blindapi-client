@@ -300,6 +300,11 @@ impl Api {
         Api { base: self.base.clone(), token: None }.post("device/token/", json!({"device_code": secret}))
     }
 
+    /// End the sign-in that `earlier` stands for, which this device had before the one it has now.
+    pub(crate) fn sign_out_of(&self, earlier: Token) -> Call<()> {
+        Api { base: self.base.clone(), token: Some(earlier) }.sign_out()
+    }
+
     /// End the sign-in the token stands for, on the service's side.
     pub fn sign_out(&self) -> Call<()> {
         self.call(Method::Post, format!("{API}device/sign-out/"), None, CALL_SECONDS, done)
@@ -341,24 +346,28 @@ impl Api {
         )
     }
 
-    /// The same, naming the class of model the keys are for:
-    /// the device's own, from its table. An account has one bundle a class, and this one
-    /// takes the place of that class's alone.
+    /// The same, naming the class of model the keys are for: the device's own, from its table. Sent
+    /// `alongside` the account's other devices' keys, so completing it takes the place of none of
+    /// theirs; a service from before that replaces the
+    /// account's bundle of the class, as it always did.
     pub fn register_bundle_of(&self, class: &str, size: u64, chain: &str, model: &str) -> Call<Bundle> {
         self.post(
             "bundles/",
-            json!({"size": size, "chain": chain, "model": model, "class": class}),
+            json!({"size": size, "chain": chain, "model": model, "class": class, "alongside": true}),
         )
     }
 
-    /// Register a bundle that stands by the account's ready one of its class instead of
-    /// replacing it when it is completed ([`crate::rotation`]). A service that knows no
-    /// such thing registers an ordinary bundle, and its answer says so.
-    pub fn register_standby_of(&self, class: &str, size: u64, chain: &str, model: &str) -> Call<Bundle> {
-        self.post(
-            "bundles/",
-            json!({"size": size, "chain": chain, "model": model, "class": class, "standby": true}),
-        )
+    /// Register a bundle that stands by `renews`, the device's own ready bundle of its class, instead
+    /// of replacing it when it is completed ([`crate::rotation`]): the switch takes the place of that
+    /// one and no other device's. Without `renews`, a service takes the bundle of the session this
+    /// token has open, or the account's one. A service that knows no standing by registers an ordinary
+    /// bundle, and its answer says so.
+    pub fn register_standby_of(&self, class: &str, size: u64, chain: &str, model: &str, renews: Option<&str>) -> Call<Bundle> {
+        let mut body = json!({"size": size, "chain": chain, "model": model, "class": class, "standby": true});
+        if let Some(renews) = renews {
+            body["renews"] = json!(renews);
+        }
+        self.post("bundles/", body)
     }
 
     /// Make a bundle that stands by the account's current one of its class.
@@ -408,14 +417,14 @@ impl Api {
     /// The same, with why the account has none where it has none.
     pub fn bundle_or_why(&self, class: &str) -> Call<Result<Bundle, NoKeys>> {
         let Call { request, route, .. } = self.current_bundle_of(class);
-        Call { request, route, read: |response| {
-            let why = NoKeys::said(&response.body);
-            match json(response) {
-                Ok(bundle) => Ok(Ok(bundle)),
-                Err(Error::NotFound) => Ok(Err(why)),
-                Err(other) => Err(other),
-            }
-        } }
+        Call { request, route, read: or_why }
+    }
+
+    /// One of the account's bundles, by its id, with why it is gone where it is gone: an account may
+    /// hold other devices' bundles beside this one's, and asks after its own by name.
+    pub fn bundle_by_id_or_why(&self, bundle: &str) -> Call<Result<Bundle, NoKeys>> {
+        let Call { request, route, .. } = self.bundle(bundle);
+        Call { request, route, read: or_why }
     }
 
     /// Register the rest of a ready bundle's keys: `size` bytes that complete it for
@@ -457,7 +466,14 @@ impl Api {
         self.get("sessions/current/")
     }
 
-    /// A new session, or the account's open one.
+    /// The open session on `bundle`, this device's own: an account's other devices may have theirs.
+    /// [`Error::NotFound`] when there is none. A service from before several devices answers the
+    /// account's one.
+    pub fn current_session_on(&self, bundle: &str) -> Call<Session> {
+        self.get(&format!("sessions/current/?bundle={bundle}"))
+    }
+
+    /// A new session, or the open one on the account's one bundle.
     pub fn open_session(&self) -> Call<Session> {
         self.open_session_for(None, None)
     }
@@ -668,8 +684,8 @@ fn worded(mut refusal: Refusal, body: &[u8]) -> Refusal {
         },
         "email_not_verified" => "this account still owes the code that was emailed to it when it was made; hand the code in first (signing up again sends a new one)",
         "session_not_ready" => "this session is over, or is not ready yet: ask for a new one and send this again",
-        "session_on_another_device" => "this account has a session open on another device, and an account has one at a time for now; it ends by itself after some idle minutes, or end it there",
-        "session_open" => "this account has a session open with another model, and an account has one at a time; end that one first (it also ends by itself after some idle minutes)",
+        "session_on_another_device" => "another device of this account has a session open on these keys; it ends by itself after some idle minutes, or end it there",
+        "session_open" => "this device has a session open with another model on the same keys, and has one at a time for each kind of model; end that one first (it also ends by itself after some idle minutes)",
         "throttled" => "the service was asked too often in a short time from this account or address; wait a little and ask again",
         "too_many_sign_ins" => "too many sign-ins were begun from this network address in a short time; wait a few minutes and begin again",
         "invalid_device_code" => "this sign-in is no longer one the service knows: it was already finished, or never begun there; begin the sign-in again",
@@ -677,6 +693,16 @@ fn worded(mut refusal: Refusal, body: &[u8]) -> Refusal {
     };
     refusal.detail = sentence.to_string();
     refusal
+}
+
+/// A bundle, or why there is none where the service says.
+fn or_why(response: Response) -> Result<Result<Bundle, NoKeys>, Error> {
+    let why = NoKeys::said(&response.body);
+    match json(response) {
+        Ok(bundle) => Ok(Ok(bundle)),
+        Err(Error::NotFound) => Ok(Err(why)),
+        Err(other) => Err(other),
+    }
 }
 
 /// Why the service has no keys of a class for an account, as far as it says.
@@ -688,6 +714,9 @@ pub enum NoKeys {
     Deleted,
     /// Their time was up.
     Expired,
+    /// Keys sent later took their place: on a sixth machine of the account, or by a library that keeps one
+    /// set of keys an account. Said only of a bundle the device named.
+    Replaced,
     /// An earlier version of the service does not say, and neither does one with a word this
     /// library does not know.
     Unsaid,
@@ -700,6 +729,7 @@ impl NoKeys {
             Some("never_sent") => NoKeys::NeverSent,
             Some("deleted") => NoKeys::Deleted,
             Some("expired") => NoKeys::Expired,
+            Some("replaced") => NoKeys::Replaced,
             _ => NoKeys::Unsaid,
         }
     }

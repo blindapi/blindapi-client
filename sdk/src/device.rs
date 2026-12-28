@@ -15,6 +15,7 @@ use crate::api::PageState;
 use crate::wire::TOO_LONG;
 use crate::class::{Class, Work, MODELS};
 use crate::error::Error;
+use crate::bound::Asked;
 use crate::gone;
 use crate::logs;
 use crate::model_files::{self, ModelFile};
@@ -30,6 +31,9 @@ use crate::store::{self, AsyncStore};
 use crate::tally::{self, Retired, Tally};
 use crate::task::{AsyncLook, Next, Seen, Step, Task};
 use crate::transport::AsyncTransport;
+
+/// How many times a session is asked for where the service says to ask again (`session_retry`).
+const SESSION_TRIES: u32 = 3;
 
 /// How many times a page is asked after before the device gives up on it.
 const PAGE_ASKS: usize = 60;
@@ -65,7 +69,7 @@ pub enum Progress {
     SecretMade,
     /// The account already has keys on the service, under this id, and the ones about to
     /// be sent will take their place: another device's, or this device's for an earlier
-    /// release. An account has one set of keys at a time.
+    /// release. A device has one set of keys at a time for a kind of model, beside other devices' of the account.
     Replaces(String),
     /// Keys made so far, of how many.
     MakingKeys { made: usize, of: usize },
@@ -224,6 +228,10 @@ pub struct Core<T: AsyncTransport, S: AsyncStore> {
     /// While a task in a shape is at work: which keys a session is with may not be asked of the service
     /// ([`crate::shape`]).
     pub(crate) shaped: bool,
+    /// For the packages' own tests, in a build with the `test-only` feature alone: a bundle the current
+    /// session's lookup takes for this device's own ([`Core::hold_bundle_for_tests`]).
+    #[cfg(feature = "test-only")]
+    pub(crate) held_for_tests: Option<String>,
 }
 
 /// A request on its way, for the log and for whoever watches: what it is called, what it is
@@ -281,7 +289,18 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             quiet: Default::default(),
             why_told: false,
             shaped: false,
+            #[cfg(feature = "test-only")]
+            held_for_tests: None,
         })
+    }
+
+    /// For the packages' own tests, in a build with the `test-only` feature alone (never one for a user):
+    /// the calls about a session (opening, looking for the open one, following and ending it) take `bundle`
+    /// for this device's own ready bundle of its class, with nothing set up or sent, so that a test's canned
+    /// answers can name it. No page is sealed for it.
+    #[cfg(feature = "test-only")]
+    pub fn hold_bundle_for_tests(&mut self, bundle: &str) {
+        self.held_for_tests = Some(bundle.to_string());
     }
 
     /// The same device with a clock: seconds since 1970, or from any other fixed moment on. A build
@@ -1021,6 +1040,9 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         }
         let key = self.loaded.as_ref().expect("just loaded").key.clone();
         changed |= self.last_key.as_ref().is_some_and(|last| *last != key);
+        // Or the session is on keys this device has renewed since, beside this object and before its first
+        // request ([`crate::bound`]).
+        changed |= self.whose(&self.effective(session)).await?.is_some_and(|whose| !whose.now);
         if changed {
             let next = self.session_after(true, |_| {}).await?;
             self.moved = Some(Moved { from: session.id.clone(), to: next.id, release: next.release, bundle: next.bundle });
@@ -1126,6 +1148,8 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// whose wait is worded as what it is.
     async fn session_after(&self, switching: bool, mut tell: impl FnMut(&Session)) -> Result<Session, Error> {
         let mut session = self.open_session().await?;
+        // What every later answer is held to ([`crate::bound`]): the device's own bundle, and this session.
+        let (class, own) = self.session_bundle().await?.ok_or_else(gone::not_ours)?;
         // Whether the request made it, kept for the whole wait: later answers don't say.
         let (made, created) = (session.id.clone(), session.created);
         let now = || self.clock.map(|clock| clock());
@@ -1188,7 +1212,12 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             // No longer than until something is to be said again.
             let longest = self.wait_seconds();
             let wait = since(said_at).map_or(longest, |quiet| (SESSION_QUIET - quiet).ceil().clamp(1.0, longest));
-            let next = match self.api.session(self.session_now(&session), wait, Some(session.revision)).ask(&self.transport).await {
+            let id = self.session_now(&session).to_string();
+            let asked = match self.api.session(&id, wait, Some(session.revision)).ask(&self.transport).await {
+                Ok(next) => self.bound(class, &own, Asked::Id(&id), next).await,
+                Err(failed) => Err(failed),
+            };
+            let next = match asked {
                 Ok(next) => next,
                 Err(failed) => {
                     // One this request made is ended: nobody else knows of it. The error is the one told.
@@ -1204,27 +1233,42 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         }
     }
 
-    /// The account's open session, if it has one. Asks for nothing: no session is made
-    /// and no machine started.
+    /// The open session on this device's keys, if there is one. None where this device has no bundle of
+    /// its own for its model's class (not set up for it, or its keys are gone): the account's session is
+    /// then another device's, never this one's to use or end. A session the service names on another
+    /// bundle, or on none, is none either. Asks for nothing: no session is made and no machine started.
     pub async fn current_session(&self) -> Result<Option<Session>, Error> {
-        match self.api.current_session().ask(&self.transport).await {
-            Ok(session) => Ok(Some(session)),
-            Err(Error::NotFound) => Ok(None),
-            Err(other) => Err(other),
+        let Some((class, own)) = self.session_bundle().await? else { return Ok(None) };
+        self.open_on(class, &own).await
+    }
+
+    /// A session asked for, with the model and the bundle where they are named. Where keys or sessions
+    /// changed at that very moment the service says to ask again (`session_retry`): asked so up to
+    /// [`SESSION_TRIES`] times in all, and the last refusal is the caller's.
+    async fn ask_session(&self, model: Option<&str>, bundle: Option<&str>) -> Result<Session, Error> {
+        let mut tries = 1;
+        loop {
+            match self.api.open_session_for(model, bundle).ask(&self.transport).await {
+                Err(Error::Refused(refusal)) if refusal.is("session_retry") && tries < SESSION_TRIES => tries += 1,
+                answered => return answered,
+            }
         }
     }
 
-    /// A new session with this device's model, or the account's open one with it, as it
-    /// is now. An account has one session at a time: while one with another model is open
-    /// this is refused (`session_open`), and that one is to be ended first.
+    /// A new session with this device's model on this device's own keys, or its open one with it, as
+    /// it is now. A device has one session at a time for each class of model: while one with another model
+    /// of the class is open this is refused (`session_open`), and that one is to be ended first. The answer is taken only
+    /// where it names this device's own bundle ([`crate::bound`]); a device with no bundle of its own
+    /// asks for none: [`Error::NotSetUp`] where it was never set up, and [`gone::NOT_OURS`] where
+    /// nothing says which keys on the service are those of the key it holds, which [`Core::mend`] settles.
     pub async fn open_session(&self) -> Result<Session, Error> {
         if !self.api.signed_in() {
             return Err(Error::NotSignedIn);
         }
         // Before a machine is started: a device set up for a model that can do nothing
         // here (set up by an earlier version, or by a file that has since changed).
-        // A device never set up opens one as the service lets it (and its first request says what is missing).
         // One that is set up has its release's files, readable, or it is the error before a machine starts.
+        // (A device never set up has no keys for a session to be with, and opens none: below.)
         let kept = match self.store.get(&self.kept_as(store::RELEASE)).await.map_err(Error::Store)? {
             Some(_) => Some(self.kept_release().await?),
             None => None,
@@ -1241,58 +1285,79 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 return Err(Error::NotSetUp(format!("{model} is not there; run the set-up")));
             }
         }
-        // The keys this device computes with are named, and before a page is sealed, the session
-        // has to be with them ([`crate::gone`]).
-        let own = match class {
-            Some(class) => self.in_use_bundle(class).await?,
-            None => None,
+        // The keys this device computes with are named, and the session is one this device acts on, or
+        // none ([`crate::bound`]): a device with no bundle of its own opens none.
+        let Some((_, own)) = self.session_bundle().await? else {
+            let Some(class) = class else {
+                return Err(Error::NotSetUp("it has no keys for a session to be with; run the set-up".into()));
+            };
+            // (A folder put back to parameters the device has left is said as that.)
+            let (_, _, chain, _) = self.set_up_as().await?;
+            self.not_left(class, &chain).await?;
+            // Set up, and nothing says which bundle is the bundle of the key in the store: a note of an
+            // earlier version, an upload or a renewal that was cut short, a key put there since. Its
+            // keys are settled first ([`Core::mend`], which a caller runs for this refusal), as where
+            // the account holds another device's.
+            return Err(gone::not_ours());
         };
-        // A device that has a key and nothing that says which bundle is that key's (a note of an earlier
-        // version, or none) asks for no session: its keys are sent first ([`Core::mend`]), as where the
-        // account holds another device's.
-        if let (Some(class), None) = (class, &own) {
-            if self.has_a_key(class).await? {
-                return Err(gone::not_ours());
+        let wanted = self.wanted().await?;
+        let session = self.ask_session(wanted.as_deref(), Some(&own)).await?;
+        let created = (session.created, session.id.clone());
+        match self.bound(class, &own, Asked::Any, session).await {
+            Ok(session) => Ok(session),
+            Err(failed) => {
+                // One that this request made is ended, whatever went wrong after: nobody else knows of it.
+                // One that was open already may be another program's.
+                if created.0 {
+                    let _ = self.api.end_session(&created.1).ask(&self.transport).await;
+                }
+                Err(failed)
             }
         }
-        let session = self.api.open_session_for(self.wanted().await?.as_deref(), own.as_deref()).ask(&self.transport).await?;
-        let (Some(class), Some(own)) = (class, own) else {
-            // (Not set up: the service says what is missing.)
-            return Ok(session);
-        };
-        let checked = match self.with_own_keys(class, Some(&own), &session).await {
-            Ok(true) => return Ok(session),
-            // A switch the service made and nobody noted: settled before the first page.
-            Ok(false) => match self.switched_unnoted(class, &session).await {
-                Ok(true) => return Ok(session),
-                Ok(false) => gone::not_ours(),
-                Err(failed) => failed,
-            },
-            Err(failed) => failed,
-        };
-        // One that this request made is ended, whatever went wrong after: nobody else knows of it. One
-        // that was open already may be another program's.
-        if session.created {
-            let _ = self.api.end_session(&session.id).ask(&self.transport).await;
-        }
-        Err(checked)
     }
 
     /// Wait once for news of a session: the answer comes when it has changed, or after
-    /// the service's longest wait with the session as it was.
+    /// the service's longest wait with the session as it was. Any session of this device's, whichever kind
+    /// of model it is with and whichever object opened it ([`crate::bound`]). The answer is that session's, or
+    /// it is the error and no session: an answer about another session is never handed on in its place. One
+    /// that has ended is told as over. Where its key was renewed since, the answer is the session this device
+    /// has open on the next one, which stands for it from then on.
     pub async fn follow(&self, session: &Session) -> Result<Session, Error> {
-        self.api
-            .session(self.session_now(session), self.wait_seconds(), Some(session.revision))
-            .ask(&self.transport).await
+        if session.is_over() && session.bundle.is_none() {
+            return Ok(session.clone());
+        }
+        let whose = self.whose(session).await?.ok_or_else(gone::not_ours)?;
+        if !whose.now {
+            if let Some(next) = self.in_its_place(&whose).await? {
+                return Ok(next);
+            }
+        }
+        let next = self.api.session(&session.id, self.wait_seconds(), Some(session.revision)).ask(&self.transport).await?;
+        self.bound(whose.class, whose.own.as_deref().unwrap_or_default(), Asked::Id(&session.id), next).await
     }
 
-    /// End a session.
+    /// End a session: any of this device's, whichever kind of model it is with and whichever object opened
+    /// it ([`crate::bound`]). Another device's is refused ([`gone::NOT_OURS`]) and nothing is asked of the
+    /// service. For one that says it is over nothing is asked either. Where its key was renewed since, what
+    /// is ended is the session this device has open on the next one, which stands for it.
     ///
     /// Not while padding pages are owed ([`crate::shape`]): a session that ended when the
     /// task did would show when that was.
     pub async fn end(&self, session: &Session) -> Result<(), Error> {
-        self.nothing_owed().await?;
-        self.api.end_session(self.session_now(session)).ask(&self.transport).await
+        if session.is_over() {
+            return self.nothing_owed(None).await;
+        }
+        let whose = self.whose(session).await?.ok_or_else(gone::not_ours)?;
+        self.nothing_owed(whose.class).await?;
+        if whose.now {
+            return self.api.end_session(&session.id).ask(&self.transport).await;
+        }
+        let standing = self.in_its_place(&whose).await?;
+        match self.api.end_session(standing.as_ref().map_or(&session.id, |next| &next.id)).ask(&self.transport).await {
+            // (The service ended it when the key changed, and has it no more.)
+            Err(Error::NotFound) if standing.is_none() => Ok(()),
+            ended => ended,
+        }
     }
 
     // A step.
@@ -1325,7 +1390,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             }
         }
         self.current(session).await?;
-        self.nothing_owed().await?;
+        self.nothing_owed(None).await?;
         let model = &self.loaded.as_ref().expect("just loaded").tagger()?.model;
         let seen = match task.read(model, snapshot)? {
             Next::Send(seen) => seen,

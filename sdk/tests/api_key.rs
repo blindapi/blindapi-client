@@ -41,9 +41,17 @@ fn a_new_folder_under_an_api_key_is_warned_of_before_it_replaces_the_accounts_ke
         device.set_up(|progress| told.push(progress)).unwrap();
         told
     };
-    // The account's first keys replace nothing, and a device's sign-in is not warned of.
+    // Keys sent alongside the account's others replace none:
+    // a new folder, under a device's sign-in or under a key, is warned of nothing.
     let mut first = Memory::new();
     set_up(fake::TOKEN, &mut first);
+    for token in [fake::TOKEN, fake::API_KEY] {
+        let other = set_up(token, &mut Memory::new());
+        assert!(!other.iter().any(|progress| matches!(progress, Progress::Replaces(_))) && !warned(), "{other:?}");
+    }
+    // A service from before several devices replaces the account's keys. The account's first keys
+    // replace nothing, and a device's sign-in is not warned of.
+    bench.fake.state.borrow_mut().knobs.no_alongside = true;
     let other = set_up(fake::TOKEN, &mut Memory::new());
     assert!(other.iter().any(|progress| matches!(progress, Progress::Replaces(_))) && !warned());
     // A key with a new folder is; with the folder kept, it sends nothing again and is not.

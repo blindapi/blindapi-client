@@ -31,8 +31,9 @@ after(() => {
 });
 
 /** A client on a service in memory whose second upload takes its time, counting its parts.
- * `more` is more of its options; `ends` false makes every end of a session fail. */
-const client = (name: string, progress: boolean, more = '', ends = true) => `
+ * `more` is more of its options; `ends` false makes every end of a session fail, and
+ * `'unreachable'` puts the service out of reach for everything about a session once one is open. */
+const client = (name: string, progress: boolean, more = '', ends: boolean | 'unreachable' = true) => `
 const service${name} = new FakeService(params, firstParams, model);
 let parts${name} = 0;
 const ${name} = new BlindAPI({
@@ -42,14 +43,15 @@ const ${name} = new BlindAPI({
       parts${name} += 1;
       await (await fetch(${JSON.stringify(slow)})).text();
     }
-    if (${!ends} && String(input).includes('/sessions/') && String(input).endsWith('/end/')) return new Response('{"code": "server_error", "detail": "made up"}', { status: 500 });
+    if (${ends === false} && String(input).includes('/sessions/') && String(input).endsWith('/end/')) return new Response('{"code": "server_error", "detail": "made up"}', { status: 500 });
+    if (${ends === 'unreachable'} && String(input).includes('/sessions/') && (init?.method ?? 'GET') !== 'POST') throw new TypeError('fetch failed');
     return service${name}.fetch(input, init);
   },
 });
 process.on('beforeExit', () => console.log('PARTS ${name}', parts${name}));`;
 
 /** A program of `clients` that does `body`, with what shows that it ran to its end. */
-async function ending(body: string, clients: [string, boolean, string?, boolean?][] = [['one', false]]): Promise<{ said: string; parts: Record<string, number> }> {
+async function ending(body: string, clients: [string, boolean, string?, (boolean | 'unreachable')?][] = [['one', false]]): Promise<{ said: string; parts: Record<string, number> }> {
   const source = `import fs from 'node:fs';
 import { BlindAPI, MemoryStore } from 'blindapi';
 import { FakeService } from '../fake-service.ts';
@@ -161,4 +163,13 @@ console.log('SET UP');`, [['one', true, '', false]]);
   assert.match(said, /^SET UP$/m);
   assert.doesNotMatch(said, /blindapi\.session: The session has ended/);
   assert.equal([...said.matchAll(/the session was not ended with the program/g)].length, 1, said);
+});
+
+test('a program that ends with the service out of reach says so in one line, where it logs', async () => {
+  const { said } = await ending(`await one.device.setUp({ models: ['scribe'] });
+await one.scribe.session();
+console.log('SET UP');`, [['one', false, 'logLevel: \'warn\',', 'unreachable']]);
+  const lines = said.split('\n').filter((line) => line.startsWith('blindapi.'));
+  assert.equal(lines.length, 1, said);
+  assert.match(lines[0]!, /^blindapi\.session: the session was not ended with the program \(.*\): one left alone ends after a few idle minutes$/);
 });

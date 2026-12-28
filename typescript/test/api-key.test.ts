@@ -9,7 +9,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { inspect } from 'node:util';
 
-import { ApiKeyError, BlindAPI, BlindAPIError, MemoryStore, NotSignedInError, UnusableError } from 'blindapi';
+import { ApiKeyError, BlindAPI, BlindAPIError, MemoryStore, NotSignedInError, ProtocolError, RefusedError, UnusableError } from 'blindapi';
 import type { BlindAPIOptions } from 'blindapi';
 
 import * as docs from '../examples/docs.ts';
@@ -198,6 +198,83 @@ test('signing out ends the session the client opened first, and close() after it
     await client.close();
     assert.equal(asked.length, before, 'close() asked nothing more');
   }
+});
+
+test('a session that names no bundle, or a client without keys, has no session of this device to end', async () => {
+  const service = new FakeService(fs.readFileSync(path.join(E2E, 'params.txt'), 'utf8'), undefined, fs.readFileSync(path.join(CLIENT, 'page/tests/fixtures/client-model.bin')));
+  const asked: string[] = [];
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    asked.push(`${init?.method ?? 'GET'} ${new URL(String(input)).pathname.replace('/api/blindapi/', '')}`);
+    return service.fetch(input, init);
+  };
+  const store = new MemoryStore();
+  const client = new BlindAPI({ baseUrl: service.base, token: TOKEN, store, fetch });
+  await client.device.setUp({ models: ['scribe'] });
+  const session = await client.scribe.session();
+  assert.equal((await client.sessions.current())?.id, session.id);
+  // A service that doesn't say which bundle its session is with: it may be another device's, so it
+  // isn't taken for this one's, and nothing ends it.
+  service.sessionsNameNoBundle = true;
+  assert.equal(await client.sessions.current(), undefined);
+  asked.length = 0;
+  await client.sessions.end();
+  await client.close();
+  assert.ok(!asked.some((call) => call.endsWith('/end/')), asked.join(', '));
+  // A client whose device has no keys asks nothing about a session at all.
+  service.sessionsNameNoBundle = false;
+  const keyless = new BlindAPI({ baseUrl: service.base, token: TOKEN, store: new MemoryStore(), fetch });
+  asked.length = 0;
+  assert.equal(await keyless.sessions.current(), undefined);
+  await keyless.sessions.end();
+  assert.deepEqual(asked, []);
+});
+
+test('follow cannot change session', async () => {
+  const service = new FakeService(fs.readFileSync(path.join(E2E, 'params.txt'), 'utf8'), undefined, fs.readFileSync(path.join(CLIENT, 'page/tests/fixtures/client-model.bin')));
+  const asked: string[] = [];
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    asked.push(`${init?.method ?? 'GET'} ${new URL(String(input)).pathname.replace('/api/blindapi/', '')}`);
+    return service.fetch(input, init);
+  };
+  const ended = () => asked.filter((call) => call.endsWith('/end/'));
+  const client = new BlindAPI({ baseUrl: service.base, token: TOKEN, store: new MemoryStore(), fetch });
+  await client.device.setUp({ models: ['scribe'] });
+  await client.scribe.session();
+  const own = (await client.sessions.current())!;
+  // The one answer to following it is about another device's session: that one's id, on that one's
+  // keys. That is an error and no session: nothing is handed to the caller to go on with or to end.
+  service.rewrite = (body) => {
+    if ('revision' in body && 'state' in body) Object.assign(body, { id: 'another-devices-session', bundle: 'another-devices-bundle' });
+  };
+  asked.length = 0;
+  await assert.rejects(client.sessions.follow(own), (failure: unknown) => failure instanceof ProtocolError && failure.message.includes('the service answered about another-devices-session'));
+  service.rewrite = undefined;
+  assert.deepEqual(ended(), []);
+  // Honestly followed, it is its own still.
+  assert.equal((await client.sessions.follow(own)).id, own.id);
+  // A session that is over is told as over, though the service names no keys for one whose keys it
+  // has deleted; ending it asks nothing.
+  service.rewrite = (body) => {
+    if ('revision' in body && 'state' in body) Object.assign(body, { state: 'ended', reason_kind: 'keys_replaced', bundle: null });
+  };
+  const over = await client.sessions.follow(own);
+  service.rewrite = undefined;
+  assert.deepEqual([over.state, over.reason, over.id], ['ended', 'keys_replaced', own.id]);
+  await client.sessions.end(over);
+  assert.deepEqual(ended(), []);
+  // Another device's session, as that device finds it: this one neither follows nor ends it.
+  const other = new BlindAPI({ baseUrl: service.base, token: TOKEN, store: new MemoryStore(), fetch });
+  await other.device.setUp({ models: ['scribe'] });
+  const theirs = (await other.sessions.current())!;
+  for (const call of [() => client.sessions.follow(theirs), () => client.sessions.end(theirs)]) {
+    await assert.rejects(call(), (failure: unknown) => failure instanceof RefusedError && failure.code === 'keys_not_ours');
+  }
+  assert.deepEqual(ended(), []);
+  // The other device ends its own, by its id.
+  await other.sessions.end(theirs);
+  assert.deepEqual(ended(), [`POST sessions/${theirs.id}/end/`]);
+  await client.close();
+  await other.close();
 });
 
 test('a session that cannot be ended does not keep a sign-out from going through, and closing a client that did nothing asks nothing', async () => {

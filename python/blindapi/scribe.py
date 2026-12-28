@@ -271,7 +271,7 @@ class ScribeTask:
 
     @property
     def session(self) -> Session:
-        """The session the task's pages go to: the account's open one, waited for if it
+        """The session the task's pages go to: this device's open one, waited for if it
         is not ready yet."""
         if self._session is None:
             self._session = self._scribe.session()
@@ -478,7 +478,7 @@ class Scribe(Model):
 
         ``whole_page`` gives the model the whole page instead of the form cut out of it.
         ``max_steps`` is the most pages the task sends (8 unless said). ``session`` is the
-        session to use; without it the account's open one is, and is waited for.
+        session to use; without it this device's open one is, and is waited for.
         """
         vault = vault or Vault({})
         native = _native.Task(

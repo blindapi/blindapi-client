@@ -4,9 +4,9 @@
 //! computer that is a folder ([`crate::native::Folder`]); in a browser it would be the
 //! site's own storage.
 //!
-//! What is kept under [`SECRET`] is the secret key, and under [`ROOT`] something as
-//! secret. A store keeps them where only its owner reads them, never sends them anywhere
-//! and never writes them to a log.
+//! What is kept under [`SECRET`] is the secret key. [`ROOT`], and [`REST`] and a renewal's note while keys
+//! are on their way, are as secret, and [`ACCOUNT`] is the sign-in. Take everything for secret: a store
+//! keeps it where only its owner reads it, never sends it anywhere and never writes it to a log.
 
 use std::collections::BTreeMap;
 
@@ -117,12 +117,15 @@ pub const UPLOAD: &str = "upload.json";
 /// For a release that takes a bundle's keys in two uploads: the `params.txt` whose keys
 /// are the first, kept beside the release's own.
 pub const FIRST_PARAMS: &str = "first-params.txt";
-/// A class's. The root the seeds of the rest of a bundle's keys grow from: a root of its own, never
-/// the bundle's ([`ROOT`]), from when the rest is registered until the service holds every
-/// part of it. As secret as the secret key, kept the same way, and used for that one rest
-/// of that one bundle.
+/// The sign-in a folder keeps ([`crate::Core::keep_sign_in`]): the service's address and the token, as
+/// secret as a password. One for whatever programs use the folder.
+pub const ACCOUNT: &str = "account.json";
+/// Where a version before 0.1.0a8 kept the root the seeds of the rest of a bundle's keys grow from. It is in
+/// [`REST`] now: one found here is taken over from there, and this is removed.
 pub const REST_ROOT: &str = "rest-root.bin";
-/// A class's. How far the rest's upload has got, and whether one was refused before.
+/// A class's. The rest of its bundle's keys: how far its upload has got, whether one was refused before, and
+/// until it is over its root, one of its own and never the bundle's ([`ROOT`]). As secret as the secret key
+/// for as long as it has that, and used for that one rest of that one bundle.
 pub const REST: &str = "rest.json";
 
 pub trait Store {

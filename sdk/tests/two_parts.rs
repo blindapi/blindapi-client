@@ -95,7 +95,7 @@ fn rest_cut_short(bench: &Bench, memory: &mut Memory) -> Vec<u8> {
         Err(Error::Unreachable(_))
     ));
     assert_eq!(bench.fake.rest_arrived(), Some(vec![1]));
-    let root = device.store().get(&support::kept(store::REST_ROOT)).unwrap().unwrap();
+    let root = support::rest_root(device.store()).unwrap();
     assert_eq!(root.len(), 32);
     root
 }
@@ -165,7 +165,7 @@ fn the_first_part_makes_a_device_ready_and_the_rest_follows() {
         bench.fake.since(mark),
         [
             "GET /api/blindapi/release/",
-            "GET /api/blindapi/bundles/current/"
+            "GET /api/blindapi/bundles/*/"
         ]
     );
 
@@ -205,7 +205,7 @@ fn the_first_part_makes_a_device_ready_and_the_rest_follows() {
     assert_eq!(told.last(), Some(&Progress::Whole));
     // The bundle itself was not sent again, and the rest's root is gone.
     assert_eq!(bench.fake.bundle().unwrap(), sent);
-    assert_eq!(device.store().get(&support::kept(store::REST_ROOT)).unwrap(), None);
+    assert_eq!(support::rest_root(device.store()), None);
     let held = device.keys_held().unwrap().unwrap();
     assert!(held.mine && held.whole);
     assert_eq!(
@@ -249,16 +249,14 @@ fn a_rest_cut_short_carries_on_and_is_the_keys_its_own_root_makes() {
     assert_eq!(calls[0], "GET /api/blindapi/bundles/*/");
     assert!(!calls.contains(&"POST /api/blindapi/bundles/*/rest/".to_string()));
     let parts = expected.len().div_ceil(1 << 20) as u32;
-    assert_eq!(
-        bench.fake.state.borrow().rest_parts_received,
-        (1..=parts).collect::<Vec<_>>(),
-        "no part was sent twice"
-    );
+    let mut received = bench.fake.state.borrow().rest_parts_received.clone();
+    received.sort();
+    assert_eq!(received, (1..=parts).collect::<Vec<_>>(), "no part was sent twice");
     assert!(matches!(told[0], Progress::Rest { sent, .. } if sent == 1 << 20));
     // What the service holds, part 1 from the first run and the others from the second, is
     // byte for byte the rest that the secret and the rest's root make in one go.
     assert_eq!(bench.fake.rest().unwrap(), (expected, true));
-    assert_eq!(device.store().get(&support::kept(store::REST_ROOT)).unwrap(), None);
+    assert_eq!(support::rest_root(device.store()), None);
 }
 
 #[test]
@@ -301,7 +299,7 @@ fn a_rest_the_server_could_not_use_is_sent_once_more_and_then_left() {
             Ok(RestOutcome::Refused)
         );
         assert_eq!(bench.fake.since(mark), ["GET /api/blindapi/bundles/*/"]);
-        assert_eq!(device.store().get(&support::kept(store::REST_ROOT)).unwrap(), None);
+        assert_eq!(support::rest_root(device.store()), None);
     }
     // The device goes on with the first part.
     let secret = device
@@ -342,7 +340,8 @@ fn a_bundle_that_is_no_longer_the_accounts_stops_the_rest() {
     assert!(!kept.contains("rest-root"), "{kept}");
     let note: Value = serde_json::from_slice(&device.store().get(&support::kept(store::REST)).unwrap().unwrap()).unwrap();
     assert_eq!((note["size"].as_u64(), device.rest_waiting()), (Some(0), Ok(false)));
-    assert!(!device.keys_held().unwrap().unwrap().mine);
+    // (Its own is gone: it holds none of this device's, and the other device's is none of its business.)
+    assert_eq!(device.keys_held().unwrap(), None);
     // And it stays stopped: the bundle is asked after, nothing is sent.
     let mark = bench.fake.log().len();
     assert_eq!(device.send_rest(|_| {}), Ok(RestOutcome::Gone));
@@ -356,7 +355,7 @@ fn a_bundle_that_is_no_longer_the_accounts_stops_the_rest() {
     bench.fake.state.borrow_mut().knobs.replace_at_rest_part = Some(2);
     assert_eq!(device.send_rest(|_| {}), Ok(RestOutcome::Gone));
     assert_eq!(bench.fake.state.borrow().rest_parts_received, [1]);
-    assert_eq!(device.store().get(&support::kept(store::REST_ROOT)).unwrap(), None);
+    assert_eq!(support::rest_root(device.store()), None);
     let calls = bench.fake.log();
     assert_eq!(
         calls.last().unwrap(),
@@ -387,7 +386,7 @@ fn a_rest_the_backend_gave_up_is_registered_again() {
             "POST /api/blindapi/bundles/*/rest/"
         ]
     );
-    let root = device.store().get(&support::kept(store::REST_ROOT)).unwrap().unwrap();
+    let root = support::rest_root(device.store()).unwrap();
     assert_ne!(root, old);
     assert_eq!(device.send_rest(|_| {}), Ok(RestOutcome::Arrived));
     drop(device);
@@ -421,10 +420,9 @@ fn a_first_part_cut_short_carries_on_for_the_first_file() {
         .unwrap();
     assert_eq!(bench.fake.bundle().unwrap(), expected);
     let parts = expected.len().div_ceil(1 << 20) as u32;
-    assert_eq!(
-        bench.fake.state.borrow().parts_received,
-        (1..=parts).collect::<Vec<_>>()
-    );
+    let mut received = bench.fake.state.borrow().parts_received.clone();
+    received.sort();
+    assert_eq!(received, (1..=parts).collect::<Vec<_>>());
 }
 
 /// The note of an upload in hand as a version of the library before the seeds were bound to
@@ -696,7 +694,7 @@ fn a_rest_that_ends_with_its_bundle_leaves_the_next_ones_alone() {
     let next = program(&bench.fake, &shared, None);
     assert_eq!(next.rest_waiting(), Ok(true));
     // It carries on where it was: from the same root, and with no part sent twice.
-    let root = shared.get(&support::kept(store::REST_ROOT)).unwrap().expect("the root of the next rest");
+    let root = support::rest_root(&shared).expect("the root of the next rest");
     let (mark, arrived) = (bench.fake.log().len(), bench.fake.rest_arrived());
     assert_eq!(arrived, Some(vec![1]));
     assert_eq!(program(&bench.fake, &shared, None).send_rest(|_| {}), Ok(RestOutcome::Arrived));
@@ -799,5 +797,37 @@ fn a_cut_that_does_not_add_up_is_refused() {
         let refused = signed_in(&bench.fake, &mut memory).set_up(|_| {});
         assert!(matches!(&refused, Err(Error::Backend(why)) if why.contains("bytes of the keys")), "{refused:?}");
         assert!(!bench.fake.log().iter().any(|call| call.contains("blobs/PUT")));
+    }
+}
+
+/// Answers about another bundle than the one whose rest is sent, to registering the rest and to completing
+/// it: nothing of them is used, and the rest is not taken as arrived.
+#[test]
+fn a_rest_takes_no_answer_about_another_bundle() {
+    struct Renamed<'a> {
+        fake: &'a Fake,
+        at: &'static str,
+    }
+    impl blindapi::transport::Transport for &Renamed<'_> {
+        fn send(&self, request: blindapi::transport::Request) -> Result<blindapi::transport::Response, String> {
+            let hit = matches!(request.method, blindapi::transport::Method::Post) && request.url.ends_with(self.at);
+            let mut answer = blindapi::transport::Transport::send(&self.fake, request)?;
+            if hit && (200..300).contains(&answer.status) {
+                let mut body: Value = serde_json::from_slice(&answer.body).unwrap();
+                body["id"] = "another-device-s-bundle".into();
+                answer.body = body.to_string().into_bytes();
+            }
+            Ok(answer)
+        }
+    }
+    for at in ["/rest/", "/rest/complete/"] {
+        let (bench, _) = bench();
+        let mut memory = Memory::new();
+        signed_in(&bench.fake, &mut memory).set_up(|_| {}).unwrap();
+        let renamed = Renamed { fake: &bench.fake, at };
+        let mut device = Device::new(fake::BASE, &renamed, &mut memory).unwrap();
+        device.sign(blindapi::Token::new(fake::TOKEN));
+        let refused = device.send_rest(|_| {});
+        assert!(matches!(&refused, Err(Error::Backend(why)) if why.contains("answered about")), "{at}: {refused:?}");
     }
 }

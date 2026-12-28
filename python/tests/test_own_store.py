@@ -1,5 +1,5 @@
-"""A store of the program's own in the folder's place: what it has to offer, and that everything in
-it is sealed. (That two clients on one store are one device needs the service, and is tested where it runs.)"""
+"""A store of the program's own in the folder's place: what it has to offer, that everything in
+it is sealed, and that two clients on one store are one device."""
 
 from __future__ import annotations
 
@@ -78,7 +78,7 @@ def test_a_store_method_has_to_be_callable_and_its_lookup_says_nothing(monkeypat
     class Odd(Kept):
         compare_and_set = "not callable"
 
-    with pytest.raises(TypeError, match="compare_and_set") as refused:
+    with pytest.raises(TypeError, match="compare_and_set"):
         BlindAPI("http://127.0.0.1:9", token=TOKEN, transport=Canned(), store=Odd())
 
     class Raising(Kept):

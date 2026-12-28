@@ -91,7 +91,7 @@ class Model:
         *,
         wait: bool = True,
     ) -> Session:
-        """A session with this model: a new one, or the account's open one.
+        """A session with this model: a new one, or this device's open one.
 
         With ``wait`` (the default) this returns when requests can be sent, which can
         take a while the first time; ``on_update`` hears of every
@@ -100,9 +100,10 @@ class Model:
         one for a person: the first line of a session that waits for a machine to start
         says what that wait is. A session
         that fails on the way raises ``ServerError``; asking again is allowed (after a while, where it is a
-        ``CapacityError``: the service had no machine for it). An account
-        has one session at a time: while one with another model is open this raises
-        ``RefusedError`` with the code ``session_open``, and that one is to be ended first.
+        ``CapacityError``: the service had no machine for it). A device has one session at a
+        time for each kind of model: while one with another model of the same kind is open this
+        raises ``RefusedError`` with the code ``session_open``, and that one is to be ended first.
+        An account has as many as the service allows (``too_many_sessions`` past that).
 
         Nothing has to be set up first: on a device that was never set up for this model
         this runs the set-up itself (the client's ``on_set_up`` hears its progress), which

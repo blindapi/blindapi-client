@@ -12,7 +12,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use blindapi::signin::{LONGEST, POLL_AT_LEAST, POLL_AT_MOST};
-use blindapi::store::Memory;
+use blindapi::store::{self, Memory};
 use blindapi::{Device, Error};
 use support::bench::Bench;
 use support::fake::{self, Fake, SignInKnobs, DEVICE_SECRET, DEVICE_TOKEN, USER_CODE};
@@ -129,4 +129,73 @@ fn a_server_cannot_send_the_person_elsewhere_hurry_the_device_or_keep_it_asking(
     let (ended, _, _) = sign_in(SignInKnobs { no_token: true, ..Default::default() });
     assert!(matches!(ended, Err(Error::Backend(_))), "{ended:?}");
     let _: &Fake = &Bench::new().fake;
+}
+
+/// The service in memory, but for ending a sign-in, which this answers: with what each token was ended, and
+/// what the store kept at that moment.
+struct Ends<'a> {
+    fake: &'a Fake,
+    store: support::shared::Shared,
+    answer: Result<u16, &'static str>,
+    ended: RefCell<Vec<(String, String)>>,
+}
+
+impl blindapi::transport::Transport for &Ends<'_> {
+    fn send(&self, request: blindapi::transport::Request) -> Result<blindapi::transport::Response, String> {
+        if !request.url.ends_with("/device/sign-out/") {
+            return blindapi::transport::Transport::send(&self.fake, request);
+        }
+        let signed = request.headers.iter().find(|(name, _)| name == "Authorization").unwrap().1.clone();
+        let kept = blindapi::Store::get(&self.store, store::ACCOUNT).unwrap().unwrap();
+        self.ended.borrow_mut().push((signed, String::from_utf8(kept).unwrap()));
+        let status = self.answer.map_err(str::to_string)?;
+        Ok(blindapi::transport::Response { status, headers: Vec::new(), body: br#"{"code": "", "detail": "Something."}"#.to_vec() })
+    }
+}
+
+/// A device that signs in again on the same folder ends the sign-in the folder had, once the new one is kept
+/// there: the service holds its keys to that one for as long as it is good. The new one counts whatever
+/// comes of it, and where the earlier one could not be ended the person is told what to do. Nothing else is
+/// ever ended: no sign-in for another service, no API key, and not the new one.
+#[test]
+fn signing_in_again_ends_the_folders_earlier_sign_in_and_no_other() {
+    let earlier = "blindapi_an-earlier-made-up-token-of-this-folder-0123456";
+    let base = fake::BASE;
+    let account = |backend: &str, token: &str| serde_json::json!({"backend": backend, "token": token}).to_string();
+    let cases = [
+        ("ended", Some(account(base, earlier)), Ok(204), true, false),
+        ("over already", Some(account(&format!("{base}/"), earlier)), Ok(401), true, false),
+        ("the service fails", Some(account(base, earlier)), Ok(500), true, true),
+        ("no service there", Some(account(base, earlier)), Err("the connection was lost"), true, true),
+        ("another service's", Some(account("https://another.example", earlier)), Ok(204), false, false),
+        ("an API key", Some(account(base, fake::API_KEY)), Ok(204), false, false),
+        ("the same one", Some(account(base, DEVICE_TOKEN)), Ok(204), false, false),
+        ("unreadable", Some("{".into()), Ok(204), false, false),
+        ("none", None, Ok(204), false, false),
+    ];
+    for (how, kept, answer, asked, said) in cases {
+        let bench = Bench::new();
+        let store = support::shared::Shared::default();
+        if let Some(kept) = kept {
+            blindapi::Store::put(&mut store.clone(), store::ACCOUNT, kept.as_bytes()).unwrap();
+        }
+        let ends = Ends { fake: &bench.fake, store: store.clone(), answer, ended: RefCell::default() };
+        let mut device = Device::new(base, &ends, store.clone()).unwrap();
+        let offer = device.begin_sign_in("a test's device").unwrap();
+        finished(device.core().finish_sign_in(&offer, async |_| {}, |_| {})).unwrap();
+        assert!(ends.ended.borrow().is_empty(), "{how}: not before the new one is kept");
+        let note = device.keep_sign_in().unwrap();
+        let new = account(base, DEVICE_TOKEN);
+        let ended = match asked {
+            true => vec![(format!("Bearer {earlier}"), new.clone())],
+            false => Vec::new(),
+        };
+        assert_eq!(*ends.ended.borrow(), ended, "{how}: ended, with the new one kept by then");
+        assert_eq!(blindapi::Store::get(&store, store::ACCOUNT).unwrap(), Some(new.into_bytes()), "{how}");
+        assert_eq!(device.token().unwrap().reveal(), DEVICE_TOKEN, "{how}: the new one signs");
+        assert_eq!(note.is_some(), said, "{how}: {note:?}");
+        if let Some(note) = note {
+            assert!(note.contains("under Devices") && !note.contains(earlier), "{how}: {note}");
+        }
+    }
 }

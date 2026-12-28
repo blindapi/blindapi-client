@@ -785,9 +785,10 @@ fn a_store_that_fails_neither_shortens_a_shape_nor_hides_its_debt() {
     assert!(matches!(device.pay(&session, Shape::default()), Err(Error::Store(_))));
 }
 
-/// After a key change, the session that stands for the caller's is held to the same as it was: in a shape,
-/// one whose answer names no keys is refused without asking the service which the account holds, and padding
-/// goes by the keys of the one that stands for it now. (The caller's session passed in the replacement's place.)
+/// After a key change, the session that stands for the caller's is held to the same as it was: one whose
+/// answer names no keys is refused, in a shape as elsewhere and without asking the service which keys the
+/// account holds, and padding goes by the keys of the one that stands for it now. (The caller's session
+/// passed in the replacement's place.)
 #[test]
 fn in_a_shape_the_session_after_a_key_change_is_held_to_its_own_keys() {
     for names in [false, true] {
@@ -813,7 +814,7 @@ fn in_a_shape_the_session_after_a_key_change_is_held_to_its_own_keys() {
             // names otherwise.
             assert!(done(device.core().pad(&session, &mut pace)).is_ok());
         } else {
-            assert!(matches!(&step, Err(Error::Unusable(why)) if why.contains("which keys a session is with")), "{step:?}");
+            assert!(matches!(&step, Err(Error::Refused(refusal)) if refusal.is(blindapi::gone::NOT_OURS)), "{step:?}");
         }
     }
 }

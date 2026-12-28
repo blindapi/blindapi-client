@@ -41,7 +41,7 @@ function load(): Promise<Wasm> {
  * What the store keeps as it is, by the names the library keeps things under: a model's
  * files, which the service hands to anybody (`params.txt`, `first-params.txt`,
  * `client-model.bin`), the notes of a release and of a key upload (`release.json`,
- * `upload.json`, `rest.json`), each under a model's or a kind of work's name too, and the
+ * `upload.json`; not `rest.json`, which holds a root while the rest is on its way), each under a model's or a kind of work's name too, and the
  * count of what was sent under a key (`count-...json`).
  *
  * Everything else is sealed. The rule is that way round on purpose: the secret key, the
@@ -50,7 +50,7 @@ function load(): Promise<Wasm> {
  * remember to add a name here. A new thing that is public and large is added to this list.
  */
 const open = (name: string) =>
-  /(^|-)(params\.txt|first-params\.txt|client-model\.bin|release\.json|upload\.json|rest\.json)$/.test(name) || /^count-[a-z0-9-]+\.json$/.test(name);
+  /(^|-)(params\.txt|first-params\.txt|client-model\.bin|release\.json|upload\.json)$/.test(name) || /^count-[a-z0-9-]+\.json$/.test(name);
 const secret = (name: string) => !open(name);
 
 /** What the browser's storage is called to a person. */

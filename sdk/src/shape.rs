@@ -57,6 +57,7 @@ use blindapi_page::Answer;
 use serde::{Deserialize, Serialize};
 
 use crate::api::Session;
+use crate::class::Class;
 use crate::device::{id_of, Core};
 use crate::error::Error;
 use crate::model_files::ModelFile;
@@ -339,7 +340,11 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     }
 
     async fn owed(&self) -> Result<Owed, Error> {
-        let kept = self.store.get(&self.owed_name().await?).await.map_err(Error::Store)?;
+        self.owed_as(&self.owed_name().await?).await
+    }
+
+    async fn owed_as(&self, name: &str) -> Result<Owed, Error> {
+        let kept = self.store.get(name).await.map_err(Error::Store)?;
         Ok(kept.and_then(|kept| serde_json::from_slice(&kept).ok()).unwrap_or_default())
     }
 
@@ -368,11 +373,16 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         Ok(had)
     }
 
-    /// Refuses what would show where a task in a shape ended while its padding is owed.
-    pub(crate) async fn nothing_owed(&self) -> Result<(), Error> {
+    /// Refuses what would show where a task in a shape ended while its padding is owed, under the key of
+    /// `class`, or of this device's own model.
+    pub(crate) async fn nothing_owed(&self, class: Option<Class>) -> Result<(), Error> {
         // (A device that is not set up owes nothing, and says so itself. What can't be read is the error,
         // and never taken for nothing owed.)
-        match self.owed().await {
+        let owed = match class {
+            Some(class) => self.owed_as(&store::of_class(class, OWED)).await,
+            None => self.owed().await,
+        };
+        match owed {
             Ok(owed) if owed.left > 0 => Err(Error::Unusable("this device still owes padding pages for its last task in a shape: send them first (`pad`)".into())),
             Ok(_) | Err(Error::NotSetUp(_)) => Ok(()),
             Err(other) => Err(other),

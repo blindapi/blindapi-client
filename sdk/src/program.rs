@@ -19,10 +19,9 @@ use crate::{
     AtTheirWord, Device, Error, Known, Label, Mend, RestOutcome, Session, SnapshotAlone, Step,
     Stop, Store, Task, Token, Work,
 };
+use crate::store::ACCOUNT;
 use serde_json::{json, Value};
 
-/// The account this folder is signed in to: the service's address and the token.
-const ACCOUNT: &str = "account.json";
 /// The session `step` left open, so that `end` can end it.
 const SESSION: &str = "session.json";
 /// The process this program left sending the rest of the keys, while it runs.
@@ -357,7 +356,7 @@ fn session(device: &mut Device<Http, Folder>) -> Result<Session, Failure> {
     };
     device
         .store_mut()
-        .put(SESSION, json!({"id": session.id}).to_string().as_bytes())?;
+        .put(SESSION, json!({"id": session.id, "bundle": session.bundle}).to_string().as_bytes())?;
     Ok(session)
 }
 
@@ -451,11 +450,8 @@ fn text_given(args: &Args, index: usize) -> Result<String, Failure> {
 
 /// Keep the account's token, in the folder only its owner reads.
 fn keep_account(device: &mut Device<Http, Folder>) -> Result<(), Failure> {
-    let token = device.token().cloned().ok_or("the sign-in ended with no token; this device is not signed in")?;
-    let account = json!({"backend": device.api().base(), "token": token.reveal()});
-    device
-        .store_mut()
-        .put(ACCOUNT, account.to_string().as_bytes())?;
+    // (What became of the sign-in before it, where that matters, is in the log's lines.)
+    device.keep_sign_in()?;
     detail!(
         "signed in; the token is kept in {}",
         device.store().path().join(ACCOUNT).display()
@@ -884,7 +880,15 @@ fn carried_out(given: Vec<String>, again: Vec<String>, terminal: Option<Terminal
                 eprintln!("no session was left open from here");
                 return Ok(());
             };
-            device.api().end_session(id).send(device.transport())?;
+            match kept.as_ref().and_then(|kept| kept["bundle"].as_str()) {
+                // (As a session: what stands for it after a key change is the library's to say.)
+                Some(bundle) => {
+                    let session = json!({"id": id, "bundle": bundle, "state": "ready", "revision": 0, "created_at": ""});
+                    device.end(&serde_json::from_value(session).expect("a session"))?;
+                }
+                // (A note of an earlier version, of a session of this folder's.)
+                None => device.api().end_session(id).send(device.transport())?,
+            }
             device.store_mut().remove(SESSION)?;
             eprintln!("the session has ended");
             Ok(())

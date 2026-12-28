@@ -114,8 +114,10 @@ test('a key sends its budget of pages and not one more, whatever a service offer
   // its own to keep; a test writes it to get there without ten thousand pages).
   const name = await counting(store);
   await store.put(name, Buffer.from(JSON.stringify({ pages: 9999, failed: 2, retired: null, keys_before: 0 })));
-  // The keys taken away and sent again, and a set-up after it: the same key, the same count.
-  service.replaceBundle();
+  // An upload cut short whose bundle the service lost, so that this device sends its keys again:
+  // the same key, and the count it had.
+  const noted = JSON.parse(Buffer.from((await store.get('actions-upload.json'))!).toString()) as Record<string, unknown>;
+  await store.put('actions-upload.json', Buffer.from(JSON.stringify({ ...noted, done: false, bundle: 'a-bundle-the-service-lost' })));
   await client().device.setUp({ models: ['scribe'] });
   assert.deepEqual(await count(), { pages: 9999, failed: 2, retired: null, keys_before: 0 });
   const device = client();

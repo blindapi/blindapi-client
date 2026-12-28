@@ -158,6 +158,13 @@ pub fn earlier_count_name(params: &str) -> String {
     blindapi::store::tally_name(blindapi::Class::Actions, chain.secret_id())
 }
 
+/// The root of the rest of the keys that a device's note of it has, while that is on its way.
+pub fn rest_root(store: &impl blindapi::Store) -> Option<Vec<u8>> {
+    let noted = store.get(&kept(blindapi::store::REST)).unwrap()?;
+    let noted: serde_json::Value = serde_json::from_slice(&noted).ok()?;
+    Some(noted["root"].as_array()?.iter().map(|byte| byte.as_u64().unwrap() as u8).collect())
+}
+
 /// The name a device keeps one of the things of Scribe's class under: the note and the root
 /// of its bundle's upload, and of the rest's.
 pub fn kept(name: &str) -> String {

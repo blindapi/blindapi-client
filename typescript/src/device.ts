@@ -23,7 +23,9 @@ type Stage =
   | { stage: 'fetching'; name: string; total: number }
   /** A new secret key was made and kept. It never leaves this device. */
   | { stage: 'secret_made' }
-  /** The account already has keys, under this id, and the ones about to be sent take their place. */
+  /** Only on a service from before several devices: the account already has keys, under this id,
+   * and the ones about to be sent take their place. A current service keeps each device's keys
+   * beside the others' and replaces nothing. */
   | { stage: 'replaces'; name: string }
   /** Keys made so far, of how many. */
   | { stage: 'making_keys'; done: number; total: number }
@@ -70,11 +72,13 @@ interface Turn {
 /** The rest's upload as `device.rest` settles: a `RestResult`, or `failed` with what stopped it. */
 export type RestSettled = RestResult | { outcome: 'failed'; error: unknown };
 
-/** What the service holds of the account's keys. */
+/** What the service holds of this device's keys. */
 export interface KeysHeld {
   bundle: string;
-  /** Whether they are this device's. If not, another device's keys took their place and
-   * this one needs `device.setUp()` again. */
+  /** Whether they are this device's own. If not, they are the account's one set of keys, from
+   * another device or an older version, and this one needs `device.setUp()` again; where the
+   * account holds only other devices' keys there is nothing to show (`keys()` gives
+   * `undefined`). */
   mine: boolean;
   /** Whether they are every key the model asks for, or the first part only. Requests work
    * either way. */
@@ -507,7 +511,7 @@ export class Device {
     return settled;
   }
 
-  /** What the service holds of the account's keys for `model` (`'tacet'`), or `undefined`
+  /** What the service holds of this device's keys for `model` (`'tacet'`), or `undefined`
    * when it holds none. Models that do different kinds of work have keys of their own;
    * without `model` this is the first model set up in this program. */
   async keys(model?: string): Promise<KeysHeld | undefined> {

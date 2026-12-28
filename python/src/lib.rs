@@ -273,7 +273,7 @@ fn idle_minutes(ends_at: Option<&str>) -> Option<u64> {
 }
 
 /// Where a folder keeps a device's sign-in: the `blindapi` program's own file.
-const ACCOUNT: &str = "account.json";
+const ACCOUNT: &str = blindapi::store::ACCOUNT;
 
 /// What to show a person so that they can sign this device in from a browser: the page to
 /// open, on the service itself, and the code to check there. The secret the sign-in's
@@ -586,14 +586,11 @@ impl Device {
 
     /// Keep this device's sign-in in its folder, in the file the `blindapi` program keeps
     /// its own in (`account.json`: the service's address and the token), so that the
-    /// program and the next run of a script find the device signed in. The folder and the
-    /// file are their owner's alone.
-    fn keep_account(&self, py: Python<'_>) -> PyResult<()> {
-        self.run(py, |device| {
-            let token = device.token().map(|token| token.reveal().to_string()).ok_or(Error::NotSignedIn)?;
-            let account = json!({"backend": device.api().base(), "token": token});
-            device.store_mut().put(ACCOUNT, account.to_string().as_bytes()).map_err(Error::Store)
-        })
+    /// program and the next run of a script find the device signed in; the sign-in that was
+    /// there before is ended (`Core::keep_sign_in`), and what to do where it could not be is
+    /// returned. The folder and the file are their owner's alone.
+    fn keep_account(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        self.run(py, |device| device.keep_sign_in())
     }
 
     /// Forget the sign-in kept in the folder. The secret key and the models' files stay.
@@ -729,6 +726,18 @@ impl Device {
     /// put in its place on this device.
     fn session_now(&self, py: Python<'_>, session: &Session) -> PyResult<String> {
         self.run(py, |device| Ok(device.session_now(&session.inner).to_string()))
+    }
+
+    /// In the build for tests alone: take `bundle` for this device's own ready bundle in the
+    /// session's lookup, and nowhere else, so that a test's canned session naming it is found
+    /// without an upload (`Core::hold_bundle_for_tests`).
+    #[cfg(feature = "test-only")]
+    #[pyo3(name = "_hold_bundle_for_tests")]
+    fn hold_bundle_for_tests(&self, py: Python<'_>, bundle: &str) -> PyResult<()> {
+        self.run(py, |device| {
+            device.hold_bundle_for_tests(bundle);
+            Ok(())
+        })
     }
 
     /// Put the second upload off, for every program on this folder, until `send_rest` is
@@ -870,13 +879,13 @@ impl Device {
         Ok(Session { inner })
     }
 
-    /// The account's open session, if it has one. Asks for nothing.
+    /// This device's open session, if it has one. Asks for nothing.
     fn current_session(&self, py: Python<'_>) -> PyResult<Option<Session>> {
         let found = self.run(py, |device| device.current_session())?;
         Ok(found.map(|inner| Session { inner }))
     }
 
-    /// A new session, or the account's open one, as it is now.
+    /// A new session, or this device's open one, as it is now.
     fn open_session(&self, py: Python<'_>) -> PyResult<Session> {
         let inner = self.run(py, |device| device.open_session())?;
         Ok(Session { inner })

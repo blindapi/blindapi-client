@@ -1,17 +1,19 @@
 //! A device's keys on their way to the backend: the bundle in parts, an upload cut short
 //! carried on, and for a release that takes its keys in two uploads the rest of them. The other half of [`Core`]'s first run.
 
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::sync_channel;
 
 use blindapi_crypto::keys::Entry;
 use blindapi_crypto::{Chain, KeyMaker, Secret, Seeds};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::api::{Api, NoKeys, Release};
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,7 +26,7 @@ use crate::parts::{hex, Making, Part, PartMaker, PartOrder, Parts};
 use crate::rotation::another_program;
 use crate::store::{self, AsyncStore};
 use crate::transport::AsyncTransport;
-use crate::wire::Arrived;
+use crate::wire::{Arrived, Bundle};
 
 /// How sending the rest of a bundle's keys came out ([`Core::send_rest`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -98,6 +100,156 @@ pub(crate) struct Upload {
     /// with the bundle of the key in use ([`crate::gone`]). Not in notes of earlier versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) key: Option<String>,
+    /// This device's bundle before this one, which the service may still hold: keys sent `alongside`
+    /// other devices' take the place of none, the device's own earlier ones included (the protocol,
+    /// section 7, "Several devices"). Removed once this one is whole, and then no longer noted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) left: Option<String>,
+    /// The parts of it this device made and sent, or began to send, by number: each one's SHA-256, as this
+    /// device made it, noted before the part goes ([`Share`]). What ties a bundle the service holds to
+    /// this upload ([`Upload::own_digest`]); which of them the service has, the service says
+    /// ([`Upload::own_receipts`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) taken: BTreeMap<u32, String>,
+    /// The root the bundle is made from, by [`root_id`]: of two set-ups that began at once, one's note can
+    /// end up beside the other's root. Not in notes of earlier versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) root: Option<String>,
+    /// The bundles of this class that were this device's before this one, the last few: a session on one of
+    /// them is still this device's own, to hear that it is over and to end ([`crate::bound`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) before: Vec<String>,
+    /// Whose turn it is to do what one program does for all ([`Share`]): who counts it on, does it.
+    #[serde(default)]
+    pub(crate) turn: u32,
+}
+
+/// How many of a device's earlier bundles of a class its note remembers.
+const BEFORE: usize = 8;
+
+impl Upload {
+    /// Whether `root` is the one this bundle's note names (or a note of an earlier version, which names none).
+    fn is_of(&self, root: &[u8; 32]) -> bool {
+        self.root.as_ref().is_none_or(|noted| *noted == root_id(root))
+    }
+
+    /// The bundles that were this device's once this upload's is no longer: [`Upload::before`] of the note
+    /// that takes this one's place.
+    pub(crate) fn bundles_until_now(&self) -> Vec<String> {
+        let mut before = self.before.clone();
+        before.extend(self.left.iter().chain(Some(&self.bundle).filter(|bundle| self.done && !bundle.is_empty())).cloned());
+        let mut once: Vec<String> = Vec::new();
+        before.into_iter().for_each(|bundle| if !once.contains(&bundle) { once.push(bundle) });
+        once.split_off(once.len().saturating_sub(BEFORE))
+    }
+
+    /// The digest of the bundle made of this device's own parts, where the service took every one of
+    /// them from it. A bundle the
+    /// service holds is this upload's only where it names this digest: never by the id an answer gave,
+    /// or by a digest an answer gave alone.
+    pub(crate) fn own_digest(&self) -> Option<String> {
+        own_digest(&self.taken, self.parts)
+    }
+
+    /// Of the parts the service says have arrived, the ones it took from this device: with the SHA-256
+    /// this device made. Any other is made and sent again.
+    pub(crate) fn own_receipts(&self, arrived: &[Arrived]) -> Vec<u32> {
+        own_receipts(&self.taken, arrived, self.parts)
+    }
+
+    /// Of the parts the service says have arrived, the ones this device has no note of sending with that
+    /// hash, with the hash the service gives: for [`Job::claimed`].
+    pub(crate) fn claimed(&self, arrived: &[Arrived]) -> BTreeMap<u32, String> {
+        claimed(&self.taken, arrived, self.parts)
+    }
+
+    /// Whether `held`, the service's answer about this upload's bundle, is that bundle whole and of this
+    /// device's parts.
+    pub(crate) fn is_whole_in(&self, held: &Bundle) -> bool {
+        held.id == self.bundle && held.state == "ready" && held.digest.is_some() && held.digest == self.own_digest()
+    }
+
+    /// The same upload with the parts the service took in `job` noted too.
+    pub(crate) fn with_taken(&self, job: &Job<'_>) -> Upload {
+        let mut taken = self.taken.clone();
+        taken.extend(job.taken.lock().expect("a lock nobody panics in").clone());
+        Upload { taken, ..self.clone() }
+    }
+}
+
+/// [`Upload::own_digest`] of `parts` parts with these hashes; for the rest of a bundle's keys too.
+fn own_digest(taken: &BTreeMap<u32, String>, parts: u32) -> Option<String> {
+    let hashes: Option<Vec<&String>> = (1..=parts).map(|number| taken.get(&number)).collect();
+    hashes.filter(|hashes| !hashes.is_empty()).map(crate::parts::digest)
+}
+
+/// [`Upload::own_receipts`], for the rest too.
+fn own_receipts(taken: &BTreeMap<u32, String>, arrived: &[Arrived], parts: u32) -> Vec<u32> {
+    let own: Vec<Arrived> = arrived.iter().filter(|part| taken.get(&part.number) == Some(&part.sha256)).cloned().collect();
+    receipts(&own, parts)
+}
+
+/// [`Upload::claimed`], for the rest too.
+fn claimed(taken: &BTreeMap<u32, String>, arrived: &[Arrived], parts: u32) -> BTreeMap<u32, String> {
+    let said = arrived.iter().filter(|part| (1..=parts).contains(&part.number));
+    said.filter(|part| taken.get(&part.number) != Some(&part.sha256)).map(|part| (part.number, part.sha256.clone())).collect()
+}
+
+/// Part `number` noted in `taken` as on its way from this device, with the hash this device made for it.
+/// Whether it is the caller's to send: not where it is noted already, with that hash, unless the caller
+/// takes it `anyway` ([`Share`]).
+pub(crate) fn takes(taken: &mut BTreeMap<u32, String>, number: u32, sha256: &str, anyway: bool) -> bool {
+    if !anyway && taken.get(&number).is_some_and(|noted| noted == sha256) {
+        return false;
+    }
+    taken.insert(number, sha256.to_string());
+    true
+}
+
+/// What a note names a root by, which says nothing of the root: a hash of it. So that a root kept beside a
+/// note is used with the bundle it was drawn for and no other.
+fn root_id(root: &[u8; 32]) -> String {
+    hex(&Sha256::new().chain_update(b"blindapi root of a bundle's keys\n").chain_update(root).finalize())
+}
+
+/// `upload` with the SHA-256 of each of its parts that it lacks, made again from `secret` and `root` on
+/// `chain`, and nothing sent ([`Upload::own_digest`]). It takes as long as making the keys.
+pub(crate) async fn hashes_made_again(upload: &Upload, chain: &Chain, secret: &Secret, root: &[u8; 32]) -> Result<Upload, Error> {
+    let job = Job::to_make(&upload.bundle, (upload.size, upload.part_size, upload.parts), chain, None);
+    Ok(Upload { taken: hashes_again(&job, &upload.taken, secret, root).await?, ..upload.clone() })
+}
+
+/// The hashes `taken`, and those of the parts of `job` that it lacks, made again; for the rest too.
+async fn hashes_again(job: &Job<'_>, taken: &BTreeMap<u32, String>, secret: &Secret, root: &[u8; 32]) -> Result<BTreeMap<u32, String>, Error> {
+    let wanted: Vec<u32> = (1..=job.parts).filter(|number| !taken.contains_key(number)).collect();
+    let (mut again, mut failed) = (taken.clone(), None);
+    make_parts(job, secret, *root, &wanted, &mut async |made: Made| match made {
+        Ok((part, _)) => {
+            again.insert(part.number, part.sha256);
+            true
+        }
+        Err(why) => {
+            failed = Some(why);
+            false
+        }
+    })
+    .await;
+    match failed {
+        Some(why) => Err(Error::Unusable(why)),
+        None => Ok(again),
+    }
+}
+
+/// The error where the service, asked about the bundle `asked`, answers about `answered`: nothing of the
+/// answer is used.
+pub(crate) fn answered_about_another(asked: &str, answered: &str) -> Error {
+    Error::Backend(format!("asked about the bundle {asked}, the service answered about {answered}"))
+}
+
+/// The error where the service says a bundle this device sends is whole, but not with this device's
+/// parts: it is not taken for this device's, and nothing of it is used.
+pub(crate) fn not_these_parts(bundle: &str) -> Error {
+    Error::Backend(format!("the service says the bundle {bundle} is complete, but not with the parts this device made; it is not taken for this device's"))
 }
 
 /// What a set-up found or did about its bundle ([`Core::bundle`]).
@@ -109,8 +261,10 @@ pub(crate) enum Bundled {
     Gone(NoKeys),
 }
 
-/// The upload of the rest of a bundle's keys, kept with its own root
-/// ([`store::REST_ROOT`]) as a bundle's upload is.
+/// The upload of the rest of a bundle's keys, with the root its keys grow from. In the note, and not beside
+/// it, as a renewal's is ([`crate::rotation`]): so a rest and its root are never two programs'. The note is
+/// as secret as the key while it holds one. It changes in one step of the store, and only where it is still
+/// the one that was read, or still of the same root.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct RestNote {
     /// The bundle the rest completes.
@@ -136,14 +290,99 @@ struct RestNote {
     begun: u32,
     #[serde(default)]
     bytes: u64,
+    /// The root, until the rest is over. (A version before this kept it in [`store::REST_ROOT`].)
+    #[serde(default)]
+    root: RestRoot,
+    /// The service answered the registration of the rest this root makes. Before that, what it holds may be
+    /// an earlier one.
+    #[serde(default)]
+    registered: bool,
+    /// The parts this device made and sent, or began to send, each with its SHA-256 ([`Upload::taken`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    taken: BTreeMap<u32, String>,
+    /// [`Upload::turn`], for the rest.
+    #[serde(default)]
+    turn: u32,
+}
+
+/// A root in a note: wiped when it is let go of, and shown nowhere.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct RestRoot(Option<[u8; 32]>);
+
+impl Drop for RestRoot {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl std::fmt::Debug for RestRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "a root" } else { "none" })
+    }
+}
+
+impl RestNote {
+    fn root_id(&self) -> Option<String> {
+        self.root.0.as_ref().map(root_id)
+    }
+
+    /// One of its parts is about to go, for the first time or `again`: noted as this program's, and counted,
+    /// in this one step. A device sends so much of a bundle's rests by itself and no more, but as much as
+    /// somebody `asked` for.
+    fn part_goes(&mut self, number: u32, sha256: &str, bytes: u64, (anyway, again, asked): (bool, bool, bool)) -> Goes {
+        if !takes(&mut self.taken, number, sha256, anyway || again) {
+            return Goes::FromAnother;
+        }
+        if !asked && self.bytes.saturating_add(bytes) > self.size.saturating_mul(RESTS_SENT) {
+            return Goes::NoMore;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        Goes::FromHere
+    }
 }
 
 /// How often a device begins the rest of one bundle by itself, and how much of it it sends in all, as
 /// a multiple of its size: what a service loses or never says has arrived is not sent without end
-/// ([`crate::gone`] has the like for the bundles). This holds when programs don't overlap: of two
-/// that send the rest at the same moment, one can write its count over the other's.
+/// ([`crate::gone`] has the like for the bundles).
 const RESTS: u32 = 3;
 const RESTS_SENT: u64 = 3;
+
+/// How often sending a rest looks again at what the note and the service say.
+const REST_ROUNDS: usize = 32;
+
+/// The words of [`no_more`].
+const NO_MORE: &str = "as much of these keys was sent as a device sends by itself, and they have not arrived";
+
+fn no_more() -> Error {
+    Error::NotSetUp(NO_MORE.into())
+}
+
+/// The error where the service has no rest of a bundle whose rest is being sent.
+fn no_rest(bundle: &str) -> Error {
+    Error::Backend(format!("the service has no rest of the bundle {bundle}, which was being sent"))
+}
+
+/// How often a program looks whether another does what it was about to do (register keys, send a part), with
+/// nothing of it happening meanwhile, before it takes the turn; and the seconds before each look, where there
+/// is a clock to wait by. (In a browser the asking itself is the wait.)
+pub(crate) const LOOKS: usize = 4;
+#[cfg(not(any(target_arch = "wasm32", feature = "test-only")))]
+const LOOK_SECONDS: [u64; LOOKS] = [1, 2, 3, 4];
+
+pub(crate) fn wait_for_look(_look: usize) {
+    #[cfg(not(any(target_arch = "wasm32", feature = "test-only")))]
+    std::thread::sleep(std::time::Duration::from_secs(LOOK_SECONDS[_look.min(LOOKS - 1)]));
+}
+
+/// Whether a part goes now, and from where ([`Core::part_goes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Goes {
+    FromHere,
+    /// Another program of this device noted it since this one began, and sends it.
+    FromAnother,
+    /// As much went as a device sends by itself.
+    NoMore,
+}
 
 /// What is being sent: a bundle's parts, or the parts of its rest.
 pub(crate) struct Job<'a> {
@@ -155,14 +394,66 @@ pub(crate) struct Job<'a> {
     pub(crate) chain: &'a Chain,
     /// For a rest: the file whose keys the bundle already brought.
     pub(crate) first: Option<&'a Chain>,
-    /// How many bytes may go a second time, for links that work no longer.
-    pub(crate) spare: AtomicU64,
+    /// The parts the service took in this job, by number: their SHA-256s ([`Upload::taken`]).
+    pub(crate) taken: std::sync::Mutex<BTreeMap<u32, String>>,
+    /// Parts the service says it has that this device has no note of sending (another program of this
+    /// device sent them, or this one was stopped before it noted them), by number, with the SHA-256 the
+    /// service gives: each is made again here, and counts as arrived, unsent, only where this device makes
+    /// that very hash ([`Upload::claimed`]).
+    pub(crate) claimed: BTreeMap<u32, String>,
+    /// How its parts are shared with another program of this device that sends the same keys now.
+    pub(crate) share: Share,
 }
 
-impl Job<'_> {
-    /// So many bytes are about to go a second time: whether they may.
-    fn takes(&self, bytes: u64) -> bool {
-        self.spare.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |spare| spare.checked_sub(bytes)).is_ok()
+impl<'a> Job<'a> {
+    /// Parts to be made and not sent: for their hashes, or for a sender elsewhere.
+    fn to_make(bundle: &'a str, (size, part_size, parts): (u64, u64, u32), chain: &'a Chain, first: Option<&'a Chain>) -> Job<'a> {
+        Job { bundle, size, part_size, parts, chain, first, taken: Default::default(), claimed: Default::default(), share: Share::default() }
+    }
+
+    /// Parts to be sent, of a bundle or of its rest.
+    pub(crate) fn to_send(bundle: &'a str, cut: (u64, u64, u32), chain: &'a Chain, first: Option<&'a Chain>, claimed: BTreeMap<u32, String>, share: Share) -> Job<'a> {
+        Job { claimed, share, ..Job::to_make(bundle, cut, chain, first) }
+    }
+}
+
+/// Which note a job's parts are noted in, each before it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotedIn {
+    /// The class's upload ([`store::UPLOAD`]).
+    Upload,
+    /// The renewal of the class's key ([`crate::rotation`]).
+    Renewal,
+    /// The rest of its bundle's keys ([`RestNote`]); `asked` where somebody asked for it, who gets it sent
+    /// however much went before.
+    Rest { asked: bool },
+}
+
+/// Two programs of one device may send the same keys at the same moment, a bundle or its rest: both carry on
+/// one upload from the one root its note has, so both make the same parts. Each part is noted in that note
+/// with the hash this device makes for it, in one step of the store, before it goes ([`Core::part_goes`]). A
+/// part that is noted and has not arrived may be on its way from another program: it is left, and when this
+/// program has no other part to send, the service is asked for it a few times ([`LOOKS`]). What has not
+/// arrived then is nobody's (the program that noted it was stopped), and one of them goes from one program:
+/// the one that counts the note's turn on. The others go on looking. So the keys go once between them,
+/// however many programs there are, and not once from each.
+#[derive(Default)]
+pub(crate) struct Share {
+    /// The note, and the class it is of. None for a job that sends nothing.
+    pub(crate) note: Option<(Class, NotedIn)>,
+    /// The root the parts are made from, by [`root_id`], where the note of a rest is to be of it still.
+    root: String,
+    /// The parts left to another program, each with the hash this device makes for it: the ones that note had
+    /// when this job began, and those it had when their turn came.
+    pub(crate) left: std::sync::Mutex<BTreeMap<u32, String>>,
+    /// From here on every part is this program's: what was noted and does not arrive.
+    pub(crate) all: std::sync::atomic::AtomicBool,
+}
+
+impl Share {
+    /// For a job whose parts are noted in the note `within` of `class`, which has these parts `noted` now.
+    pub(crate) fn through(class: Class, within: NotedIn, noted: &BTreeMap<u32, String>) -> Share {
+        Share { note: Some((class, within)), left: std::sync::Mutex::new(noted.clone()), ..Share::default() }
     }
 }
 
@@ -312,7 +603,6 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// here; one that was not made, or is not the size it should be, ends the upload, which
     /// carries on later with the parts that arrived.
     async fn parts_from(
-        &self,
         maker: &dyn PartMaker,
         job: &Job<'_>,
         secret: &Secret,
@@ -418,57 +708,100 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         // The file the noted bundle was made for; a new one is for the first if there is one.
         let made_for = |upload: &Upload| files.iter().copied().find(|chain| chain.id() == upload.params_sha256);
         let chain = first.unwrap_or(whole);
-        let current = self.api.bundle_or_why(class.name()).ask(&self.transport).await?;
-        // The service already holds the bundle this device made for this class and chain.
+        // The bundle noted, asked after by its id: the account may hold other devices' beside it.
+        let current = match &noted {
+            Some(upload) => Some(self.api.bundle_by_id_or_why(&upload.bundle).ask(&self.transport).await?),
+            None => None,
+        };
+        // (An answer about another bundle says nothing of this one, and nothing is done on it.)
+        if let (Some(upload), Some(Ok(current))) = (&noted, &current) {
+            if current.id != upload.bundle {
+                return Err(answered_about_another(&upload.bundle, &current.id));
+            }
+        }
+        // The service already holds the bundle this device made for this class and chain, in service.
         // The device knows its own by the id it noted for this class, whatever class the
         // service says a bundle is: another class's bundle is never taken for this one's.
-        if let (Some(upload), Ok(current)) = (&noted, &current) {
-            if current.id == upload.bundle && current.chain == upload.params_sha256 {
+        // An upload not yet noted whole is taken as whole only where the bundle is made of this device's
+        // parts ([`Upload::own_digest`]).
+        if let (Some(upload), Some(Ok(current))) = (&noted, &current) {
+            // (Another program of this device may have finished it, and noted what the service took from it,
+            // since the note was read: the note as it is now.)
+            let now = match upload.done || upload.is_whole_in(current) {
+                true => Some(upload.clone()),
+                false => match self.noted(class, &ids).await?.filter(|now| now.bundle == upload.bundle && (now.done || now.is_whole_in(current))) {
+                    Some(now) => Some(now),
+                    // A program stopped while the bundle was completed, before it noted what the service took:
+                    // the hashes of this device's parts, made again from the root kept for them.
+                    None => match made_for(upload) {
+                        Some(made) if current.id == upload.bundle && current.state == "ready" && upload.seeds == SEEDS => {
+                            self.with_hashes_made_again(class, upload, made, secret).await?.filter(|again| again.is_whole_in(current))
+                        }
+                        _ => None,
+                    },
+                },
+            };
+            if let Some(upload) = now.filter(|_| current.id == upload.bundle && current.chain == upload.params_sha256 && current.state == "ready" && !current.standby) {
+                // (The note first, and the root after it: a program stopped between the two has the root to
+                // prove the bundle with again.)
+                let upload = Upload { done: true, digest: current.digest.clone(), ..upload };
+                self.save(class, &upload).await?;
                 self.store.remove(&root_name).await.map_err(Error::Store)?;
-                if !upload.done || upload.digest.is_none() {
-                    self.save(class, &Upload {
-                        done: true,
-                        digest: current.digest.clone(),
-                        ..upload.clone()
-                    }).await?;
-                }
+                self.remove_left(class, &upload).await?;
                 return Ok(Bundled::There);
             }
         }
         // The service had every key of it, and has none of this class now: the next ones are of
         // a new secret key ([`crate::gone`]).
-        if let (Some(true), Err(why)) = (noted.as_ref().map(|upload| upload.done), current) {
-            return Ok(Bundled::Gone(why));
+        if let (Some(true), Some(Err(why))) = (noted.as_ref().map(|upload| upload.done), &current) {
+            return Ok(Bundled::Gone(*why));
         }
         // An upload cut short carries on, if the service still has it and the root that
         // makes its parts again is here.
-        if let (Some(upload), Some(root)) = (
-            noted.filter(|upload| !upload.done && upload.seeds == SEEDS),
-            self.root(&root_name).await?,
-        ) {
-            let held = match self.api.bundle(&upload.bundle).ask(&self.transport).await {
-                // (Ready: another program has sent what was missing since the account's bundle
-                // was asked for above.)
-                Ok(held) if ["uploading", "ready"].contains(&held.state.as_str()) && held.size == upload.size => Some(held),
-                Ok(_) | Err(Error::NotFound) => None,
-                Err(other) => return Err(other),
+        let root = self.root(&root_name).await?;
+        let cut_short = noted.filter(|upload| !upload.done && upload.seeds == SEEDS).zip(root);
+        if let Some((upload, root)) = cut_short.filter(|(upload, root)| upload.is_of(root)) {
+            // What the service said of it above. (Ready: another program of this device sent what was
+            // missing, and it is made of this device's parts; one that is not is begun anew.)
+            let held = match current {
+                Some(Ok(held)) if held.state == "uploading" && held.size == upload.size => Some(held),
+                Some(Ok(held)) if held.state == "ready" && held.size == upload.size && upload.is_whole_in(&held) => Some(held),
+                _ => None,
             };
             let held = held.filter(|held| held.part_size == upload.part_size);
             if let (Some(held), Some(chain)) = (held, made_for(&upload)) {
-                let arrived: Vec<u32> = match held.state.as_str() {
-                    "ready" => (1..=upload.parts).collect(),
-                    _ => receipts(&held.arrived, upload.parts),
+                // Of what arrived, what this device noted sending; what it has no note of is made again and
+                // counts, unsent, where this device makes the same hash ([`Job::claimed`]).
+                let (arrived, claimed): (Vec<u32>, _) = match held.state.as_str() {
+                    "ready" => ((1..=upload.parts).collect(), BTreeMap::new()),
+                    _ => (upload.own_receipts(&held.arrived), upload.claimed(&held.arrived)),
                 };
-                return self.send_bundle(class, &upload, chain, secret, &root, arrived, None, tell).await.map(|()| Bundled::There);
+                return self.send_bundle(class, &upload, chain, secret, &root, (arrived, claimed), None, tell).await.map(|()| Bundled::There);
             }
         }
         self.still_in_use(class, chain, secret).await?;
         // Where there was one before, this is not the first time these keys go.
-        let none_before = self.store.get(&store::of_class(class, store::UPLOAD)).await.map_err(Error::Store)?.is_none();
+        let before = self.store.get(&store::of_class(class, store::UPLOAD)).await.map_err(Error::Store)?;
+        let none_before = before.is_none();
+        // The device's own bundle before, whole, or the one an upload cut short was to take the place of; and
+        // all there were ([`Upload::before`]).
+        let before = before.and_then(|text| serde_json::from_slice::<Upload>(&text).ok());
+        let until_now = before.as_ref().map(Upload::bundles_until_now).unwrap_or_default();
+        let left = before.and_then(|before| match before.done {
+            true => Some(before.bundle),
+            false => before.left,
+        });
         self.begins_sending(class, none_before).await?;
         // A new bundle, from a new root. What is left of an earlier one goes first, its
-        // rest's root with it: a root is for one bundle.
+        // rest's root with it: a root is for one bundle. The note keeps the bundle that is left to remove,
+        // and nothing else, until the new one is registered: a registration that fails loses nothing of it.
+        if let Some(left) = &left {
+            self.save(class, &Upload { left: Some(left.clone()), before: until_now.clone(), ..Upload::default() }).await?;
+        }
         for name in [store::UPLOAD, store::ROOT, store::REST, store::REST_ROOT] {
+            if name == store::UPLOAD && left.is_some() {
+                continue;
+            }
             let name = store::of_class(class, name);
             self.store.remove(&name).await.map_err(Error::Store)?;
         }
@@ -505,6 +838,11 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             digest: None,
             seeds: SEEDS,
             key: Some(id_of(secret)),
+            left,
+            taken: BTreeMap::new(),
+            root: Some(root_id(&root)),
+            before: until_now,
+            turn: 0,
         };
         self.still_in_use(class, chain, secret).await?;
         // The root before the note: a note without its root starts over, never the reverse.
@@ -518,7 +856,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             chain,
             secret,
             &root,
-            Vec::new(),
+            (Vec::new(), BTreeMap::new()),
             Some(keys.1),
             tell,
         ).await.map(|()| Bundled::There)
@@ -542,84 +880,104 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         chain: &Chain,
         secret: &Secret,
         root: &[u8; 32],
-        arrived: Vec<u32>,
+        (arrived, claimed): (Vec<u32>, BTreeMap<u32, String>),
         keys: Option<usize>,
         tell: &mut impl FnMut(Progress),
     ) -> Result<(), Error> {
-        let job = Job {
-            bundle: &upload.bundle,
-            size: upload.size,
-            part_size: upload.part_size,
-            parts: upload.parts,
-            chain,
-            first: None,
-            spare: AtomicU64::new(0),
-        };
-        self.send_within_bounds(class, &job, secret, root, arrived, keys, tell).await?;
+        let share = Share::through(class, NotedIn::Upload, &upload.taken);
+        let job = Job::to_send(&upload.bundle, (upload.size, upload.part_size, upload.parts), chain, None, claimed, share);
+        // Where the sending stops short, what the service took is noted all the same (where the store
+        // takes it), so that a part it took is not sent again; and the sending's own error is the one said.
+        if let Err(failed) = self.send_parts(&job, secret, root, arrived, keys, tell).await {
+            let _ = self.note_taken(class, upload, &job).await;
+            return Err(failed);
+        }
+        // The hashes of this device's parts are in the note before the bundle is completed: those this
+        // program's parts went with, those another program of this device noted, and those of parts the
+        // service had already. A completion that fails, or whose answer never comes, or a program stopped
+        // there, may have made the bundle whole all the same, and the next set-up knows it by them
+        // ([`Upload::own_digest`]).
+        let upload = self.note_taken(class, upload, &job).await?;
         self.still_in_use(class, chain, secret).await?;
         let digest = self.completed(&upload.bundle).await?;
+        // Whole before this program had made every part (another program of this device sent the others):
+        // the hashes it lacks are made now, and nothing is sent.
+        let upload = match upload.own_digest() {
+            Some(_) => upload,
+            None => hashes_made_again(&upload, chain, secret, root).await?,
+        };
+        // This device's only where the bundle is made of its own parts: an answer that named another
+        // bundle's id (another device's, whole already) is no proof of anything.
+        if digest.is_none() || digest != upload.own_digest() {
+            return Err(not_these_parts(&upload.bundle));
+        }
         self.still_in_use(class, chain, secret).await?;
-        // The service holds every part: the root has done its work.
-        let root_name = store::of_class(class, store::ROOT);
-        self.store.remove(&root_name).await.map_err(Error::Store)?;
-        self.save(class, &Upload {
-            done: true,
-            digest,
-            ..upload.clone()
-        }).await
+        // The service holds every part: the root has done its work, and goes once the note says so (a
+        // program stopped between the two has the root to prove the bundle with again).
+        let upload = Upload { done: true, digest, ..upload.clone() };
+        self.save(class, &upload).await?;
+        self.store.remove(&store::of_class(class, store::ROOT)).await.map_err(Error::Store)?;
+        self.remove_left(class, &upload).await
+    }
+
+    /// `upload` with the SHA-256 of each of its parts that its note lacks, made again from `secret` and the
+    /// root kept for it, and nothing sent: for a bundle the service holds whole whose completion this
+    /// device never noted (a program stopped there). It takes as long as making the keys. None where the
+    /// root is not there.
+    async fn with_hashes_made_again(&self, class: Class, upload: &Upload, chain: &Chain, secret: &Secret) -> Result<Option<Upload>, Error> {
+        let Some(root) = self.root(&store::of_class(class, store::ROOT)).await?.filter(|root| upload.is_of(root)) else { return Ok(None) };
+        hashes_made_again(upload, chain, secret, &root).await.map(Some)
+    }
+
+    /// The parts the service took in `job` noted in the note of `upload`, where it is still this
+    /// bundle's (another program of this device may have noted others). The upload as it is now.
+    pub(crate) async fn note_taken(&mut self, class: Class, upload: &Upload, job: &Job<'_>) -> Result<Upload, Error> {
+        let name = store::of_class(class, store::UPLOAD);
+        let mut merged = upload.with_taken(job);
+        let mut keep = |kept: Option<&[u8]>| match kept.and_then(|text| serde_json::from_slice::<Upload>(text).ok()).filter(|noted| noted.bundle == upload.bundle) {
+            Some(noted) => {
+                merged.taken.extend(noted.taken.clone());
+                serde_json::to_vec(&Upload { taken: merged.taken.clone(), ..noted }).expect("plain data")
+            }
+            None => kept.unwrap_or_default().to_vec(),
+        };
+        self.store.update(&name, &mut keep).await.map_err(Error::Store)?;
+        Ok(merged)
+    }
+
+    /// This device's bundle before `upload`, which is whole: removed from the service where it is there
+    /// (another program may have removed it, or the service replaced it), and then no longer noted.
+    pub(crate) async fn remove_left(&mut self, class: Class, upload: &Upload) -> Result<(), Error> {
+        let Some(left) = upload.left.as_ref().filter(|left| **left != upload.bundle) else {
+            return Ok(());
+        };
+        match self.api.delete_bundle(left).ask(&self.transport).await {
+            Ok(()) | Err(Error::NotFound) => {}
+            Err(other) => return Err(other),
+        }
+        self.save(class, &Upload { left: None, ..upload.clone() }).await
     }
 
     /// A bundle whose every part has arrived made whole, by this call or by another program
     /// of this device a moment before it. Its digest.
     pub(crate) async fn completed(&self, bundle: &str) -> Result<Option<String>, Error> {
-        match self.api.complete_bundle(bundle).ask(&self.transport).await {
-            Ok(completed) => Ok(completed.digest),
-            Err(refused) if whole_already(&refused) => Ok(self.api.bundle(bundle).ask(&self.transport).await?.digest),
-            Err(other) => Err(other),
-        }
-    }
-
-    /// The same for a bundle's own parts, within what a device sends by itself ([`crate::gone`]): what
-    /// is about to go is noted before, and what did not go after all is taken off again. (The part
-    /// that was on its way counts as gone: only the service knows.)
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn send_within_bounds(
-        &mut self,
-        class: Class,
-        job: &Job<'_>,
-        secret: &Secret,
-        root: &[u8; 32],
-        arrived: Vec<u32>,
-        keys: Option<usize>,
-        tell: &mut impl FnMut(Progress),
-    ) -> Result<(), Error> {
-        let mut there = bytes_of(&arrived, job.part_size, job.size);
-        let spare = self.goes_on_sending(class, job.size.saturating_sub(there), job.size).await?;
-        job.spare.store(spare, Ordering::Relaxed);
-        let ended = self
-            .send_parts(job, secret, root, arrived, keys, &mut |progress| {
-                if let Progress::Uploading { sent, .. } = &progress {
-                    there = *sent;
-                }
-                tell(progress)
-            })
-            .await;
-        let twice = spare - job.spare.load(Ordering::Relaxed);
-        let not_gone = match ended.is_err() {
-            true => job.size.saturating_sub(there).saturating_sub(job.part_size),
-            false => 0,
+        let completed = match self.api.complete_bundle(bundle).ask(&self.transport).await {
+            Ok(completed) => completed,
+            Err(refused) if whole_already(&refused) => self.api.bundle(bundle).ask(&self.transport).await?,
+            Err(other) => return Err(other),
         };
-        if (not_gone, twice) != (0, 0) {
-            self.went(class, not_gone, twice).await?;
+        // (An answer about another bundle says nothing of this one.)
+        match completed.id == bundle {
+            true => Ok(completed.digest),
+            false => Err(not_these_parts(bundle)),
         }
-        ended
     }
 
     /// Make and send every part of `job` that has not `arrived`. Completing is the caller's.
     /// Two programs of one device may be sending the same bundle: the one that hears that it
     /// is whole already has nothing left to send.
     pub(crate) async fn send_parts(
-        &self,
+        &mut self,
         job: &Job<'_>,
         secret: &Secret,
         root: &[u8; 32],
@@ -633,10 +991,10 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         }
     }
 
-    /// Each part that has not `arrived`: a link for exactly a part's bytes, then the bytes,
-    /// while the next part is being made.
+    /// Each part that has not `arrived`, but for those another program of this device is sending now;
+    /// then, of those, the ones the service has not got ([`Share`]).
     async fn send_each(
-        &self,
+        &mut self,
         job: &Job<'_>,
         secret: &Secret,
         root: &[u8; 32],
@@ -644,9 +1002,109 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         keys: Option<usize>,
         tell: &mut impl FnMut(Progress),
     ) -> Result<(), Error> {
-        let wanted: Vec<u32> = (1..=job.parts)
-            .filter(|number| !arrived.contains(number))
-            .collect();
+        let left = || job.share.left.lock().expect("a lock nobody panics in");
+        left().retain(|number, _| !arrived.contains(number));
+        let wanted: Vec<u32> = (1..=job.parts).filter(|number| !arrived.contains(number) && !left().contains_key(number)).collect();
+        self.send_round(job, secret, root, wanted, &mut arrived, keys, tell).await?;
+        // What was left to another program: there by now, with the hash this device makes for it, or it
+        // goes from here, a part at a time.
+        if left().is_empty() {
+            return Ok(());
+        }
+        job.share.all.store(true, Ordering::Relaxed);
+        let (mut looks, mut turn) = (0, self.turn_of(job, None).await?.0);
+        while !left().is_empty() {
+            let came = self.arrived_of_left(job, &mut arrived).await?;
+            let now = self.turn_of(job, None).await?.0;
+            looks = if came > 0 || now != turn { 0 } else { looks + 1 };
+            turn = now;
+            if left().is_empty() || looks < LOOKS {
+                if !left().is_empty() && looks > 0 {
+                    wait_for_look(looks - 1);
+                }
+                continue;
+            }
+            let (now, mine) = self.turn_of(job, Some(turn)).await?;
+            (looks, turn) = (0, now);
+            if mine {
+                // Another one each turn, so that several programs that take theirs do not send the same.
+                let missing: Vec<u32> = left().keys().copied().collect();
+                let missing = missing.get(now as usize % missing.len().max(1)).copied();
+                self.send_round(job, secret, root, missing.into_iter().collect(), &mut arrived, None, tell).await?;
+                left().retain(|number, _| !arrived.contains(number));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whose turn it is by the note of `job`; with `taking`, counted on in one step where it is still that
+    /// one, and whether it was. (A note that is another bundle's by now holds nobody up: what became of this
+    /// bundle, the next request about it says. One of another rest is the error, as in [`Core::part_goes`].)
+    async fn turn_of(&mut self, job: &Job<'_>, taking: Option<u32>) -> Result<(u32, bool), Error> {
+        let Some((class, within)) = job.share.note else { return Ok((0, true)) };
+        let said = Cell::new((taking.unwrap_or(0), true));
+        let count = |turn: &mut u32| {
+            let mine = taking == Some(*turn);
+            *turn += u32::from(mine);
+            said.set((*turn, mine));
+        };
+        match within {
+            NotedIn::Rest { .. } => {
+                self.change_rest(class, job.bundle, &job.share.root, |note| count(&mut note.turn)).await?.ok_or_else(another_program)?;
+            }
+            NotedIn::Renewal => self.renewals_turn(class, job.bundle, &count).await?,
+            NotedIn::Upload => {
+                let mut note = |kept: Option<&[u8]>| match kept.and_then(|text| serde_json::from_slice::<Upload>(text).ok()).filter(|noted| noted.bundle == job.bundle) {
+                    Some(mut noted) => {
+                        count(&mut noted.turn);
+                        serde_json::to_vec(&noted).expect("plain data")
+                    }
+                    None => kept.unwrap_or_default().to_vec(),
+                };
+                self.store.update(&store::of_class(class, store::UPLOAD), &mut note).await.map_err(Error::Store)?;
+            }
+        }
+        Ok(said.get())
+    }
+
+    /// Of the parts left to another program ([`Share`]), the ones the service has now, with the hash this
+    /// device makes for them: noted as arrived, and left no more. How many.
+    async fn arrived_of_left(&self, job: &Job<'_>, arrived: &mut Vec<u32>) -> Result<usize, Error> {
+        // (An answer about another bundle says nothing of this one.)
+        let held = self.api.bundle(job.bundle).ask(&self.transport).await?;
+        if held.id != job.bundle {
+            return Err(answered_about_another(job.bundle, &held.id));
+        }
+        let (state, arrived_there) = match (job.first.is_some(), &held.rest) {
+            (true, Some(rest)) => (rest.state.as_str(), rest.arrived.as_slice()),
+            (true, None) => return Err(no_rest(job.bundle)),
+            (false, _) => (held.state.as_str(), held.arrived.as_slice()),
+        };
+        // (Whole: whether it is with these parts is for whoever completes it to look at.)
+        let whole = state != "uploading";
+        let there = |number: &u32, sha256: &String| whole || arrived_there.iter().any(|part| part.number == *number && part.sha256 == *sha256);
+        let mut left = job.share.left.lock().expect("a lock nobody panics in");
+        let (there, missing): (BTreeMap<u32, String>, BTreeMap<u32, String>) = std::mem::take(&mut *left).into_iter().partition(|(number, sha256)| there(number, sha256));
+        *left = missing;
+        arrived.extend(there.keys());
+        let came = there.len();
+        job.taken.lock().expect("a lock nobody panics in").extend(there);
+        Ok(came)
+    }
+
+    /// Each of the parts `wanted`: a link for exactly a part's bytes, then the bytes, while the next part
+    /// is being made.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_round(
+        &mut self,
+        job: &Job<'_>,
+        secret: &Secret,
+        root: &[u8; 32],
+        wanted: Vec<u32>,
+        arrived: &mut Vec<u32>,
+        keys: Option<usize>,
+        tell: &mut impl FnMut(Progress),
+    ) -> Result<(), Error> {
         let rest = job.first.is_some();
         let sent = |arrived: &[u32]| {
             let (sent, of) = (
@@ -661,15 +1119,15 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         if let Some(of) = keys {
             tell(Progress::MakingKeys { made: 0, of });
         }
-        tell(sent(&arrived));
+        tell(sent(arrived));
         let lent = match &self.lend {
             Some(lend) if !wanted.is_empty() => lend().await,
             _ => None,
         };
         if let Some(maker) = lent {
-            self.parts_from(&*maker, job, secret, root, &wanted, async |made| {
-                self.send_part(job, made, &mut arrived).await?;
-                tell(sent(&arrived));
+            Self::parts_from(&*maker, job, secret, root, &wanted, async |made| {
+                self.send_part(job, made, arrived).await?;
+                tell(sent(arrived));
                 Ok(())
             })
             .await?;
@@ -689,18 +1147,18 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             let secret = Secret::from_bytes(&Zeroizing::new(secret.to_bytes()), job.chain.n).map_err(Error::Unusable)?;
             let (root, wanted) = (Zeroizing::new(*root), wanted.clone());
             let maker = std::thread::spawn(move || {
-                let job = Job { bundle: &bundle, size, part_size, parts: count, chain: &chain, first: first.as_ref(), spare: AtomicU64::new(0) };
+                let job = Job::to_make(&bundle, (size, part_size, count), &chain, first.as_ref());
                 // Handing a part on waits for nothing but the sender's own pace.
                 finished(make_parts(&job, &secret, *root, &wanted, &mut async |made| hand_on.send(made).is_ok()));
             });
             let mut outcome: Result<usize, Error> = Ok(0);
             while let Ok(made) = parts.recv() {
-                outcome = self.send_part(job, made, &mut arrived).await;
+                outcome = self.send_part(job, made, arrived).await;
                 let Ok(made) = outcome else { break };
                 if let Some(of) = keys.filter(|of| made < *of) {
                     tell(Progress::MakingKeys { made, of });
                 }
-                tell(sent(&arrived));
+                tell(sent(arrived));
             }
             // The maker, if it is still at work, finds nobody waiting and stops.
             drop(parts);
@@ -712,12 +1170,12 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let outcome = {
             let mut outcome: Result<usize, Error> = Ok(0);
             let mut send = async |made: Made| {
-                outcome = self.send_part(job, made, &mut arrived).await;
+                outcome = self.send_part(job, made, arrived).await;
                 let Ok(made) = outcome else { return false };
                 if let Some(of) = keys.filter(|of| made < *of) {
                     tell(Progress::MakingKeys { made, of });
                 }
-                tell(sent(&arrived));
+                tell(sent(arrived));
                 true
             };
             make_parts(job, secret, *root, &wanted, &mut send).await;
@@ -730,10 +1188,71 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         Ok(())
     }
 
+    /// Before a part of `job` goes, for the first time or `again`: it is noted with the hash this device made
+    /// for it, in one step of the store ([`Share`]), and its bytes are counted against what a device sends by
+    /// itself, exactly the ones that go ([`crate::gone`], [`RestNote`]). Whether it goes from here. A note
+    /// that is another bundle's by now takes nothing, and the part goes: what became of this bundle, the
+    /// next request about it says. A rest whose note is another's by now is not sent on: its parts would land
+    /// in the upload of the other's.
+    async fn part_goes(&mut self, job: &Job<'_>, number: u32, sha256: &str, bytes: u64, again: bool) -> Result<Goes, Error> {
+        let Some((class, within)) = job.share.note else { return Ok(Goes::FromHere) };
+        let anyway = job.share.all.load(Ordering::Relaxed);
+        let ours = match within {
+            NotedIn::Rest { asked } => {
+                let goes = Cell::new(None);
+                self.change_rest(class, job.bundle, &job.share.root, |note| goes.set(Some(note.part_goes(number, sha256, bytes, (anyway, again, asked))))).await?;
+                return goes.get().ok_or_else(another_program);
+            }
+            NotedIn::Renewal => again || self.renewals_part(class, job.bundle, number, sha256, anyway).await?,
+            NotedIn::Upload => again || {
+                let mut ours = true;
+                let mut note = |kept: Option<&[u8]>| match kept.and_then(|text| serde_json::from_slice::<Upload>(text).ok()).filter(|noted| noted.bundle == job.bundle) {
+                    Some(mut noted) => {
+                        ours = takes(&mut noted.taken, number, sha256, anyway);
+                        serde_json::to_vec(&noted).expect("plain data")
+                    }
+                    None => kept.unwrap_or_default().to_vec(),
+                };
+                self.store.update(&store::of_class(class, store::UPLOAD), &mut note).await.map_err(Error::Store)?;
+                ours
+            },
+        };
+        if !ours {
+            return Ok(Goes::FromAnother);
+        }
+        Ok(match self.bytes_go(class, bytes, job.size, again).await? {
+            true => Goes::FromHere,
+            false => Goes::NoMore,
+        })
+    }
+
     /// One part: a link for exactly these bytes, then the bytes. How many keys were wholly
     /// made when the part was.
-    async fn send_part(&self, job: &Job<'_>, made: Made, arrived: &mut Vec<u32>) -> Result<usize, Error> {
+    async fn send_part(&mut self, job: &Job<'_>, made: Made, arrived: &mut Vec<u32>) -> Result<usize, Error> {
         let (part, made) = made.map_err(Error::Unusable)?;
+        let size = part.bytes.len() as u64;
+        // A part the service says it has, with the very hash this device makes for it: taken, and not sent
+        // again. One it has with another hash: this device's goes in its place, as a part that goes again.
+        let other_bytes = match job.claimed.get(&part.number) {
+            Some(claimed) if *claimed == part.sha256 => {
+                arrived.push(part.number);
+                job.taken.lock().expect("a lock nobody panics in").insert(part.number, part.sha256);
+                return Ok(made);
+            }
+            other => other.is_some(),
+        };
+        match self.part_goes(job, part.number, &part.sha256, size, other_bytes).await? {
+            Goes::FromHere => {}
+            // One that another program of this device is sending now is left to it.
+            Goes::FromAnother => {
+                job.share.left.lock().expect("a lock nobody panics in").insert(part.number, part.sha256);
+                return Ok(made);
+            }
+            Goes::NoMore if other_bytes && job.first.is_none() => {
+                return Err(Error::Backend(format!("the service holds other bytes for part {} than this device made, and no more of the keys may go by themselves now", part.number)));
+            }
+            Goes::NoMore => return Err(no_more()),
+        }
         let stated = [(part.number, part.sha256.clone())];
         let none = || Error::Backend("no link for a part that was asked for".into());
         let asked = |api: &Api| match job.first.is_some() {
@@ -742,14 +1261,20 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         };
         let link = asked(&self.api).ask(&self.transport).await?.into_iter().next().ok_or_else(none)?;
         match self.api.store(&link.upload, part.bytes.clone())?.ask(&self.transport).await {
-            // The link no longer works: one fresh one, while there are bytes to spare for that.
-            Err(Error::Refused(_)) if job.takes(part.bytes.len() as u64) => {
+            // The link no longer works: one fresh one, while the bytes may go a second time. It is asked
+            // for whether or not they may: a bundle another program made whole meanwhile says so here, and
+            // that is no error ([`Core::send_parts`]).
+            Err(Error::Refused(refusal)) => {
                 let link = asked(&self.api).ask(&self.transport).await?.into_iter().next().ok_or_else(none)?;
+                if self.part_goes(job, part.number, &part.sha256, size, true).await? != Goes::FromHere {
+                    return Err(Error::Refused(refusal));
+                }
                 self.api.store(&link.upload, part.bytes)?.ask(&self.transport).await?
             }
             other => other?,
         };
         arrived.push(part.number);
+        job.taken.lock().expect("a lock nobody panics in").insert(part.number, part.sha256);
         Ok(made)
     }
 
@@ -781,29 +1306,53 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         self.rest(true, logs::said(tell, true, self.shown.clone(), None)).await
     }
 
-    async fn rest_note(&self, class: Class, bundle: &str) -> Result<RestNote, Error> {
-        let name = store::of_class(class, store::REST);
-        let noted = self.store.get(&name).await.map_err(Error::Store)?;
-        Ok(noted
-            .and_then(|text| serde_json::from_slice::<RestNote>(&text).ok())
-            .filter(|note| note.bundle == bundle)
-            .unwrap_or_default())
+    /// The note of the rest of `bundle`, or an empty one, and the bytes it was read from: what is there at
+    /// all, for [`Core::put_rest_over`].
+    async fn rest_note(&self, class: Class, bundle: &str) -> Result<(RestNote, Option<Zeroizing<Vec<u8>>>), Error> {
+        let kept = self.store.get(&store::of_class(class, store::REST)).await.map_err(Error::Store)?.map(Zeroizing::new);
+        let noted = kept.as_ref().and_then(|text| serde_json::from_slice::<RestNote>(text).ok()).filter(|note| note.bundle == bundle);
+        Ok((noted.unwrap_or_else(|| RestNote { bundle: bundle.to_string(), ..RestNote::default() }), kept))
     }
 
-    async fn save_rest(&mut self, class: Class, note: &RestNote) -> Result<(), Error> {
-        let text = serde_json::to_vec(note).expect("plain data");
-        let name = store::of_class(class, store::REST);
-        self.store.put(&name, &text).await.map_err(Error::Store)
-    }
-
-    /// How many bytes went for the rests of this bundle. (Another program may have changed the key
-    /// meanwhile: the note of the next bundle's rest is not this one's to write.)
-    async fn rest_bytes(&mut self, class: Class, bundle: &str, bytes: u64) -> Result<(), Error> {
-        let mut note = |kept: Option<&[u8]>| match kept.and_then(|kept| serde_json::from_slice::<RestNote>(kept).ok()) {
-            Some(there) if there.bundle == bundle => serde_json::to_vec(&RestNote { bytes, ..there }).expect("plain data"),
-            _ => kept.unwrap_or_default().to_vec(),
+    /// `note` in the place of the one that was `found`, in one step, if that is still what is there. Whether
+    /// it was; what is there now is then `found`.
+    async fn put_rest_over(&mut self, class: Class, found: &mut Option<Zeroizing<Vec<u8>>>, note: &RestNote) -> Result<bool, Error> {
+        let mut same = false;
+        let mut write = |kept: Option<&[u8]>| {
+            same = kept.unwrap_or_default() == found.as_ref().map(|found| found.as_slice()).unwrap_or_default();
+            match same {
+                true => serde_json::to_vec(note).expect("plain data"),
+                false => kept.unwrap_or_default().to_vec(),
+            }
         };
-        self.store.update(&store::of_class(class, store::REST), &mut note).await.map_err(Error::Store)
+        self.store.update(&store::of_class(class, store::REST), &mut write).await.map_err(Error::Store)?;
+        if same {
+            *found = Some(Zeroizing::new(serde_json::to_vec(note).expect("plain data")));
+        }
+        Ok(same)
+    }
+
+    /// The note of `bundle`'s rest changed in one step, where it is still of the root named `root`: the note
+    /// as it is then, or `None` where it is another's.
+    async fn change_rest(&mut self, class: Class, bundle: &str, root: &str, change: impl Fn(&mut RestNote)) -> Result<Option<RestNote>, Error> {
+        let mut now = None;
+        let mut write = |kept: Option<&[u8]>| {
+            let noted = kept.and_then(|text| serde_json::from_slice::<RestNote>(text).ok());
+            match noted.filter(|note| note.bundle == bundle && note.root_id().as_deref() == Some(root)) {
+                Some(mut note) => {
+                    change(&mut note);
+                    let text = serde_json::to_vec(&note).expect("plain data");
+                    now = Some(note);
+                    text
+                }
+                None => {
+                    now = None;
+                    kept.unwrap_or_default().to_vec()
+                }
+            }
+        };
+        self.store.update(&store::of_class(class, store::REST), &mut write).await.map_err(Error::Store)?;
+        Ok(now)
     }
 
     /// One of the release's files as the set-up kept it, held to the library's list again
@@ -860,7 +1409,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
     /// sending its rest goes. (What is there may be the rest of the bundle that took its place,
     /// begun by another program that changed the key meanwhile: that stays.)
     async fn rest_gone(&mut self, class: Class, bundle: &str) -> Result<RestOutcome, Error> {
-        let noted = self.store.get(&store::of_class(class, store::REST)).await.map_err(Error::Store)?;
+        let noted = self.store.get(&store::of_class(class, store::REST)).await.map_err(Error::Store)?.map(Zeroizing::new);
         let noted = noted.and_then(|text| serde_json::from_slice::<RestNote>(&text).ok());
         if noted.is_none_or(|noted| noted.bundle == bundle) {
             for name in [store::REST, store::REST_ROOT] {
@@ -885,7 +1434,7 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
             Ok(Some((kept, upload, whole, _, _))) => {
                 let class = kept.class()?;
                 let put_off = self.store.get(&store::of_class(class, store::REST_PUT_OFF)).await.map_err(Error::Store)?.is_some();
-                Ok(!put_off && self.rest_note(class, &upload.bundle).await?.over != whole.id())
+                Ok(!put_off && self.rest_note(class, &upload.bundle).await?.0.over != whole.id())
             }
             Ok(None) | Err(Error::NotSetUp(_)) => Ok(false),
             Err(other) => Err(other),
@@ -919,10 +1468,12 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 let there = kept.and_then(|kept| serde_json::from_slice::<RestNote>(kept).ok());
                 match there {
                     Some(there) if there.bundle != bundle => kept.unwrap_or_default().to_vec(),
-                    there => serde_json::to_vec(&RestNote { bundle: bundle.clone(), over: whole.clone(), ..there.unwrap_or_default() }).expect("plain data"),
+                    there => serde_json::to_vec(&RestNote { bundle: bundle.clone(), over: whole.clone(), root: RestRoot::default(), ..there.unwrap_or_default() }).expect("plain data"),
                 }
             };
             self.store.update(&store::of_class(class, store::REST), &mut note).await.map_err(Error::Store)?;
+            // (Where a version before this kept its root.)
+            self.store.remove(&store::of_class(class, store::REST_ROOT)).await.map_err(Error::Store)?;
         }
         Ok(outcome)
     }
@@ -934,180 +1485,172 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         let Some((kept, upload, whole, first, secret)) = self.two_files().await? else {
             return Ok(RestOutcome::NotNeeded);
         };
-        // The rest is the same class's as the bundle it completes: made from that class's
-        // secret key, with a root kept under that class's name.
+        // The rest is the same class's as the bundle it completes: made from that class's secret key.
         let class = kept.class()?;
-        let root_name = store::of_class(class, store::REST_ROOT);
-        let root_name = root_name.as_str();
-        // The bundle is no longer the account's: nothing more is sent, and what was kept
-        // for sending goes.
-        // The service may give a rest up, or find it unusable, between two calls here; then
-        // the bundle is read again. Never more than a few times.
-        for _ in 0..3 {
+        // The service may give a rest up, or find it unusable, between two calls here, and another program of
+        // this device may begin one or change the note: then both are read again. Never without end.
+        for round in 0..REST_ROUNDS {
+            // The note before the service: a rest this note says was registered, and the service then has
+            // none of, was given up; and one it was asked for since is in the note by the next round.
+            let (mut note, mut found) = self.rest_note(class, &upload.bundle).await?;
             let held = match self.api.bundle(&upload.bundle).ask(&self.transport).await {
                 Ok(held) => held,
                 Err(Error::NotFound) => return self.rest_gone(class, &upload.bundle).await,
                 Err(other) => return Err(other),
             };
-            if held.chain != upload.params_sha256 || held.state != "ready" {
+            if held.id != upload.bundle || held.chain != upload.params_sha256 || held.state != "ready" {
                 return Err(Error::Backend(
                     "the bundle is not the ready one this device sent".into(),
                 ));
             }
+            // A root that a version before this kept beside its note: into the note.
+            if note.root.0.is_none() && note.over.is_empty() && note.parts > 0 && note.seeds == SEEDS {
+                if let Some(root) = self.root(&store::of_class(class, store::REST_ROOT)).await? {
+                    (note.root, note.registered) = (RestRoot(Some(*root)), true);
+                    if !self.put_rest_over(class, &mut found, &note).await? {
+                        continue;
+                    }
+                }
+            }
             if held.serves(whole.id()) {
-                self.store.remove(root_name).await.map_err(Error::Store)?;
+                match self.rest_is_own(class, &note, &held, (&whole, &first), &secret).await {
+                    // (Another program may have sent it all since the note was read.)
+                    Err(Error::Backend(_)) if self.rest_note(class, &upload.bundle).await?.1 != found => continue,
+                    own => own?,
+                }
                 tell(Progress::Whole);
                 return Ok(RestOutcome::Arrived);
             }
-            let mut note = RestNote {
-                bundle: upload.bundle.clone(),
-                ..self.rest_note(class, &upload.bundle).await?
-            };
-            let mut carry_on = None;
-            match &held.rest {
-                None => {}
+            let uploading = match &held.rest {
+                None => None,
                 Some(rest) if rest.state == "refused" => {
                     // The root of a rest that was refused is never used again: the next
                     // one is made anew.
-                    self.store.remove(root_name).await.map_err(Error::Store)?;
-                    if !note.counted {
-                        note.refused += 1;
-                        note.counted = true;
-                        self.save_rest(class, &note).await?;
+                    // (Not the rest of a root noted since, which the service has not heard of.)
+                    if !note.counted && (note.registered || note.root.0.is_none()) {
+                        (note.refused, note.counted, note.registered, note.root) = (note.refused + 1, true, false, RestRoot::default());
+                        if !self.put_rest_over(class, &mut found, &note).await? {
+                            continue;
+                        }
                     }
-                    if note.refused >= 2 && !asked {
+                    if note.refused >= 2 && !asked && note.root.0.is_none() {
                         return Ok(RestOutcome::Refused);
                     }
+                    None
                 }
                 Some(rest) if rest.chain != whole.id() => {
                     return Ok(RestOutcome::Taken(rest.chain.clone()));
                 }
-                Some(rest) if rest.state == "uploading" => {
-                    // An upload cut short carries on, if it is the one this device began
-                    // and the root that makes its parts again is here.
-                    let same = (note.size, note.parts, note.part_size)
-                        == (rest.size, rest.parts, held.part_size)
-                        && note.seeds == SEEDS;
-                    if let (true, Some(root)) = (same, self.root(root_name).await?) {
-                        let arrived = receipts(&rest.arrived, rest.parts);
-                        carry_on = Some((root, arrived));
-                    }
-                }
+                Some(rest) if rest.state == "uploading" => Some(rest),
                 Some(rest) => {
                     return Err(Error::Backend(format!(
                         "a rest in a state this library does not know: {}",
                         rest.state
                     )));
                 }
+            };
+            // An upload cut short, or begun by another program of this device, carries on where it is the one
+            // this note's root is for. One that isn't noted as registered is looked at the same way: its parts
+            // count by their hashes alone.
+            let there = uploading.filter(|rest| note.size == rest.size && (!note.registered || (note.parts, note.part_size) == (rest.parts, held.part_size)));
+            // The service gave up the one that was registered, or a version before this began it with other
+            // seeds: its root is never used again.
+            if note.registered && there.is_none() || note.seeds != SEEDS {
+                note.root = RestRoot::default();
             }
-            let (root, arrived): (_, Vec<u32>) = match carry_on {
-                Some(kept) => kept,
+            let begins = note.root.0.is_none();
+            if begins {
+                // A new rest, from a new root of its own: never the bundle's root, and never a root an earlier
+                // rest was made from. Noted before the service hears of it, and only over the note that was
+                // read: of two programs that begin one at once, one's is there, and both send that.
+                note = match self.new_rest(&kept, &upload, (&whole, &first), &secret, &note, asked)? {
+                    Some(new) => new,
+                    None => return Ok(RestOutcome::Refused),
+                };
+                if !self.put_rest_over(class, &mut found, &note).await? {
+                    continue;
+                }
+            } else if !note.registered && there.is_none() {
+                // Another program noted it and is about to register it, or was stopped before it did: then one
+                // of those that waited does, the one that counts the turn on.
+                if self.rest_changes(class, &upload.bundle, &found).await? {
+                    continue;
+                }
+                note.turn += 1;
+                if !self.put_rest_over(class, &mut found, &note).await? {
+                    continue;
+                }
+            }
+            let root = Zeroizing::new(note.root.0.expect("there, or put there"));
+            let named = root_id(&root);
+            let (part_size, parts, there) = match there.filter(|_| !begins) {
+                Some(rest) => (held.part_size, rest.parts, rest.arrived.clone()),
                 None => {
-                    if note.begun >= RESTS && !asked {
-                        return Ok(RestOutcome::Refused);
-                    }
-                    // A new rest, from a new root of its own. Never the bundle's root, and
-                    // never a root an earlier rest was made from.
-                    self.store.remove(root_name).await.map_err(Error::Store)?;
-                    let root = Zeroizing::new(Seeds::System.draw("the root of the rest of a key bundle"));
-                    let size = {
-                        let maker = KeyMaker::new(&whole, &secret, Seeds::for_bundle(&root, &whole, &secret))
-                            .map_err(Error::Unusable)?;
-                        KeyMaker::size(&maker.rest(&first).map_err(Error::Unusable)?)
-                    };
-                    if upload.size + size > kept.limits.bundle_bytes {
-                        return Err(Error::Unusable(format!(
-                            "the keys would be {} bytes in all and the backend takes {}",
-                            upload.size + size,
-                            kept.limits.bundle_bytes
-                        )));
-                    }
                     let digest = upload.digest.clone().or(held.digest.clone()).ok_or_else(|| {
                         Error::Backend("the bundle has no digest to register a rest against".into())
                     })?;
-                    let registered = self
-                        .api
-                        .register_rest(&upload.bundle, size, whole.id(), &digest)
-                        .ask(&self.transport).await;
-                    let registered = match registered {
+                    let registered = match self.api.register_rest(&upload.bundle, note.size, whole.id(), &digest).ask(&self.transport).await {
+                        Ok(registered) if registered.id != upload.bundle => return Err(answered_about_another(&upload.bundle, &registered.id)),
                         Ok(registered) => registered,
                         Err(Error::NotFound) => return self.rest_gone(class, &upload.bundle).await,
                         // It arrived meanwhile, by another run of this program.
                         Err(Error::Refused(refusal)) if refusal.is("bundle_complete") => continue,
                         Err(other) => return Err(other),
                     };
-                    let parts = registered.rest.as_ref().map(|rest| rest.parts).ok_or_else(|| {
-                        Error::Backend("a rest was registered and the bundle shows none".into())
-                    })?;
-                    let (part_size, parts) = cut(size, registered.part_size, parts)?;
-                    note = RestNote {
-                        size,
-                        part_size,
-                        parts,
-                        counted: false,
-                        seeds: SEEDS,
-                        over: String::new(),
-                        begun: if asked { 1 } else { note.begun + 1 },
-                        bytes: if asked { 0 } else { note.bytes },
-                        ..note
-                    };
-                    // The root before the note, as for a bundle.
-                    self.store
-                        .put(root_name, &root[..]).await
-                        .map_err(Error::Store)?;
-                    self.save_rest(class, &note).await?;
-                    (root, Vec::new())
+                    let rest = registered.rest.as_ref().ok_or_else(|| Error::Backend("a rest was registered and the bundle shows none".into()))?;
+                    (registered.part_size, rest.parts, rest.arrived.clone())
                 }
             };
-            // Noted before it goes, and what did not go taken off again, as for a bundle.
-            let mut there = bytes_of(&arrived, note.part_size, note.size);
-            let missing = note.size.saturating_sub(there);
-            let before = if asked { 0 } else { note.bytes };
-            let left = note.size.saturating_mul(RESTS_SENT).checked_sub(before.saturating_add(missing));
-            let spare = match left {
-                _ if asked => u64::MAX,
-                Some(left) => left,
-                None => return Ok(RestOutcome::Refused),
-            };
-            let job = Job {
-                bundle: &upload.bundle,
-                size: note.size,
-                part_size: note.part_size,
-                parts: note.parts,
-                chain: &whole,
-                first: Some(&first),
-                spare: AtomicU64::new(spare),
-            };
-            self.rest_bytes(class, job.bundle, before + missing).await?;
-            let gone = self
-                .send_parts(&job, &secret, &root, arrived, None, &mut |progress| {
-                    if let Progress::Rest { sent, .. } = &progress {
-                        there = *sent;
+            let (part_size, parts) = cut(note.size, part_size, parts)?;
+            let noted = self
+                .change_rest(class, &upload.bundle, &named, |note| {
+                    (note.part_size, note.parts, note.registered, note.counted) = (part_size, parts, true, false);
+                    // Somebody asked: what went before is over.
+                    if asked && round == 0 {
+                        note.bytes = 0;
                     }
-                    tell(progress)
                 })
-                .await;
-            let twice = spare - job.spare.load(Ordering::Relaxed);
-            let not_gone = match gone.is_err() {
-                true => job.size.saturating_sub(there).saturating_sub(job.part_size),
-                false => 0,
+                .await?;
+            let Some(note) = noted else { continue };
+            let arrived = own_receipts(&note.taken, &there, parts);
+            let share = Share { root: named.clone(), ..Share::through(class, NotedIn::Rest { asked }, &note.taken) };
+            let job = Job::to_send(&upload.bundle, (note.size, part_size, parts), &whole, Some(&first), claimed(&note.taken, &there, parts), share);
+            let gone = self.send_parts(&job, &secret, &root, arrived, None, &mut tell).await;
+            // The hashes of this device's parts are in the note before the rest is completed, the ones of
+            // parts the service had already too, and whatever stopped the sending.
+            let taken = job.taken.lock().expect("a lock nobody panics in").clone();
+            let Some(mut note) = self.change_rest(class, &upload.bundle, &named, |note| note.taken.extend(taken.clone())).await? else {
+                // Another program began another rest, or this one is over.
+                match gone {
+                    Err(Error::Store(why)) => return Err(Error::Store(why)),
+                    _ => continue,
+                }
             };
-            if (not_gone, twice) != (0, 0) {
-                self.rest_bytes(class, job.bundle, before + missing.saturating_sub(not_gone) + twice).await?;
-            }
             let sent = match gone {
-                Ok(()) => self.api.complete_rest(&upload.bundle).ask(&self.transport).await,
+                Ok(()) => {
+                    if own_digest(&note.taken, parts).is_none() {
+                        let again = hashes_again(&job, &note.taken, &secret, &root).await?;
+                        match self.change_rest(class, &upload.bundle, &named, |note| note.taken.extend(again.clone())).await? {
+                            Some(now) => note = now,
+                            None => continue,
+                        }
+                    }
+                    self.api.complete_rest(&upload.bundle).ask(&self.transport).await
+                }
                 Err(failed) => Err(failed),
             };
             match sent {
-                Ok(_) => {
-                    // The service holds every part: the root has done its work.
-                    self.store.remove(root_name).await.map_err(Error::Store)?;
+                Ok(answered) if answered.id != upload.bundle => return Err(answered_about_another(&upload.bundle, &answered.id)),
+                Ok(answered) => {
+                    self.rest_is_own(class, &note, &answered, (&whole, &first), &secret).await?;
                     tell(Progress::Whole);
                     return Ok(RestOutcome::Arrived);
                 }
                 Err(Error::NotFound) => return self.rest_gone(class, &upload.bundle).await,
-                Err(Error::Refused(refusal)) if refusal.is("rest_not_uploading") => continue,
+                // Whole already, or given up; or parts of it went with an upload another program's
+                // registration took the place of.
+                Err(Error::Refused(refusal)) if refusal.is("rest_not_uploading") || refusal.is("parts_missing") => continue,
+                Err(Error::NotSetUp(why)) if why == NO_MORE => return Ok(RestOutcome::Refused),
                 Err(other) => return Err(other),
             }
         }
@@ -1116,10 +1659,87 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
         ))
     }
 
+    /// Whether the note of `bundle`'s rest becomes another than the one that was `found`, or the service has a
+    /// rest of it, while this program looks a few times.
+    async fn rest_changes(&self, class: Class, bundle: &str, found: &Option<Zeroizing<Vec<u8>>>) -> Result<bool, Error> {
+        for look in 0..LOOKS {
+            wait_for_look(look);
+            let held = self.api.bundle(bundle).ask(&self.transport).await?;
+            if held.rest.is_some_and(|rest| rest.state != "refused") || self.rest_note(class, bundle).await?.1 != *found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A rest to begin after the one `before` it, with a root drawn for it, not yet registered; `None` where
+    /// a device begins no more of them by itself.
+    fn new_rest(&self, kept: &Kept, upload: &Upload, (whole, first): (&Chain, &Chain), secret: &Secret, before: &RestNote, asked: bool) -> Result<Option<RestNote>, Error> {
+        if before.begun >= RESTS && !asked {
+            return Ok(None);
+        }
+        let root = Zeroizing::new(Seeds::System.draw("the root of the rest of a key bundle"));
+        let size = {
+            let maker = KeyMaker::new(whole, secret, Seeds::for_bundle(&root, whole, secret)).map_err(Error::Unusable)?;
+            KeyMaker::size(&maker.rest(first).map_err(Error::Unusable)?)
+        };
+        if upload.size + size > kept.limits.bundle_bytes {
+            return Err(Error::Unusable(format!(
+                "the keys would be {} bytes in all and the backend takes {}",
+                upload.size + size,
+                kept.limits.bundle_bytes
+            )));
+        }
+        Ok(Some(RestNote {
+            bundle: upload.bundle.clone(),
+            size,
+            refused: before.refused,
+            seeds: SEEDS,
+            begun: if asked { 1 } else { before.begun + 1 },
+            bytes: if asked { 0 } else { before.bytes },
+            root: RestRoot(Some(*root)),
+            ..RestNote::default()
+        }))
+    }
+
+    /// The service says the rest of `held` is whole: it is this device's only where it is made of this
+    /// device's parts, every one of them, by the digest of their hashes (or where this device looked at that
+    /// before, and noted it). Hashes that the note lacks are made again from its root, and nothing is sent.
+    /// The error otherwise, and the rest is not taken as arrived.
+    async fn rest_is_own(&mut self, class: Class, note: &RestNote, held: &Bundle, (whole, first): (&Chain, &Chain), secret: &Secret) -> Result<(), Error> {
+        let said = held.rest.as_ref().and_then(|rest| rest.digest.clone());
+        let own = match (own_digest(&note.taken, note.parts), &note.root.0) {
+            (Some(own), _) => Some(own),
+            (None, Some(root)) => {
+                let rest = held.rest.as_ref().ok_or_else(|| no_rest(&held.id))?;
+                let (part_size, parts) = cut(note.size, held.part_size, rest.parts)?;
+                let job = Job::to_make(&held.id, (note.size, part_size, parts), whole, Some(first));
+                let taken = hashes_again(&job, &note.taken, secret, root).await?;
+                self.change_rest(class, &held.id, &root_id(root), |note| (note.part_size, note.parts, note.taken) = (part_size, parts, taken.clone())).await?;
+                own_digest(&taken, parts)
+            }
+            (None, None) if note.over == whole.id() => return Ok(()),
+            // 0.1.0a7 noted no hashes, took the root away once the service had the rest it completed, and noted
+            // the end after that: stopped between the two, it left this. (A note of this version has the
+            // hashes or the root for as long as the rest is not over.)
+            (None, None) if note.parts > 0 => {
+                log::info!(target: logs::SETUP, "The rest of this device's keys arrived under an earlier version of the library, which was stopped before it noted that.");
+                return Ok(());
+            }
+            (None, None) => None,
+        };
+        match own.is_some() && own == said {
+            true => Ok(()),
+            false => Err(Error::Backend(format!("the service says the rest of the bundle {} has arrived, but not with the parts this device made; it is not taken for this device's", held.id))),
+        }
+    }
+
     /// What the service holds of the account's keys, for showing: whether they are this
     /// device's, whether they are whole for its release, and how far a rest has got.
-    /// `None` when the account has no ready bundle. Asks the service once and changes
-    /// nothing.
+    /// This device's bundle, asked after by its id, where it has one noted: `None` where the service holds
+    /// it no more. With none noted, the account's one of the class, which is then another device's, or
+    /// `None` (also where the account holds several of other devices', none of which is to be told from
+    /// the others). Asks the service once and changes nothing.
     pub async fn keys_held(&self) -> Result<Option<Held>, Error> {
         let kept = self.store.get(&self.kept_as(store::RELEASE)).await.map_err(Error::Store)?;
         let kept = kept.and_then(|text| serde_json::from_slice::<Kept>(&text).ok());
@@ -1130,18 +1750,26 @@ impl<T: AsyncTransport, S: AsyncStore> Core<T, S> {
                 "a readable note of the release is not there; run the set-up".into(),
             ));
         };
-        let current = match self
-            .api
-            .current_bundle_of(class.name())
-            .ask(&self.transport).await
-        {
-            Ok(bundle) => bundle,
-            Err(Error::NotFound) => return Ok(None),
-            Err(other) => return Err(other),
-        };
         // This device's by its note of the key in use, and by nothing less. (What can't be read is the error,
         // and never taken for a bundle of somebody else's.)
         let upload = self.in_use_bundle(class).await?;
+        // Where it has one, its own and nothing else: gone, it holds none of this device's. (An answer about
+        // another bundle is the error.)
+        let current = match &upload {
+            Some(own) => match self.api.bundle(own).ask(&self.transport).await {
+                Ok(held) if held.id != *own => return Err(answered_about_another(own, &held.id)),
+                Ok(held) if held.state == "ready" && !held.standby => held,
+                Ok(_) | Err(Error::NotFound) => return Ok(None),
+                Err(other) => return Err(other),
+            },
+            // With none of its own, the account's one, which is another device's.
+            None => match self.api.current_bundle_of(class.name()).ask(&self.transport).await {
+                Ok(bundle) => bundle,
+                Err(Error::NotFound) => return Ok(None),
+                Err(Error::Refused(refusal)) if refusal.is("update_needed") => return Ok(None),
+                Err(other) => return Err(other),
+            },
+        };
         let rest = current.rest.as_ref();
         let arrived: Vec<u32> = rest
             .map(|rest| receipts(&rest.arrived, rest.parts))

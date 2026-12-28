@@ -40,7 +40,9 @@ interface Ended {
 
 /** A program at a terminal of its own, which asks for the display unless `env` says otherwise. */
 async function atATerminal(source: string, script: [string, string][] = [], env: Record<string, string | undefined> = {}, prompt = false, columns = prompt ? 200 : 80): Promise<Ended> {
-  const clean = { ...process.env, TERM: 'xterm-256color', CI: undefined, NO_COLOR: undefined, BLINDAPI_PROGRESS: '1', NODE_TEST_CONTEXT: undefined, ...env };
+  // (Without its history: Node 26's own prompt doesn't end at `.exit` where it keeps one and
+  // something is still to do. And a test writes nothing into the history of whoever runs it.)
+  const clean = { ...process.env, NODE_REPL_HISTORY: '', TERM: 'xterm-256color', CI: undefined, NO_COLOR: undefined, BLINDAPI_PROGRESS: '1', NODE_TEST_CONTEXT: undefined, ...env };
   const words = [path.join(PACKAGE, 'test/at-a-terminal.py'), String(columns), JSON.stringify(script), process.execPath, ...(prompt ? ['--import', programFile(source), '-i'] : [programFile(START + source)])];
   return JSON.parse((await run('python3', words, { env: clean as NodeJS.ProcessEnv, timeout: 30_000 })).stdout) as Ended;
 }

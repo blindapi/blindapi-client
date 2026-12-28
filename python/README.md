@@ -6,8 +6,9 @@ The Python client for [BlindAPI](https://blindapi.ai): models that run in the cl
 - **Tacet** finds personal and health information in a text. The cloud never sees the text.
 - **Heron** finds the named entities in a text: people, organizations, places and more. The cloud never sees the text.
 - **Cascade** sorts a text into labels of your own. The cloud never sees the text, and your labels stay on your device.
+- **Amber** turns a text into a vector, for searching and comparing texts by meaning. The cloud never sees the text.
 
-Access to the service is by request. An account works once it has been switched on for the service; until then its requests are refused.
+Make an account at [app.blindapi.ai](https://app.blindapi.ai/register) with your Google account, and add funds there: requests are paid from the account's balance. Then sign this device in (below), or make an API key in the app for a program that runs by itself.
 
 ## Install
 
@@ -43,17 +44,17 @@ client = BlindAPI("https://api.example", api_key=os.environ["BLINDAPI_API_KEY"])
 
 What the program passes comes first, then `BLINDAPI_API_KEY`, then `BLINDAPI_TOKEN`; passing both `api_key` and `token` is an error, and so is an empty one or a key that isn't one. A key goes only to the service the program names, never to the one a folder was signed in to. The key is never logged or shown. A key the service no longer takes raises `ApiKeyError`, which says whether it was revoked, has run out or isn't known, and where to make a new one. `client.sign_out()` doesn't end a key, since other programs may use it: revoke it in the app. The `blindapi` command takes `BLINDAPI_API_KEY` too.
 
-The device's secret key lives in its folder, `BLINDAPI_HOME`. On a machine that starts anew each time, such as a container, give that folder a volume that stays. Otherwise every start makes and sends all of the device's keys again, which takes minutes, and the log warns of it. With Docker, for example:
+The device's secret key lives in its folder, `BLINDAPI_HOME`. On a machine that starts anew each time, such as a container, give that folder a volume that stays. Otherwise every start makes and sends all of the device's keys again, which takes minutes, and counts as another machine of the account's (below). With Docker, for example:
 
 ```sh
 docker run -e BLINDAPI_API_KEY -e BLINDAPI_HOME=/data/blindapi -v blindapi:/data/blindapi your-image
 ```
 
-For now one API key serves one machine, unless the machines share one store (below): two machines with folders of their own take each other's keys away.
+One API key may serve several machines, each with a folder of its own: each keeps its own keys beside the others', up to five machines for each kind of model. Past that, the one unused longest makes room, but never one used in the last day: then a sixth is refused (`RefusedError`, `too_many_machines`) until one has been idle for a day. Machines that share one store (below) are one device and count once. Set a new folder or store up once for each kind of model you use before several programs start on it, so that they don't each send keys of their own. A folder or a store belongs to one credential at a time: sign every program that shares it with the same API key, or with the same sign-in. Signing in again on a folder (`client.sign_in()` or `blindapi sign-in`) ends the sign-in it had, and the device goes on with its keys; one that goes from a sign-in to an API key, or back, makes and sends new keys. To replace an API key, revoke the old one in the app before you use the new one.
 
 ### A store of your own
 
-On a platform whose disk is wiped at every restart, such as Heroku, a folder loses the device's secret key, and every start makes and sends all of its keys again; past a few times a month the service then stops taking them. Give the client a store of your own instead, a database, Redis or a bucket, and the device keeps its secret key, its counts and everything else there:
+On a platform whose disk is wiped at every restart, such as Heroku, a folder loses the device's secret key, and every start makes and sends all of its keys again and counts as another machine: a sixth start within a day is refused (`too_many_machines`). Give the client a store of your own instead, a database, Redis or a bucket, and the device keeps its secret key, its counts and everything else there:
 
 ```python
 # Everything goes into the store sealed with BLINDAPI_STORE_KEY; the API key signs the calls.
@@ -61,9 +62,16 @@ store = PostgresStore(os.environ["DATABASE_URL"])
 with BlindAPI("https://api.example", store=store) as client:
 ```
 
-A store is any object with four methods: `get(name)`, `put(name, value)`, `remove(name)` and `compare_and_set(name, expected, value)`. The last keeps `value` only if what is there is `expected` byte for byte (`None` for nothing), in one step that no other write comes between, and says whether it did. The library counts what it sends under a key through it, so that two programs on one store never count short; a store without it is refused. Two more promises the library can't check, and depends on: `get` sees every write that has completed, from any program, so never a replica or a cache that lags behind (DynamoDB only with consistent reads, Redis only from its primary); and `compare_and_set` is one step for each name. The largest thing a store holds is a model's file of about 50 MB, which rules out stores with small limits on one value. For Postgres:
+A store is any object with four methods: `get(name)`, `put(name, value)`, `remove(name)` and `compare_and_set(name, expected, value)`. The last keeps `value` only if what is there is `expected` byte for byte (`None` for nothing), in one step that no other write comes between, and says whether it did. The library counts what it sends under a key through it, so that two programs on one store never count short; a store without it is refused. Two more promises the library can't check, and depends on: `get` sees every write that has completed, from any program, so never a replica or a cache that lags behind (DynamoDB only with consistent reads, Redis only from its primary); and `compare_and_set` is one step for each name. It has to hold values of up to 100 MB, which rules out stores with small limits on one value. For Postgres:
 
 ```python
+import os
+import sys
+from typing import Optional
+
+from blindapi import BlindAPI
+
+
 class PostgresStore:
     # One table: CREATE TABLE blindapi (name text PRIMARY KEY, value bytea NOT NULL).
     def __init__(self, url: str):
@@ -151,7 +159,7 @@ logging.getLogger("blindapi").setLevel(logging.WARNING)
 
 No level logs your keys, your token, the text you send or anything that comes back.
 
-**End your session when you are done.** A request opens a session, and an open session keeps a machine running for you until it has been idle for some minutes. Leaving the `with` block ends it; outside one, `client.close()` or `client.sessions.end()` does. A session your program opened is also ended when the program exits. If this device's keys are still being sent then, the session ends first. With `progress=True` the program stays until they are there and shows how far they are, and Ctrl-C ends that wait at once; without it, the program doesn't wait. Either way what has arrived stays, and the next run carries on where it stopped. An account has one session at a time: a program that signs in again is a device of its own, and its request is refused (`session_on_another_device`) until the other device's session has ended, by itself after some idle minutes or by leaving the `with` block there, or `client.close()`.
+**End your session when you are done.** A request opens a session, and an open session keeps a machine running for you until it has been idle for some minutes. Leaving the `with` block ends it; outside one, `client.close()` or `client.sessions.end()` does. `client.sessions.follow(session)` and `client.sessions.end(session)` take only a session of this device's: another device's is refused (`RefusedError`, `keys_not_ours`), and nothing of it is ended. A session your program opened is also ended when the program exits. If this device's keys are still being sent then, the session ends first. With `progress=True` the program stays until they are there and shows how far they are, and Ctrl-C ends that wait at once; without it, the program doesn't wait. Either way what has arrived stays, and the next run carries on where it stopped. Each device has a session of its own, and an account as many at once as the service allows: past that a request is refused (`too_many_sessions`) until another device's session has ended, by itself after some idle minutes or by leaving the `with` block there, or `client.close()`. Signing in again on the same folder is still the same device; any other new sign-in is a device of its own.
 
 Nothing has to be set up by hand. The first request to a model sets this device up for it: the device makes its secret key, keeps it in `~/.blindapi`, and sends the service the keys it computes with. That first request takes a while; requests after it take seconds. If you don't use this device for a long time, the service deletes its keys. The next request then says so, makes new ones and sends them by itself. A session can take a while to be ready too, and its first line says what the wait is. A program that shows progress its own way is told the same things through two callbacks (`progress.describe()` and `session.describe()` are the lines; `session.cold_start` is the wait's explanation if you follow a session yourself):
 
@@ -171,8 +179,8 @@ You can also set a device up ahead of time:
 ```python
 # This device keeps its secret key in ~/.blindapi. The key never leaves it.
 client = BlindAPI("https://api.example")
-# Once per device, and safe to run again: it carries on where it stopped. A
-# terminal shows how far it is.
+# Once per device, and safe to run again: it carries on where it stopped. With
+# progress=True a terminal shows how far it is.
 client.device.set_up(models=["scribe"])
 ```
 
@@ -404,12 +412,12 @@ Several programs on one computer may use the same `~/.blindapi` at once: the dev
 
 ## Errors
 
-Every error of the service or of a request is a `BlindAPIError`; a wrong argument raises Python's own `ValueError`. `RefusedError` carries the service's `code`, which is what a program reads (`not_granted` for an account that has not been switched on yet); `NotSignedInError`, `NotSetUpError`, `UnreachableError` and `ServerError` say what to do next by their names. `CapacityError`, a kind of `ServerError`, means the service had no machine for your session and stopped looking: what was uploaded is still there, so try again after a while. `KeyRetiredError` means this device stopped using one of its secret keys in the middle of a request: the next request makes a new one first, by itself, and is then answered. What a device can refuse by itself, such as a text too long or labels it was never taught, is refused before it is sent and before a session is opened (the first use of a model sets the device up first).
+Every error of the service or of a request is a `BlindAPIError`; a wrong argument raises Python's own `ValueError`. `RefusedError` carries the service's `code`, which is what a program reads (`not_granted` for an account that wasn't made at app.blindapi.ai); `NotSignedInError`, `NotSetUpError`, `UnreachableError` and `ServerError` say what to do next by their names. `CapacityError`, a kind of `ServerError`, means the service had no machine for your session and stopped looking: what was uploaded is still there, so try again after a while. `KeyRetiredError` means this device stopped using one of its secret keys in the middle of a request: the next request makes a new one first, by itself, and is then answered. What a device can refuse by itself, such as a text too long or labels it was never taught, is refused before it is sent and before a session is opened (the first use of a model sets the device up first).
 
 ## The source
 
-Everything this package does on your device can be read. Its source, Python and Rust, is at [github.com/blindapi/blindapi-client/tree/v0.1.0a7](https://github.com/blindapi/blindapi-client/tree/v0.1.0a7), the tag the package was built from, and in the source distribution on PyPI. `blindapi --version` names the commit. What you may do with the source is in `LICENSE`.
+Everything this package does on your device can be read. Its source, Python and Rust, is at [github.com/blindapi/blindapi-client/tree/v0.1.0a8](https://github.com/blindapi/blindapi-client/tree/v0.1.0a8), the tag the package was built from, and in the source distribution on PyPI. `blindapi --version` names the commit. What you may do with the source is in `LICENSE`.
 
 ## Changes
 
-What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a7/CHANGELOG.md).
+What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a8/CHANGELOG.md).

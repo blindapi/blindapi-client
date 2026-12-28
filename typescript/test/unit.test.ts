@@ -31,7 +31,8 @@ import {
 } from 'blindapi';
 import type { Session } from 'blindapi';
 
-import { CLIENT, PACKAGE, lowLevel, scratch, startProgram } from './support.ts';
+import { FakeService } from './fake-service.ts';
+import { CLIENT, E2E, PACKAGE, lowLevel, scratch, startProgram } from './support.ts';
 
 // Made up: no service gave this out.
 const TOKEN = 'a-made-up-token-4f1c9a';
@@ -72,11 +73,16 @@ test('plain http is taken for this machine only, and the token goes only where i
 });
 
 test('a session that got no machine is an error of its own', async () => {
-  const failed = { id: 'a-made-up-session', state: 'failed', revision: 2, reason_kind: 'capacity', created_at: '2026-01-01T00:00:00Z' };
-  const client = new BlindAPI({ baseUrl: 'http://127.0.0.1:9', token: TOKEN, store: new MemoryStore(), fetch: canned(201, failed).send });
+  // (On a device that is set up: one that is not has no keys for a session to be with, and asks for none.)
+  const service = new FakeService(fs.readFileSync(path.join(E2E, 'params.txt'), 'utf8'), undefined, fs.readFileSync(path.join(CLIENT, 'page/tests/fixtures/client-model.bin')));
+  const client = new BlindAPI({ baseUrl: service.base, token: TOKEN, store: new MemoryStore(), fetch: service.fetch });
+  await client.device.setUp({ models: ['scribe'] });
+  service.rewrite = (body) => {
+    if ('revision' in body && 'state' in body) Object.assign(body, { state: 'failed', reason_kind: 'capacity' });
+  };
   // A program that handles what goes wrong on the service's side handles this too.
   await assert.rejects(
-    lowLevel(client.tacet, (device) => device.session(undefined)),
+    lowLevel(client.scribe, (device) => device.session(undefined)),
     (failure: Error) => failure instanceof CapacityError && failure instanceof ServerError && /capacity problem on our side/.test(failure.message),
   );
 });
@@ -328,6 +334,17 @@ test('a text result with a stretch unchecked is never clean, and Heron names its
 const lines = (source: string) => source.split('\n').map((line) => line.trim()).filter(Boolean);
 const examples = fs.readdirSync(path.join(PACKAGE, 'examples')).map((name) => fs.readFileSync(path.join(PACKAGE, 'examples', name), 'utf8'));
 const blocks = (language: string) => [...fs.readFileSync(path.join(PACKAGE, 'README.md'), 'utf8').matchAll(new RegExp('```' + language + '\\n(.*?)```', 'gs'))].map((match) => match[1]!);
+
+test("the README's links name the tag of this version, as the changelog's newest heading says", () => {
+  // The heading pairs the two packages' versions: "## 0.1.0a7 (Python), 0.1.0-alpha.5 (npm)".
+  const changes = fs.readFileSync(path.join(CLIENT, 'CHANGELOG.md'), 'utf8');
+  const [, python, npm] = /^## (\S+) \(Python\), (\S+) \(npm\)$/m.exec(changes) ?? [];
+  const version = (JSON.parse(fs.readFileSync(path.join(PACKAGE, 'package.json'), 'utf8')) as { version: string }).version;
+  assert.equal(npm, version, "the changelog's newest heading names another npm version than package.json");
+  const tags = [...fs.readFileSync(path.join(PACKAGE, 'README.md'), 'utf8').matchAll(/blindapi-client\/(?:tree|blob)\/(v[^/)\]\s]+)/g)].map((match) => match[1]);
+  assert.ok(tags.length > 0);
+  assert.deepEqual([...new Set(tags)], [`v${python}`]);
+});
 
 test('every block of the README is a stretch of the examples', () => {
   const sources = examples.map((example) => lines(example).join('\n'));

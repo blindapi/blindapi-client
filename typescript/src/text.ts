@@ -84,7 +84,7 @@ export class TextModel<Label extends string = string> extends Model {
    * answer, or use `found.redacted`, which marks what was not checked.
    *
    * `onProgress` hears how far the text has got. `session` is the session to use; without
-   * it the account's open one is, and is waited for. A text too long for one call throws
+   * it this device's open one is, and is waited for. A text too long for one call throws
    * `UnusableError` before a session is asked for or any of the text is sent: send it as
    * several texts. A network or server failure rejects, and the text may be sent again after
    * it.

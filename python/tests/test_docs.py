@@ -101,3 +101,15 @@ def test_no_example_needs_the_log_to_show_what_it_does():
     """A terminal shows it by itself (test_at_a_terminal.py)."""
     for example in EXAMPLES:
         assert example.name == "docs.py" or "logging" not in example.read_text(), example.name
+
+
+def test_the_readme_links_name_the_tag_of_this_version():
+    """The heading pairs the two packages' versions ("## 0.1.0a7 (Python), 0.1.0-alpha.5
+    (npm)"); every link of the README to the public repository names the Python one's tag."""
+    client = HERE.parent
+    newest = re.search(r"^## (\S+) \(Python\), (\S+) \(npm\)$", (client / "CHANGELOG.md").read_text(), re.M)
+    assert newest, "the changelog has no heading that names both versions"
+    version = re.search(r'^version = "([^"]+)"', (HERE / "pyproject.toml").read_text(), re.M)
+    assert version and newest[1] == version[1], "the changelog's newest heading names another version than pyproject.toml"
+    tags = set(re.findall(r"blindapi-client/(?:tree|blob)/(v[^/)\]\s]+)", (HERE / "README.md").read_text()))
+    assert tags == {f"v{version[1]}"}, tags

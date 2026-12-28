@@ -111,6 +111,11 @@ impl<T: Transport, S: Store> Device<T, S> {
         finished(self.0.begin_sign_in(name))
     }
 
+    /// See [`Core::keep_sign_in`].
+    pub fn keep_sign_in(&mut self) -> Result<Option<String>, Error> {
+        finished(self.0.keep_sign_in())
+    }
+
     /// See [`Core::finish_sign_in`]. It waits where it stands between two asks; `tell`
     /// hears the seconds the code still works for.
     pub fn finish_sign_in(&mut self, offer: &SignInOffer, tell: impl FnMut(u64)) -> Result<SignedIn, Error> {
@@ -144,6 +149,12 @@ impl<T: Transport, S: Store> Device<T, S> {
     /// See [`Core::current_session`].
     pub fn current_session(&self) -> Result<Option<Session>, Error> {
         finished(self.0.current_session())
+    }
+
+    /// See [`Core::hold_bundle_for_tests`]: in a build with the `test-only` feature alone.
+    #[cfg(feature = "test-only")]
+    pub fn hold_bundle_for_tests(&mut self, bundle: &str) {
+        self.0.hold_bundle_for_tests(bundle)
     }
 
     /// See [`Core::open_session`].

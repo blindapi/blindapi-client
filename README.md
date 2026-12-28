@@ -45,7 +45,6 @@ All three packages run the same Rust code. The Python and TypeScript parts hand 
 | The public keys are made and sent | [crypto/src/keys.rs](crypto/src/keys.rs), [sdk/src/upload.rs](sdk/src/upload.rs) | `KeyMaker`, `send_bundle` |
 | Keys are kept on a computer | [sdk/src/native.rs](sdk/src/native.rs) | `Folder`: `~/.blindapi`, on macOS and Linux for your user alone (0700, files 0600), not encrypted on the disk |
 | Keys are kept in a browser | [typescript/src/browser.ts](typescript/src/browser.ts) | `IndexedDBStore`: encrypted under a key the browser won't export (one left by an older version is encrypted when it is next read) |
-| Keys are kept in a store of your own | [sdk/src/own.rs](sdk/src/own.rs), [python/blindapi/store.py](python/blindapi/store.py) | `StoreKey`, `Sealed`: each thing sealed with XChaCha20-Poly1305 under `BLINDAPI_STORE_KEY`, its name bound in |
 | The limits on a key | [sdk/src/tally.rs](sdk/src/tally.rs) | `PAGE_BUDGET`, `RELEASE_BUDGET`, `FAILED_REPLIES` |
 | A key is replaced | [sdk/src/rotation.rs](sdk/src/rotation.rs), [sdk/src/rotation.md](sdk/src/rotation.md) | `Core::renew` |
 | Keys the service no longer has are made anew | [sdk/src/gone.rs](sdk/src/gone.rs) | `Core::mend` |
@@ -62,7 +61,6 @@ The tests in `sdk/tests` run the library against a service that lies: forged rep
 - **A site you shouldn't trust.** The device holds what it types to these places: a saved login (the user name too) goes only to the site it was saved for; a card's number and code only to the site they are typed on and where that page's form or button sends them; a password, card number or security code never into an address; and nothing over plain http, except to your own computer. Anything else, such as an email address, may go to any https site that a form sends it to. The device checks this before it presses a button. While `run` works on a task on Playwright, it checks it again for each form and link as it leaves the browser. That second check also stops a form that names no method when it would put one of those three into the address, which the check before the press can't tell. In a loop of your own that leaves out `task.guard`, or with a browser driver that has no `guard`, there is only the check before the press, and such a form isn't stopped. No check here can stop a page's own script from reading a value as soon as it is typed and sending it in a way of its own, or from lying about a field: whether you can see it, what kind it is, where its form goes. Which site a field is on, the browser says and not the page, and nothing is typed into a frame of another site than the page's. A site is told by its address, so a page that a site serves for somebody else under its own address counts as that site's. A text is written into the very field that was looked at, not typed to wherever the focus is. A browser driver of your own has to do the same, and to say which frames a control is in (`Looked`). Without the second, no login and no card is typed, and other details may be typed into a frame of another site. The device also doesn't see where a site's answer sends a form on to, what a service worker of the site sends, or what a route that your program adds meanwhile answers first. The rules hold a page to its markup, not to its intentions, so only save details for sites you trust with them.
 - **What the traffic itself says.** The service sees when requests come, how many there are and how large they are. How many pages a form takes depends on what the replies said, and the service computes the replies. A mode that is meant to give form tasks the same number and size of requests is in [sdk/src/shape.rs](sdk/src/shape.rs), with what it doesn't cover; it is off unless a program asks for it.
 - **Your own device.** Whoever can read your files or run code as you can read your keys.
-- **A store of your own.** Whoever has both its contents and the store key can read your keys. A store that gives back an older value it once held can let a key be used past its limit; [sdk/src/own.rs](sdk/src/own.rs) says what a store has to promise.
 - **What your program does with a result.** Don't send results back to the service or let it see which requests you repeat. [sdk/src/unanswered.md](sdk/src/unanswered.md) explains why.
 
 [SECURITY.md](SECURITY.md) says how to report a problem.
@@ -88,23 +86,14 @@ These builds are made with the feature `test-only`, which lets in small made-up 
 **What you have to build.** The compiled Rust in the wheels, and the WebAssembly and JavaScript in the npm package:
 
 ```sh
-git clone --branch v0.1.0a7 https://github.com/blindapi/blindapi-client && cd blindapi-client
+git clone --branch v0.1.0a8 https://github.com/blindapi/blindapi-client && cd blindapi-client
 ci/build-release.sh ../built            # everything; needs a Mac, rustup, uv and Node
 shasum -a 256 ../built/*.whl ../built/*.tar.gz ../built/*.tgz
 ```
 
 `ci/build-release.sh ../built npm` builds the npm package alone. The versions of the compiler and the packaging tools are fixed in the repository, and every date is the commit's, so that the same commit gives the same files.
 
-**What we compared.** We built all six files of 0.1.0a7 and 0.1.0-alpha.5 twice from the tag `v0.1.0a7`, in two clones in different folders on one Apple silicon Mac (macOS 26.6.2, Xcode 27.2, Node 24.18.0, npm 11.16.0). The two builds are the same, byte for byte. Nobody has built them on a second machine yet. If yours differ, please tell us, with the versions you used. These are the SHA-256 of our builds:
-
-| File | SHA-256 |
-|---|---|
-| `blindapi-0.1.0a7-…-macosx_11_0_arm64.whl` | `6b8bc458865833d94a03ffc86f804d447877601c1b813f46e45cf2d7a5b8d6a8` |
-| `blindapi-0.1.0a7-…-macosx_10_12_x86_64.whl` | `c59d3936760d36136088221352b83153073aa57d33f38b299a51876f5a33afeb` |
-| `blindapi-0.1.0a7-…-manylinux_2_17_aarch64.whl` | `3e4732c1cd4d0bbd876bc6fbaf2e83cc558949c0d444002fa60f3949b6d6573d` |
-| `blindapi-0.1.0a7-…-manylinux_2_17_x86_64.whl` | `a3fa6e6857b81638c0e35d2621a94864f78ba35fb5f9d8add1ee4f0552d4bd83` |
-| `blindapi-0.1.0a7.tar.gz` | `7fb79bf0897c4055ff74de6bf766f47ccd5016870b5ef06c9baef6eed36746f1` |
-| `blindapi-0.1.0-alpha.5.tgz` | `250f69eab636481607d94e3ea23428f93baaf82b79a9cf4126af7437378f8b90` |
+What we compared for this release is written here once its packages are built from the tag.
 
 ## Check it with your coding agent
 

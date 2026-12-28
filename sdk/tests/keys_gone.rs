@@ -550,8 +550,11 @@ fn a_session_that_ends_because_the_keys_expired_is_mended_like_one_that_is_refus
     fake.state.borrow_mut().knobs.ends_for = None;
     assert_eq!(mend(&mut device, "bundle_expired", NOW), Ok(Mend::SendKeys));
     device.set_up_by_itself(|_| {}).unwrap();
-    device.session(|_| {}).unwrap();
+    let session = device.session(|_| {}).unwrap();
+    device.end(&session).unwrap();
 
+    // (A session of its own, that ends while it starts: one that is over when it is asked for is no
+    // answer to that.)
     fake.state.borrow_mut().knobs.ends_for = Some("keys_removed");
     let ended = used.program().session(|_| {});
     assert!(matches!(&ended, Err(Error::Server(why)) if why.contains("were deleted") && why.contains("The next request makes and sends new ones")), "{ended:?}");
@@ -629,11 +632,9 @@ fn a_device_that_changes_its_account_sends_keys_to_the_new_one() {
 /// the device made new keys.)
 #[test]
 fn a_device_back_in_an_account_with_other_keys_sends_its_own_before_a_page() {
-    for (how, older) in [("back in the first account", false), ("another device's keys", false), ("back in the first account", true), ("another device's keys", true)] {
+    for how in ["back in the first account", "another device's keys"] {
         let used = Used::new();
         let fake = &used.bench.fake;
-        // A server from before sessions said which bundle they are with: the device asks.
-        fake.state.borrow_mut().knobs.sessions_name_no_bundle = older;
         match how {
             "back in the first account" => {
                 let first = fake.change_account(Account::default());
@@ -649,12 +650,11 @@ fn a_device_back_in_an_account_with_other_keys_sends_its_own_before_a_page() {
         assert!(said.iter().any(|progress| matches!(progress, Progress::KeyRetired(_))), "{how}: {said:?}");
         used.page(&mut device, &session);
         assert_eq!((used.count().pages, used.count().failed, used.count().retired), (1, 0, None), "{how}");
-        // And the next session sends nothing, and asks for no bundle where its answer names one.
+        // And the next session sends nothing, and asks after no bundle: its answer names this device's.
         let mark = fake.log().len();
         assert!(used.session(&mut used.program(), NOW + 120).unwrap().1.is_empty());
         assert_eq!(used.sent(mark), (0, 0), "{how}");
-        let asked = fake.since(mark).iter().filter(|call| call.contains("bundles/current")).count();
-        assert_eq!(asked, older as usize, "{how} {older}");
+        assert!(!fake.since(mark).iter().any(|call| call.contains("/bundles/")), "{how}: {:?}", fake.since(mark));
         // The session was asked for with this device's bundle named.
         assert!(fake.state.borrow().knobs.named.as_deref() == fake.current_id().as_deref(), "{how}");
     }
@@ -662,11 +662,11 @@ fn a_device_back_in_an_account_with_other_keys_sends_its_own_before_a_page() {
 
 /// Whatever session a page goes to, it is looked at before anything is counted or sealed: one the caller
 /// holds from elsewhere (another folder's, found as the account's open one), one whose later answers name
-/// other keys than its first, and one of a service that says nothing and whose account then holds none.
-/// None of them gets a page, and no count moves.
+/// other keys than its first, and one that names no keys at all, held from a service that said nothing of
+/// them. None of them gets a page, and no count moves.
 #[test]
 fn a_page_goes_to_no_session_with_other_keys_however_the_caller_came_by_it() {
-    for how in ["the account's open session, with another device's keys", "keys that change while it starts", "a service that says nothing, and no keys"] {
+    for how in ["the account's open session, with another device's keys", "keys that change while it starts", "a session that names no keys"] {
         let used = Used::new();
         let fake = &used.bench.fake;
         let mut device = used.program();
@@ -674,23 +674,25 @@ fn a_page_goes_to_no_session_with_other_keys_however_the_caller_came_by_it() {
             "the account's open session, with another device's keys" => {
                 let session = device.session(|_| {}).unwrap();
                 fake.replace_bundle();
-                // (Asked for as it is now: the service names the other keys.)
-                let mut held = device.current_session().unwrap().unwrap();
+                // (Asked for as it is now, by a program that names no keys of its own and so is given the
+                // account's: the service names the other keys.)
+                let stranger = shared::program(fake, &Shared::default(), None);
+                let mut held = stranger.api().current_session().send(stranger.transport()).unwrap();
                 held.id = session.id.clone();
                 held
             }
             "keys that change while it starts" => {
-                *fake.state.borrow().rewrite.borrow_mut() = Some(Box::new(|body: &mut serde_json::Value| {
-                    if body.get("bundle").is_some() && body["revision"].as_u64() > Some(1) {
-                        body["bundle"] = serde_json::json!("another device's");
-                    }
-                }));
-                device.session(|_| {}).unwrap()
+                // (No such session is handed to a caller: the wait takes no answer that names other keys.
+                // So the caller holds its own, as the service says it is now.)
+                let mut session = device.session(|_| {}).unwrap();
+                session.bundle = Some("another device's".into());
+                session
             }
             _ => {
-                fake.state.borrow_mut().knobs.sessions_name_no_bundle = true;
-                let session = device.session(|_| {}).unwrap();
-                fake.forget_current();
+                // (Nor one that names none. Here the account holds this device's keys all the while:
+                // that says nothing of whose session it is.)
+                let mut session = device.session(|_| {}).unwrap();
+                session.bundle = None;
                 session
             }
         };
@@ -724,13 +726,12 @@ fn a_session_refused_for_its_keys_is_ended_only_where_it_was_made_for_it() {
     }
 }
 
-/// A task that is over asks the service nothing: not even which keys the account holds, where its
-/// session doesn't say. (Each further ask of a task whose reply was dropped sent that lookup.)
+/// A task that is over asks the service nothing. (Each further ask of a task whose reply was dropped
+/// asked which keys the account holds, where its session didn't say.)
 #[test]
 fn a_task_that_is_over_asks_the_service_nothing() {
     let used = Used::new();
     let fake = &used.bench.fake;
-    fake.state.borrow_mut().knobs.sessions_name_no_bundle = true;
     let mut device = used.program();
     let session = device.session(|_| {}).unwrap();
     let all = pages();

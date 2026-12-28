@@ -70,8 +70,8 @@ def sign_in_shown(show) -> BlindAPI:
 def set_up() -> BlindAPI:
     # This device keeps its secret key in ~/.blindapi. The key never leaves it.
     client = BlindAPI("https://api.example")
-    # Once per device, and safe to run again: it carries on where it stopped. A
-    # terminal shows how far it is.
+    # Once per device, and safe to run again: it carries on where it stopped. With
+    # progress=True a terminal shows how far it is.
     client.device.set_up(models=["scribe"])
     return client
 

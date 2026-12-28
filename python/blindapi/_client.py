@@ -541,7 +541,7 @@ class Device:
         return self.rest
 
     def keys(self, model: Optional[str] = None) -> Optional[KeysHeld]:
-        """What the service holds of the account's keys for ``model`` (``"tacet"``), or
+        """What the service holds of this device's keys for ``model`` (``"tacet"``), or
         ``None`` when it holds none. Models that do different kinds of work have keys of
         their own; without ``model`` this is the first model set up in this program."""
         models = [model] if model else self._set_up or [Scribe.model]
@@ -553,18 +553,27 @@ class Device:
 
 
 class Sessions:
-    """The account's session: a machine that is ready for its requests.
+    """This device's session: a machine that is ready for its requests.
 
     A model's namespace opens one (``client.scribe.session()``), and its requests do so
     by themselves; these are for looking at the open one and ending it when the work is
-    done. An account has one at a time. An open session keeps a machine running, so end
-    it when you are done: ``client.sessions.end()``, or use the client in a ``with``
-    block, which ends it on the way out. One left alone ends after a few idle minutes.
+    done. Each device has one at a time for each kind of model, and an account as many
+    as the service allows (``RefusedError`` with ``too_many_sessions`` past that). An
+    open session keeps a machine running, so end it when you are done:
+    ``client.sessions.end()``, or use the client in a ``with`` block, which ends it on
+    the way out. One left alone ends after a few idle minutes.
     """
 
-    def __init__(self, native: _native.Device, ended_with_program: bool = False):
+    def __init__(
+        self,
+        native: _native.Device,
+        ended_with_program: bool = False,
+        devices: Sequence[_native.Device] = (),
+    ):
         self._native = native
         self._ended_with_program = ended_with_program
+        #: This device for each kind of model: each asks after the session on its own keys.
+        self._devices = list(devices) or [native]
         self.__opened: Optional[Session] = None
         #: The device whose request opened it: where a key change replaced the session on the
         #: way, that device knows which one stands for it now.
@@ -584,31 +593,49 @@ class Sessions:
             _ended_with_program[session.id] = self
 
     def _end_what_was_opened(self) -> None:
-        """End the session this client opened, if it is still the account's open one. It is
+        """End the session this client opened, if it is still this device's open one. It is
         forgotten only once that is done, so that a try that failed can be made again."""
         opened = self._opened
         if opened is None:
             return
-        current = self._native.current_session()
+        current = self._opened_by.current_session()
         if current is not None and current.id == self._opened_by.session_now(opened):
-            self._native.end(current)
+            self._opened_by.end(current)
         self._opened = None
 
     def current(self) -> Optional[Session]:
-        """The account's open session, if it has one. Starts nothing."""
-        return self._native.current_session()
+        """This device's open session, if it has one. Starts nothing. Each kind of model
+        has keys of its own, so this asks first for the one a request of this client
+        opened, then for the others."""
+        first = self._opened_by
+        for device in [first, *(device for device in self._devices if device is not first)]:
+            session = device.current_session()
+            if session is not None:
+                return session
+        return None
+
+    # (Whose a session is, and which one stands for it after a key change, the library says, from
+    # the notes on the device's store: so any of the devices follows and ends any of its sessions.)
 
     def follow(self, session: Session) -> Session:
-        """Wait once for news of a session: it answers when the session has changed, or
-        after the service's longest wait with the session as it was."""
+        """Wait once for news of a session of this device's: it answers when the session has
+        changed, or after the service's longest wait with the session as it was. One that has
+        ended is returned as over, with why. Another device's session is refused
+        (``RefusedError``, ``keys_not_ours``); an answer about another session than the one
+        asked after is a ``ProtocolError``, and no session. Where this device's key was
+        renewed since, the session that took its place is returned."""
         return self._native.follow(session)
 
     def end(self, session: Optional[Session] = None) -> None:
-        """End a session (the account's open one, if none is given)."""
-        session = session or self.current()
+        """End a session of this device's (its open one, if none is given). Another device's
+        is refused (``RefusedError``, ``keys_not_ours``) and nothing is asked of the service;
+        for one that is over already nothing is asked either."""
+        given, session = session, session or self.current()
         if session is not None:
             self._native.end(session)
-        self._opened = None
+        # (Another one this client opened, for another kind of model, is still its to end.)
+        if given is None or self._opened is None or self._opened.id == given.id:
+            self._opened = None
 
 
 def _credential(api_key: Optional[str], token: Optional[str]) -> Optional[str]:
@@ -754,7 +781,7 @@ class BlindAPI:
         if token:
             self._sign(token)
         self.device = Device(self._models, home, on_set_up, end_session_at_exit, self._display)
-        self.sessions = Sessions(self._native, end_session_at_exit)
+        self.sessions = Sessions(self._native, end_session_at_exit, list(self._models.values()))
 
         def opened(session: Session, model: str) -> None:
             before, self.sessions._opened = self.sessions._opened, session
@@ -847,7 +874,8 @@ class BlindAPI:
         ``name`` is what the page calls this device (this computer's name, unless said).
         With ``keep`` (the default) the sign-in is kept in the client's ``home`` folder,
         which only its owner can read, so that the next ``BlindAPI()`` and the
-        ``blindapi`` command find the device signed in; a client with a store of its own
+        ``blindapi`` command find the device signed in, and the sign-in the folder had before
+        is ended: this device's keys go with the one sign-in. A client with a store of its own
         keeps none (give it ``api_key`` or ``token``). Returns ``SignedIn``: the account
         and until when, as the service states them. A sign-in nobody allowed in time, or
         that was refused on the page, raises ``RefusedError`` (``sign_in_expired``,
@@ -882,9 +910,8 @@ class BlindAPI:
         account, expires_at = self._native.finish_sign_in(offer, on_wait)
         self._sign(self._native.token())
         # A client with a store of its own keeps no sign-in: it is given an API key or a token.
-        if keep and self.device.home is not None:
-            self._native.keep_account()
-        return SignedIn(account, expires_at)
+        note = self._native.keep_account() if keep and self.device.home is not None else None
+        return SignedIn(account, expires_at, note)
 
     def sign_out(self) -> None:
         """End this sign-in on the service's side and forget it in the ``home`` folder.
@@ -897,14 +924,16 @@ class BlindAPI:
         if signed_by_device:
             steps += [self._native.sign_out, self._native.forget_account]
         steps += [device.unsign for device in self._models.values()]
-        # Each step is taken whatever the ones before raised, and the first failure is raised at
-        # the end: the client is unsigned in any case.
-        first: Optional[Exception] = None
+        # Each step is taken whatever the ones before raised, Ctrl-C included, and the first
+        # failure is raised at the end: the client is unsigned in any case. An interrupt is
+        # raised in preference to an error, so that the program still stops.
+        first: Optional[BaseException] = None
         for step in steps:
             try:
                 step()
-            except Exception as failed:  # noqa: BLE001 - the steps after it are still to be taken
-                first = first or failed
+            except BaseException as failed:  # noqa: BLE001 - the steps after it are still to be taken
+                if first is None or (isinstance(first, Exception) and not isinstance(failed, Exception)):
+                    first = failed
         if first is not None:
             raise first
 

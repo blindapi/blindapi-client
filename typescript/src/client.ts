@@ -89,6 +89,8 @@ export class SignInOffer {
 export interface SignedIn {
   account: string;
   expiresAt: string;
+  /** Something left to do, in a sentence: this device's sign-in from before could not be ended. */
+  note?: string;
 }
 
 /** What a sign-in's address and code are said with, to a person: one line. */
@@ -357,8 +359,8 @@ export class Client {
       throw new UnusableError(refused);
     }
     devices.sign(token);
-    if (options.keep ?? true) await devices.keepAccount();
-    return { account, expiresAt };
+    const note = (options.keep ?? true) ? await devices.keepAccount() : undefined;
+    return { account, expiresAt, ...(note !== undefined && { note }) };
   }
 
   /** End this sign-in on the service's side and forget it in the store, after the session the

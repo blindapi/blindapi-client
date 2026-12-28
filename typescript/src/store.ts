@@ -1,7 +1,9 @@
 // Where a device keeps its things: the secret key, the model's files, and a note of the key
 // upload while it is unfinished. What is kept under a name that starts with `secret-` is the
-// secret key, and under `upload-root.bin` something as secret: a store keeps them where only
-// its owner reads them, never sends them anywhere and never writes them to a log.
+// secret key, and `upload-root.bin`, `rest.json` and `rotation.json` (each also with a kind of
+// work before its name) are as secret, the last two while keys are on their way; `account.json`
+// is the sign-in. Take everything for secret: a store keeps it where only its owner reads it,
+// never sends it anywhere and never writes it to a log.
 
 import { StoreError } from './errors.js';
 

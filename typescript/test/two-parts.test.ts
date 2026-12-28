@@ -38,9 +38,14 @@ function made(first: string | null = FIRST, options: { keysAtOnce?: boolean } = 
 async function restCutShort(service: FakeService, store: MemoryStore, client: BlindAPI): Promise<Uint8Array> {
   service.loseRestPart = 2;
   await assert.rejects(client.device.sendRest(), UnreachableError);
-  const root = await store.get('actions-rest-root.bin');
-  assert.equal(root?.length, 32);
-  return root!;
+  return (await rootOf(store))!;
+}
+
+/** The root the note of the rest has while that is on its way. */
+async function rootOf(store: MemoryStore): Promise<Uint8Array | undefined> {
+  const { root } = JSON.parse(Buffer.from((await store.get('actions-rest.json')) ?? '{}').toString()) as { root?: number[] | null };
+  if (root) assert.equal(root.length, 32);
+  return root ? Uint8Array.from(root) : undefined;
 }
 
 test('the first upload makes the device ready and the rest follows by itself', async () => {
@@ -77,7 +82,7 @@ test('the first upload makes the device ready and the rest follows by itself', a
   const last = told.at(-2)!;
   assert.deepEqual({ ...last, line: '' }, { stage: 'rest', done: rest.length, total: rest.length, line: '' });
   assert.match(describeProgress(last), /^one-time set-up, the rest: sent \d+\.\d MB of \d+\.\d MB$/);
-  assert.ok(!store.names().includes('actions-rest-root.bin'));
+  assert.equal(await rootOf(store), undefined);
   const held = await device.keys();
   assert.deepEqual([held?.mine, held?.whole, held?.restState, held?.restSent], [true, true, 'ready', rest.length]);
 
@@ -98,9 +103,9 @@ test('a rest cut short carries on with the parts still missing, from the same ro
   assert.deepEqual(await client().device.sendRest(), { outcome: 'arrived' });
   assert.ok(!service.since(mark).includes(`${REST_CALLS}/`));
   const parts = service.current!.rest!.parts.size;
-  assert.deepEqual(service.restPartsReceived, Array.from({ length: parts }, (_, index) => index + 1));
+  assert.deepEqual(service.restPartsReceived.toSorted(), Array.from({ length: parts }, (_, index) => index + 1));
   assert.ok(first.equals(service.current!.rest!.parts.get(1)!));
-  assert.ok(!store.names().includes('actions-rest-root.bin') && root.length === 32);
+  assert.ok((await rootOf(store)) === undefined && root.length === 32);
   // A device set up with the rest left for later says so until then.
   const other = made();
   await assert.rejects(other.client().device.sendRest(), NotSetUpError);
@@ -125,7 +130,7 @@ test('a rest the service could not use is sent once more, made anew, and then le
     const mark = service.log.length;
     assert.deepEqual(await device.sendRest(), { outcome: 'refused' });
     assert.deepEqual(service.since(mark), ['GET /api/blindapi/bundles/*/']);
-    assert.ok(!store.names().includes('actions-rest-root.bin'));
+    assert.ok(!store.names().includes('actions-rest-root.bin') && (await rootOf(store)) === undefined);
   }
   // The set-up does not try a third time either.
   await device.setUp({ models: ['scribe'] });
@@ -144,7 +149,7 @@ test('a bundle that is no longer the account\'s stops the rest, and one the serv
   service.giveUpRest();
   service.loseRestPart = 2;
   await assert.rejects(device.sendRest(), UnreachableError);
-  assert.notDeepEqual([...(await store.get('actions-rest-root.bin'))!], [...old]);
+  assert.notDeepEqual([...(await rootOf(store))!], [...old]);
   assert.equal(JSON.parse(Buffer.from((await store.get('actions-rest.json'))!).toString()).refused, 0);
   // Another device's keys take the bundle's place: the device stops, and stays stopped.
   service.replaceBundle();
@@ -155,7 +160,8 @@ test('a bundle that is no longer the account\'s stops the rest, and one the serv
     // What was kept for sending is gone, the root first of all.
     assert.ok(!store.names().some((name) => name.includes('rest-root')), store.names().join());
   }
-  assert.equal((await device.keys())?.mine, false);
+  // The service holds this device's bundle no more, and another device's is not this one's to show.
+  assert.equal(await device.keys(), undefined);
 });
 
 test('a first file that is not one to make keys for gets no keys', async () => {

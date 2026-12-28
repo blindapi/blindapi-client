@@ -230,7 +230,7 @@ export interface TaskOptions {
   wholePage?: boolean;
   /** The most pages the task sends (8 unless said). */
   maxSteps?: number;
-  /** The session to use; without it the account's open one is, and is waited for. */
+  /** The session to use; without it this device's open one is, and is waited for. */
   session?: Session;
 }
 
@@ -280,7 +280,7 @@ export class ScribeTask {
     return this.#native;
   }
 
-  /** The session the task's pages go to: the account's open one, waited for if it is not
+  /** The session the task's pages go to: this device's open one, waited for if it is not
    * ready yet. */
   async session(): Promise<Session> {
     this.#session ??= await this.#scribe.session();

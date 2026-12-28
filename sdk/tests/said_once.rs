@@ -6,6 +6,8 @@ mod support;
 
 use std::sync::Mutex;
 
+use blindapi::Store;
+
 use support::bench::Bench;
 use support::shared::{self, Shared};
 
@@ -70,8 +72,15 @@ fn a_set_up_that_renews_a_key_says_each_line_once() {
     device.set_up(|_| {}).unwrap();
     let said = KEPT.0.lock().unwrap().clone();
     assert!(!said.iter().any(|line| line.starts_with("WARN ") && line.contains("You deleted the keys")), "{said:#?}");
-    // Another device's keys in the account: what replaces them is the display's note as well.
+    // Another device's keys in the account of a service from before several devices, which keeps one
+    // bundle a class: what replaces them is the display's note as well.
+    // (The keys of the same key are sent again, those of an upload whose bundle the service lost.)
+    bench.fake.state.borrow_mut().knobs.no_alongside = true;
     bench.fake.replace_bundle();
+    let note = blindapi::store::of_class(blindapi::Class::Actions, blindapi::store::UPLOAD);
+    let mut noted: serde_json::Value = serde_json::from_slice(&store.get(&note).unwrap().unwrap()).unwrap();
+    (noted["done"], noted["bundle"]) = (false.into(), "a-bundle-the-service-lost".into());
+    store.clone().put(&note, &serde_json::to_vec(&noted).unwrap()).unwrap();
     KEPT.0.lock().unwrap().clear();
     let mut device = shared::program(&bench.fake, &store, None);
     device.show_on(Some(blindapi::shown::Shown::new(false)));

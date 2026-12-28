@@ -60,9 +60,17 @@ impl Store for Shared {
     }
 }
 
-/// The writes that a renewal begins with, before its note: that keys are about to go, and how many
-/// bytes (`sdk/src/gone.rs`), and the next key's count.
-pub const GOING: usize = 3;
+/// The writes that a renewal begins with, before its note: that keys are about to go
+/// (`sdk/src/gone.rs`), and the next key's count.
+pub const GOING: usize = 2;
+
+/// The writes from a renewal's note up to the one that says the service is about to be asked for the
+/// switch, both too: the note, its bundle, each part as it goes (the service in memory has three) and its
+/// bytes, and that it is about to be asked; where the bundle stands by, also the hashes of its parts before
+/// it is completed.
+pub const fn asking(standby: bool) -> usize {
+    9 + standby as usize
+}
 
 /// A program's own handle on the shared store, with something that happens just before one
 /// of its steps on a thing whose name begins so.

@@ -1,6 +1,7 @@
 // Sessions, and what every model's namespace has.
 
 import { KeyRetiredError, NotSetUpError, RefusedError } from './errors.js';
+import { MODELS } from './device.js';
 import type { Devices } from './native.js';
 
 interface SessionJson {
@@ -110,11 +111,12 @@ export class Session {
 const ACCOUNT = 'scribe';
 
 /**
- * The account's session: a machine that is ready for its requests.
+ * This device's session: a machine that is ready for its requests.
  *
  * A model's namespace opens one (`client.tacet.session()`), and its requests do so by
- * themselves; these are for looking at the open one and ending it when the work is done. An
- * account has one at a time, and one left alone ends after a few idle minutes.
+ * themselves; these are for looking at the open one and ending it when the work is done. Each
+ * device has one at a time for each kind of model, and an account as many as the service allows
+ * (`RefusedError` with `too_many_sessions` past that); one left alone ends after a few idle minutes.
  */
 export class Sessions {
   readonly #devices: Devices;
@@ -142,26 +144,52 @@ export class Sessions {
     this.changed?.(session);
   }
 
-  /** The account's open session, if it has one. Starts nothing. */
+  /** A call about the session through a model's device, on a lane of its own beside the
+   * model's requests: each kind of model asks after the session on its own keys. */
+  #through<T>(model: string, work: (device: Parameters<Parameters<Devices['run']>[1]>[0]) => Promise<T>): Promise<T> {
+    return this.#devices.run(model, work, `session:${model}`);
+  }
+
+  /** This device's open session, if it has one. Starts nothing. Each kind of model has keys of
+   * its own, so this asks first through the model whose request of this client opened one, then
+   * through the others. */
   async current(): Promise<Session | undefined> {
-    const found = (await this.#devices.run(ACCOUNT, (device) => device.currentSession(), 'account')) as string | undefined;
-    return found === undefined ? undefined : new Session(found);
+    const first = this.openedBy;
+    for (const model of [first, ...MODELS.filter((one) => one !== first)]) {
+      const found = (await this.#through(model, (device) => device.currentSession())) as string | undefined;
+      if (found === undefined) continue;
+      return new Session(found);
+    }
+    return undefined;
   }
 
-  /** Wait once for news of a session: it resolves when the session has changed, or after
-   * the service's longest wait with the session as it was. */
+  // (Whose a session is, and which one stands for it after a key change, the library says, from the
+  // notes in the device's store: so any model's device follows and ends any of its sessions.)
+
+  /** Wait once for news of a session of this device's: it resolves when the session has
+   * changed, or after the service's longest wait with the session as it was. One that has ended
+   * comes back as over, with why. Another device's session is refused (`RefusedError`,
+   * `keys_not_ours`); an answer about another session than the one asked after throws
+   * `ProtocolError`, and no session comes back. Where this device's key was renewed since, the
+   * session that took its place does. */
   async follow(session: Session): Promise<Session> {
-    return new Session((await this.#devices.run(ACCOUNT, (device) => device.follow(session.json()), 'account')) as string);
+    return new Session((await this.#through(ACCOUNT, (device) => device.follow(session.json()))) as string);
   }
 
-  /** End a session (the account's open one, if none is given). */
+  /** End a session of this device's (its open one, if none is given). Another device's is
+   * refused (`RefusedError`, `keys_not_ours`) and nothing is asked of the service; for one that
+   * is over already nothing is asked either. */
   async end(session?: Session): Promise<void> {
     const ending = session ?? (await this.current());
-    if (ending) await this.#devices.run(ACCOUNT, (device) => device.end(ending.json()), 'account');
-    this.opened = undefined;
+    if (ending) {
+      await this.#through(ACCOUNT, (device) => device.end(ending.json()));
+    }
+    // (Another one this client opened, for another kind of model, is still its to end.)
+    if (session === undefined || this.#opened?.id === session.id) this.opened = undefined;
   }
 
-  /** @internal End the session this client opened, if it is still the account's open one. */
+  /** @internal End the session this client opened, if it is still this device's open one,
+   * through the device of the model that opened it. */
   async endWhatWasOpened(): Promise<void> {
     const opened = this.opened;
     if (!opened) return;
@@ -271,16 +299,18 @@ export class Model {
   }
 
   /**
-   * A session with this model: a new one, or the account's open one.
+   * A session with this model: a new one, or this device's open one.
    *
    * With `wait` (the default) this resolves when requests can be sent, which can take a
    * while the first time; `onUpdate` hears of every change on the way (without it the
    * client's `onSession` does; the same lines are in the log either way), and
    * `session.describe()` words one for a person: the first line of a session that waits for
    * a machine to start says what that wait is. A session that fails on the way throws `ServerError`; asking again is allowed (after a while,
-   * where it is a `CapacityError`: the service had no machine for it). An account has one
-   * session at a time: while one with another model is open this throws `RefusedError` with
-   * the code `session_open`, and that one is to be ended first.
+   * where it is a `CapacityError`: the service had no machine for it). A device has one
+   * session at a time for each kind of model: while one with another model of the same kind is
+   * open this throws `RefusedError` with the code `session_open`, and that one is to be ended first. An account has as many as the
+   * service allows: past that this throws `RefusedError` with `too_many_sessions`, until
+   * another device's session has ended.
    *
    * Nothing has to be set up first: on a device that was never set up for this model this
    * runs the set-up itself (the client's `onSetUp` hears its progress), which the first time

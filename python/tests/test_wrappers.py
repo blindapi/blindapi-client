@@ -126,7 +126,7 @@ def test_what_a_transport_or_a_callback_raises_is_what_the_caller_gets(tmp_path)
     def unplugged(*request):
         raise Unplugged()
 
-    client = BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path, transport=unplugged)
+    client = holding(BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path, transport=unplugged))
     with pytest.raises(Unplugged):
         client.usage()
     # And the client is as good as before.
@@ -140,6 +140,7 @@ def test_a_program_that_ends_with_the_service_out_of_reach_shows_no_traceback(tm
         "import logging, sys, types; from blindapi import BlindAPI\n"
         "logging.basicConfig(level=logging.WARNING)\n"
         "client = BlindAPI('http://127.0.0.1:9', token='made-up', home=sys.argv[1], transport=" + transport + ")\n"
+        "[device._hold_bundle_for_tests('" + HELD + "') for device in client._models.values()]\n"
         "client.sessions._opened = types.SimpleNamespace(id='made-up')\n"
     )
     ran = subprocess.run([sys.executable, "-W", "ignore", "-c", program, str(tmp_path)], capture_output=True, text=True)
@@ -443,6 +444,19 @@ def test_a_retired_key_is_a_device_to_set_up_again():
 
 # A session that is ready, as the service words one: what a canned transport answers so a
 # call gets as far as the device.
+# The bundle a stand-in test's device takes for its own: a session is this device's only where
+# it names the device's own bundle, and these tests make none (`_hold_bundle_for_tests`, in
+# the build for tests alone).
+HELD = "a-made-up-bundle-of-this-device"
+
+
+def holding(client: BlindAPI) -> BlindAPI:
+    """`client`, whose device of every model takes `HELD` for its own bundle."""
+    for device in client._models.values():
+        device._hold_bundle_for_tests(HELD)
+    return client
+
+
 READY = {
     "id": "a-made-up-session",
     "state": "ready",
@@ -644,8 +658,8 @@ def test_a_first_request_names_what_is_missing_in_a_sentence(tmp_path):
         ("failed", {"reason": "a_made_up_code", "detail": "made-up words"}, "service", "on our side"),
         ("a_made_up_state", {"estimate": {"seconds": 30}}, "", "getting your session ready"),
     ):
-        waiting = Canned(body={**READY, "state": state, **sent})
-        client = BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path, transport=waiting)
+        waiting = Canned(body={**READY, "bundle": HELD, "state": state, **sent})
+        client = holding(BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path, transport=waiting))
         session = client.sessions.current()
         assert session.reason == reason and about in session.describe(), session.describe()
         assert "made_up" not in session.describe() and "made-up" not in session.describe()
@@ -672,6 +686,8 @@ class Starting:
             {**READY, "state": "starting", "revision": 2, "estimate": {"seconds": 300}},
             {**READY, "state": "ready", "revision": 3},
         ]
+        # (Each names the bundle the device holds: one that names none is no session of its own.)
+        self.news = [{**news, "bundle": HELD} for news in self.news]
         if plan is not None:
             self.news = [{**news, "plan": plan} for news in self.news]
 
@@ -689,6 +705,7 @@ def test_a_session_that_waits_for_a_machine_says_once_what_the_wait_is(tmp_path,
     def model(plan=None, on_session=None) -> Tacet:
         native = _native.Device("http://127.0.0.1:9", tmp_path, "tacet", Starting(plan))
         native.sign(TOKEN)
+        native._hold_bundle_for_tests(HELD)
         # The namespace as the client makes it, less the set-up before a first request.
         return Tacet(native, None, on_session)
 
@@ -738,15 +755,16 @@ def test_a_session_that_waits_for_a_machine_says_once_what_the_wait_is(tmp_path,
 
     in_five = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5, seconds=10)
     for written in (in_five.strftime("%Y-%m-%dT%H:%M:%SZ"), in_five.strftime("%Y-%m-%dT%H:%M:%S.%fZ")):
-        idle = Canned(body={**READY, "idle_ends_at": written})
-        open_one = BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path, transport=idle).sessions.current()
+        idle = Canned(body={**READY, "bundle": HELD, "idle_ends_at": written})
+        open_one = holding(BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path, transport=idle)).sessions.current()
         assert "ends after about 5 minutes without a request" in open_one.describe(), open_one.describe()
 
 
 def test_a_session_that_got_no_machine_is_an_error_of_its_own(tmp_path):
-    failed = {**READY, "state": "failed", "reason_kind": "capacity"}
+    failed = {**READY, "state": "failed", "reason_kind": "capacity", "bundle": HELD}
     native = _native.Device("http://127.0.0.1:9", tmp_path, "tacet", Canned(status=201, body=failed))
     native.sign(TOKEN)
+    native._hold_bundle_for_tests(HELD)
     # A program that handles what goes wrong on the service's side handles this too.
     with pytest.raises(ServerError, match="capacity problem on our side") as raised:
         native.session(None)
@@ -824,3 +842,139 @@ def test_a_set_up_nobody_asked_for_says_so_to_the_library(tmp_path):
     assert client.device._mended("amber", "no_bundle") and not client.device._mended("amber", "throttled")
     client.device.set_up(models=["amber"], rest="wait")
     assert asked.by_itself == [True, False]
+
+
+def test_sessions_are_asked_of_the_device_of_the_model_that_opened_them():
+    """Each kind of model has keys of its own, and the service answers a device's session on
+    them only. A session a Tacet request opened is found, and ended, through Tacet's device,
+    not through the first model's; and a look with nothing opened asks every model's device."""
+    from types import SimpleNamespace
+
+    from blindapi._client import Sessions
+
+    class Stand:
+        def __init__(self, session=None):
+            self.session, self.ended = session, []
+
+        def current_session(self):
+            return self.session
+
+        def session_now(self, opened):
+            return opened.id
+
+        def end(self, session):
+            self.ended.append(session.id)
+
+    texts = SimpleNamespace(id="a-made-up-text-session")
+    scribe, tacet = Stand(), Stand(texts)
+    sessions = Sessions(scribe, False, [scribe, tacet])
+    assert sessions.current() is texts
+    sessions._opened, sessions._opened_by = texts, tacet
+    sessions._end_what_was_opened()
+    assert tacet.ended == [texts.id] and scribe.ended == [] and sessions._opened is None
+    # A bare end() ends the session it found.
+    # (Whichever device ends it: whose a session is, the library knows from the device's folder.)
+    tacet.ended.clear()
+    fresh = Sessions(scribe, False, [scribe, tacet])
+    fresh.end()
+    assert tacet.ended + scribe.ended == [texts.id]
+
+
+class Answers:
+    """A transport that answers by what is asked: `current` to a look for the open session, `followed`
+    to a wait for news of one, and nothing much to the rest. It notes every request."""
+
+    def __init__(self, current: dict, followed: dict):
+        self.current, self.followed = current, followed
+        self.asked: list[str] = []
+
+    def __call__(self, method, url, headers, body, timeout_seconds):
+        self.asked.append(f"{method} {url.split('/api/blindapi/')[1].split('?')[0]}")
+        said = self.followed if "wait=" in url else self.current if "sessions/current/" in url else {}
+        return 200, [("Content-Type", "application/json")], json.dumps(said).encode()
+
+    def ended(self) -> list[str]:
+        return [call for call in self.asked if call.endswith("/end/")]
+
+
+def test_follow_cannot_change_session(tmp_path):
+    """A device follows its own session, and the one answer to that is about another device's: that
+    one's id, on that one's keys. That is an error and no session: nothing is handed to the caller to
+    go on with or to end. Nor is a session of another device's ended that a program came by some
+    other way; the device's own is, by its id."""
+    ours = {**READY, "bundle": HELD}
+    theirs = {**READY, "id": "another-device-s-session", "bundle": "another-device-s-bundle"}
+    service = Answers(current=ours, followed=theirs)
+    client = holding(BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path / "ours", transport=service))
+    session = client.sessions.current()
+    assert session.id == ours["id"]
+    with pytest.raises(ProtocolError, match="the service answered about another-device-s-session"):
+        client.sessions.follow(session)
+    assert service.ended() == []
+    # The other device's session, as that device finds it: this one ends nothing of it.
+    elsewhere = BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path / "theirs", transport=Answers(theirs, theirs))
+    for device in elsewhere._models.values():
+        device._hold_bundle_for_tests(theirs["bundle"])
+    found = elsewhere.sessions.current()
+    assert found.id == theirs["id"]
+    with pytest.raises(RefusedError) as refused:
+        client.sessions.end(found)
+    assert refused.value.code == "keys_not_ours" and service.ended() == []
+    with pytest.raises(RefusedError):
+        client.sessions.follow(found)
+    # Its own, honestly followed, is its own still, and is what its end ends.
+    service.followed = ours
+    assert client.sessions.follow(session).id == ours["id"]
+    client.sessions.end(session)
+    assert service.ended() == [f"POST sessions/{ours['id']}/end/"]
+
+
+def test_a_session_that_is_over_is_heard_as_over_and_nothing_is_asked_to_end_it(tmp_path):
+    """The service names no keys for a session whose keys it has deleted: one that ended because
+    they were renewed, or kept their time. The caller that follows its session hears that it is
+    over, and why; ending it asks nothing. An answer that names no keys for a session that is not
+    over is no answer about this device's session."""
+    ours = {**READY, "bundle": HELD}
+    over = {**READY, "state": "ended", "reason_kind": "keys_replaced", "bundle": None}
+    service = Answers(current=ours, followed=over)
+    client = holding(BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path, transport=service))
+    session = client.sessions.current()
+    ended = client.sessions.follow(session)
+    assert ended.is_over and ended.id == session.id and ended.reason == "keys_replaced"
+    client.sessions.end(ended)
+    assert service.ended() == []
+    service.followed = {**READY, "bundle": None}
+    with pytest.raises(RefusedError) as refused:
+        client.sessions.follow(session)
+    assert refused.value.code == "keys_not_ours"
+
+
+def test_any_session_of_the_devices_is_followed_and_ended(tmp_path):
+    """Whose a session is, the device's folder says: for whichever kind of model, also where this
+    client never opened it (heard through a callback, or in another program), and after a key
+    change, when the session that took its place stands for it."""
+    old, new = "a-bundle-before", "the-bundle-now"
+    noted = {"release": "tacet-1", "params_sha256": "", "bundle": new, "size": 1, "part_size": 1, "parts": 1, "done": True, "before": [old]}
+    (tmp_path / "spans-upload.json").write_text(json.dumps(noted))
+    first = {**READY, "id": "the-first-session", "bundle": old}
+    now = {**READY, "id": "the-one-in-its-place", "bundle": new}
+    # As a caller holds it: from the callback of a client that opened it before the key change.
+    earlier = BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path / "earlier", transport=Answers(first, first))
+    for device in earlier._models.values():
+        device._hold_bundle_for_tests(old)
+    held = earlier.sessions.current()
+    service = Answers(current=now, followed=now)
+    client = BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path, transport=service)
+    followed = client.sessions.follow(held)
+    assert followed.id == now["id"] and client.sessions.follow(followed).id == now["id"]
+    client.sessions.end(followed)
+    client.sessions.end(held)
+    assert service.ended() == [f"POST sessions/{now['id']}/end/"] * 2
+    # Another device's is refused still.
+    stranger = {**READY, "id": "a-stranger-s", "bundle": "a-stranger-s-bundle"}
+    other = BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path / "other", transport=Answers(stranger, stranger))
+    for device in other._models.values():
+        device._hold_bundle_for_tests(stranger["bundle"])
+    with pytest.raises(RefusedError) as refused:
+        client.sessions.end(other.sessions.current())
+    assert refused.value.code == "keys_not_ours" and len(service.ended()) == 2

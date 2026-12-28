@@ -181,9 +181,12 @@ fn nothing_a_server_sends_raises_a_limit_or_resets_a_count() {
         }
     };
     *bench.fake.state.borrow_mut().rewrite.borrow_mut() = Some(Box::new(offer));
-    // The keys taken away (another device's put in their place), so that this device sends
-    // its own again: the same key, and the count it had.
-    bench.fake.replace_bundle();
+    // An upload cut short whose bundle the service lost, so that this device sends its keys
+    // again: the same key, and the count it had.
+    let note = blindapi::store::of_class(blindapi::Class::Actions, blindapi::store::UPLOAD);
+    let mut noted: Value = serde_json::from_slice(&memory.get(&note).unwrap().unwrap()).unwrap();
+    (noted["done"], noted["bundle"]) = (false.into(), "a-bundle-the-service-lost".into());
+    memory.put(&note, &serde_json::to_vec(&noted).unwrap()).unwrap();
     let mut device = signed_in(&bench.fake, &mut memory);
     let mut told = Vec::new();
     device.set_up(|progress| told.push(progress)).unwrap();

@@ -207,6 +207,8 @@ fn a_folder_put_back_to_the_parameters_it_left_is_not_worked_with() {
     service.moves_to("scribe-2", &service.after, true);
     assert_eq!(service.program().renew(true, |_| {}), Ok(Renewed::Done));
     let key = service.key(&service.after);
+    // (A session the caller holds from before the folder was put back.)
+    let session = service.program().session(|_| {}).unwrap();
     let left_count = before.iter().find(|(name, _)| name.starts_with("count-") && name.matches('-').count() > 2).unwrap().0.clone();
     for (name, bytes) in &before {
         service.store.clone().put(name, bytes).unwrap();
@@ -214,7 +216,8 @@ fn a_folder_put_back_to_the_parameters_it_left_is_not_worked_with() {
     let left = |refused: Result<(), Error>| assert!(matches!(&refused, Err(Error::NotSetUp(why)) if why.contains("went on to later")), "{refused:?}");
     let mut device = service.program();
     left(device.load());
-    let session = device.session(|_| {}).unwrap();
+    // No session is opened there, and none that was is used.
+    left(device.session(|_| {}).map(|_| ()));
     // (With something found under it that came back incomplete.)
     let old = blindapi::tally::key_id(&service.key(&service.before).unwrap());
     let found = store::incomplete_name(Class::Actions, blindapi::crypto::Chain::parse(&service.before).unwrap().secret_id(), &old);

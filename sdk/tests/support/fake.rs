@@ -54,6 +54,10 @@ struct Bundle {
     standby: bool,
     /// Of a bundle that stands by: how often it has been asked after since it was whole.
     asked: u32,
+    /// Registered `alongside` the account's other devices' bundles: completing it replaces none.
+    alongside: bool,
+    /// Of a bundle that stands by: the bundle it renews, where the device named it.
+    renews: Option<String>,
 }
 
 impl Bundle {
@@ -135,6 +139,16 @@ pub struct Knobs {
     /// A server from before a bundle could stand by: it takes the word for nothing, and a
     /// bundle that is completed replaces the account's at once.
     pub no_standby: bool,
+    /// The account has keys on five machines, each used in the last day: keys sent `alongside`
+    /// are refused when they are registered (`too_many_machines`), or where `at_complete`, when
+    /// they are completed, which gives the upload up.
+    pub machines_full: bool,
+    /// A server from before several devices: it takes `alongside` for nothing, and a bundle that is
+    /// completed replaces the account's of its class, as it always did.
+    pub no_alongside: bool,
+    pub machines_full_at_complete: bool,
+    /// So many more times a session is asked for, the service says to ask again (`session_retry`).
+    pub session_retries: u32,
     /// A server that takes no new bundle: whatever a device would renew its key with is
     /// refused.
     pub no_new_bundles: bool,
@@ -203,6 +217,18 @@ pub struct State {
     /// The bundle that stands by the current one, whole, until it is made the account's.
     standby: Option<Bundle>,
     current: Option<Bundle>,
+    /// Ready bundles of the class in hand beside `current`: other devices' of the account, kept
+    /// `alongside` (the protocol, section 7, "Several devices"), or this device's own earlier one.
+    beside: Vec<Bundle>,
+    /// The bundles that went because keys sent later took their place: asked after by name, the
+    /// server says so (`keys: "replaced"`).
+    replaced: Vec<String>,
+    /// The bundle the open session is on, where it is another than `current`.
+    session_bundle: Option<String>,
+    /// The body of every `POST bundles/`, in order.
+    pub registered: Vec<Value>,
+    /// The id of every bundle a `DELETE bundles/<id>/` asked to remove, in order.
+    pub deleted: Vec<String>,
     /// The class in hand, and the other classes' bundles meanwhile.
     class: String,
     shelved: BTreeMap<String, (Option<Bundle>, Option<Bundle>)>,
@@ -268,6 +294,11 @@ impl Fake {
                 uploading: None,
                 standby: None,
                 current: None,
+                beside: Vec::new(),
+                replaced: Vec::new(),
+                session_bundle: None,
+                registered: Vec::new(),
+                deleted: Vec::new(),
                 class: class_of(release.rsplit_once('-').unwrap().0).to_string(),
                 shelved: BTreeMap::new(),
                 session: None,
@@ -338,7 +369,7 @@ impl Fake {
     /// The ids of the bundles the account has, by their class.
     pub fn bundles(&self) -> Vec<(String, String)> {
         let state = self.state.borrow();
-        let own = [&state.uploading, &state.current, &state.standby].into_iter().flatten().map(|bundle| (state.class.clone(), bundle.id.clone()));
+        let own = [&state.uploading, &state.current, &state.standby].into_iter().flatten().chain(state.beside.iter()).map(|bundle| (state.class.clone(), bundle.id.clone()));
         let shelved = state.shelved.iter().flat_map(|(class, held)| [&held.0, &held.1].into_iter().flatten().map(|bundle| (class.clone(), bundle.id.clone())));
         own.chain(shelved).collect()
     }
@@ -370,6 +401,34 @@ impl Fake {
             session: std::mem::replace(&mut state.session, session),
             pages: std::mem::replace(&mut state.pages, pages),
         }
+    }
+
+    /// Another device of the account sends its keys `alongside`: a ready bundle beside the one in hand,
+    /// which takes the place of none. Its id.
+    pub fn another_device(&self) -> String {
+        let mut state = self.state.borrow_mut();
+        let id = state.id("bundle");
+        let chain = hex(&state.params);
+        let bundle = Bundle { id: id.clone(), chain, ready: true, alongside: true, ..Bundle::default() };
+        state.beside.push(bundle);
+        id
+    }
+
+    /// A sixth machine's keys push out the bundle `id` (`keys: "replaced"` to its device from then on);
+    /// a session on it is over.
+    pub fn pushed_out(&self, id: &str) {
+        let mut state = self.state.borrow_mut();
+        state.end_session_on(id);
+        if state.current.as_ref().is_some_and(|bundle| bundle.id == id) {
+            state.current = if state.beside.is_empty() { None } else { Some(state.beside.remove(0)) };
+        }
+        state.beside.retain(|bundle| bundle.id != id);
+        state.replaced.push(id.to_string());
+    }
+
+    /// The ids of the ready bundles beside the one in hand.
+    pub fn beside(&self) -> Vec<String> {
+        self.state.borrow().beside.iter().map(|bundle| bundle.id.clone()).collect()
     }
 
     /// Another device's keys take the place of the account's bundle.
@@ -581,7 +640,12 @@ impl State {
                 .iter()
                 .map(|n| json!({"number": n, "sha256": bundle.stated[n]}))
                 .collect();
-            body["replaces"] = json!(self.current.as_ref().map(|current| current.id.clone()));
+            // Kept alongside, it replaces none; standing by, the bundle it renews.
+            body["replaces"] = match (bundle.alongside, &bundle.renews) {
+                (true, _) => Value::Null,
+                (false, Some(renews)) => json!(renews),
+                (false, None) => json!(self.current.as_ref().map(|current| current.id.clone())),
+            };
         }
         body
     }
@@ -599,9 +663,28 @@ impl State {
         )
     }
 
+    /// The bundle the open session is on.
+    fn session_on(&self) -> Option<String> {
+        self.session_bundle.clone().or_else(|| self.current.as_ref().map(|bundle| bundle.id.clone()))
+    }
+
+    /// Whether the account holds this bundle ready, in hand or beside it.
+    fn held_ready(&self, id: &str) -> bool {
+        self.current.iter().chain(self.beside.iter()).any(|bundle| bundle.id == id)
+    }
+
+    /// The bundle `id` went: a session on it is over.
+    fn end_session_on(&mut self, id: &str) {
+        if self.session.is_some() && self.session_on().as_deref() == Some(id) {
+            self.session = None;
+            self.session_bundle = None;
+            self.pages.iter_mut().for_each(|page| page.ended = true);
+        }
+    }
+
     /// Whether the account has this bundle and every part of it: in service, or standing by.
     fn whole(&self, id: &str) -> bool {
-        [&self.current, &self.standby].into_iter().flatten().any(|bundle| bundle.id == id)
+        [&self.current, &self.standby].into_iter().flatten().chain(self.beside.iter()).any(|bundle| bundle.id == id)
     }
 
     /// There is no bundle, and why, where this server says why.
@@ -667,7 +750,7 @@ impl State {
             "estimate": estimate, "created_at": "2026-01-01T00:00:00Z", "ready_at": null,
             "idle_ends_at": null, "ended_at": null,
             // (Not where the server is one from before it said so.)
-            "bundle": if self.knobs.sessions_name_no_bundle { Value::Null } else { json!(self.current.as_ref().map(|bundle| bundle.id.clone())) },
+            "bundle": if self.knobs.sessions_name_no_bundle { Value::Null } else { json!(self.session_on()) },
         })
     }
 
@@ -970,11 +1053,27 @@ impl Fake {
                 "Authentication credentials were not provided.",
             ));
         }
+        match (method, call) {
+            (Method::Post, ["bundles"]) => state.registered.push(body.clone()),
+            (Method::Delete, ["bundles", id]) => state.deleted.push(id.to_string()),
+            _ => {}
+        }
         Ok(match (method, call) {
+            (Method::Post, ["bundles"]) if body["alongside"] == json!(true) && body["standby"] != json!(true) && state.knobs.machines_full => {
+                refusal(400, "too_many_machines", "This account has keys on five machines, each used in the last day. Keys unused for a day make room.")
+            }
+            (Method::Post, ["bundles"]) if body["standby"] == json!(true) && !state.knobs.no_standby && body["renews"].as_str().is_some_and(|renews| !state.held_ready(renews)) => {
+                refusal(400, "nothing_to_stand_by", "The bundle named is gone.")
+            }
+            // Without `renews` (libraries before it): the account's one ready bundle of the class, whoever's
+            // it is, or `update_needed` where there are several.
+            (Method::Post, ["bundles"]) if body["standby"] == json!(true) && !state.knobs.no_standby && body.get("renews").is_none() && state.current.iter().chain(state.beside.iter()).count() > 1 => {
+                refusal(400, "update_needed", "This account uses its keys on more than one device, and this version of the library can't tell which are its own. Update to the latest version.")
+            }
             (Method::Post, ["bundles"]) if state.knobs.no_new_bundles => {
                 refusal(503, "unavailable", "No bundle is taken now.")
             }
-            (Method::Post, ["bundles"]) if body["standby"] == json!(true) && !state.knobs.no_standby && state.current.is_none() => {
+            (Method::Post, ["bundles"]) if body["standby"] == json!(true) && !state.knobs.no_standby && state.current.is_none() && state.beside.is_empty() => {
                 refusal(400, "nothing_to_stand_by", "The account has no ready bundle of this class.")
             }
             (Method::Post, ["bundles"]) => {
@@ -993,6 +1092,13 @@ impl Fake {
                     chain,
                     size: body["size"].as_u64().unwrap() as usize,
                     standby: body["standby"] == json!(true) && !state.knobs.no_standby,
+                    alongside: body["alongside"] == json!(true) && !state.knobs.no_alongside,
+                    renews: match body["renews"].as_str() {
+                        Some(renews) => Some(renews.to_string()),
+                        // (Resolved as above: the one ready bundle there is.)
+                        None if body["standby"] == json!(true) => state.current.iter().chain(state.beside.iter()).next().map(|bundle| bundle.id.clone()),
+                        None => None,
+                    },
                     ..Bundle::default()
                 };
                 // A release's first file is told from its whole one by the hash alone.
@@ -1020,6 +1126,9 @@ impl Fake {
                 let registered = state.bundle_json(&bundle);
                 state.uploading = Some(bundle);
                 answer(201, registered)
+            }
+            (Method::Get, ["bundles", "current"]) if state.current.is_some() && !state.beside.is_empty() => {
+                refusal(400, "update_needed", "This account uses its keys on more than one device, and this version of the library can't tell which are its own.")
             }
             (Method::Get, ["bundles", "current"]) => {
                 state.find_unusable();
@@ -1146,6 +1255,11 @@ impl Fake {
                 bundle.rest = None;
                 answer(200, json!({"message": "The rest was given up."}))
             }
+            (Method::Delete, ["bundles", id]) if state.beside.iter().any(|b| b.id == *id) => {
+                state.beside.retain(|b| b.id != *id);
+                state.end_session_on(id);
+                answer(200, json!({"message": "The bundle was removed."}))
+            }
             (Method::Delete, ["bundles", id]) => {
                 let state = &mut *state;
                 let held = [&mut state.uploading, &mut state.current, &mut state.standby];
@@ -1157,15 +1271,21 @@ impl Fake {
                     None => refusal(404, "not_found", "Not found."),
                 }
             }
+            // (A server that always says the keys are gone says so of the bundle in hand by its id too.)
+            (Method::Get, ["bundles", id]) if state.knobs.always_gone && state.current.as_ref().is_some_and(|b| b.id == *id) => {
+                state.no_bundle(404, "no_bundle")
+            }
             (Method::Get, ["bundles", id]) => {
                 state.find_unusable();
                 if let Some(standing) = state.standby.as_mut().filter(|b| b.id == *id) {
                     standing.asked += 1;
                 }
                 let held = [state.uploading.as_ref(), state.current.as_ref(), state.standby.as_ref()];
-                match held.into_iter().flatten().find(|b| b.id == *id) {
+                match held.into_iter().flatten().chain(state.beside.iter()).find(|b| b.id == *id) {
                     Some(bundle) => answer(200, state.bundle_json(bundle)),
-                    None => refusal(404, "not_found", "Not found."),
+                    None if state.replaced.iter().any(|gone| gone == id) => answer(404, json!({"code": "not_found", "detail": "Not found.", "keys": "replaced"})),
+                    // (Why the bundle named went, where this server says why.)
+                    None => state.no_bundle(404, "not_found"),
                 }
             }
             (Method::Post, ["bundles", id, "parts"]) => {
@@ -1213,10 +1333,29 @@ impl Fake {
                     state.standby = Some(bundle);
                     return Ok(answer(200, state.bundle_json(state.standby.as_ref().unwrap())));
                 }
+                // Kept alongside: it replaces none of the account's, and the one in hand goes beside it.
+                if bundle.alongside {
+                    if state.knobs.machines_full_at_complete {
+                        return Ok(refusal(400, "too_many_machines", "This account has keys on five machines, each used in the last day. Keys unused for a day make room."));
+                    }
+                    let mut body = state.bundle_json(&bundle);
+                    body["replaced"] = Value::Null;
+                    // (A session on the one that goes beside ends here, as one on a bundle replaced does: a
+                    // simplification of this server's, whose devices remove their own earlier bundle next.)
+                    if let Some(before) = state.current.as_ref().map(|b| b.id.clone()) {
+                        state.end_session_on(&before);
+                    }
+                    if let Some(before) = state.current.take() {
+                        state.beside.push(before);
+                    }
+                    state.current = Some(bundle);
+                    return Ok(answer(200, body));
+                }
                 let mut body = state.bundle_json(&bundle);
                 body["replaced"] = json!(state.current.as_ref().map(|b| b.id.clone()));
                 state.current = Some(bundle);
                 state.session = None;
+                state.session_bundle = None;
                     state.pages.iter_mut().for_each(|page| page.ended = true);
                 answer(200, body)
             }
@@ -1234,6 +1373,20 @@ impl Fake {
                 let Some(bundle) = state.standby.take_if(|b| b.id == *id) else {
                     return Ok(refusal(404, "not_found", "Not found."));
                 };
+                // It takes the place of the bundle it renews, where that is another device's beside the
+                // one in hand: the one in hand goes beside it.
+                if let Some(renews) = bundle.renews.clone().filter(|renews| state.beside.iter().any(|b| b.id == *renews)) {
+                    let mut said = bundle;
+                    said.standby = false;
+                    let mut body = state.bundle_json(&said);
+                    body["replaced"] = json!(renews);
+                    state.beside.retain(|b| b.id != renews);
+                    state.end_session_on(&renews);
+                    if let Some(before) = state.current.replace(said) {
+                        state.beside.push(before);
+                    }
+                    return Ok(answer(200, body));
+                }
                 let replaced = state.current.as_ref().map(|b| b.id.clone());
                 let mut said = bundle;
                 said.standby = false;
@@ -1243,15 +1396,41 @@ impl Fake {
                 if !state.knobs.promote_lies {
                     state.current = Some(said);
                     state.session = None;
+                    state.session_bundle = None;
                     state.pages.iter_mut().for_each(|page| page.ended = true);
                 }
                 answer(200, body)
             }
             (Method::Get, ["sessions", "current"]) => {
-                match state.session.as_ref().filter(|(_, asked)| *asked <= 4) {
+                let on = named("bundle");
+                let theirs = |state: &State| on.as_ref().is_some_and(|on| Some(on) != state.session_on().as_ref());
+                match state.session.as_ref().filter(|(_, asked)| *asked <= 4 && !theirs(&state)) {
                     Some(_) => answer(200, state.session_json()),
                     None => refusal(404, "no_session", "No session is open."),
                 }
+            }
+            (Method::Post, ["sessions"]) if state.knobs.session_retries > 0 => {
+                state.knobs.session_retries -= 1;
+                refusal(400, "session_retry", "Keys or sessions changed at that moment; ask again.")
+            }
+            (Method::Post, ["sessions"]) if body["bundle"].as_str().is_some_and(|named| state.replaced.iter().any(|gone| gone == named)) => {
+                answer(400, json!({"code": "no_bundle", "detail": "Keys sent later took the place of these.", "keys": "replaced"}))
+            }
+            (Method::Post, ["sessions"]) if body["bundle"].as_str().is_some_and(|named| state.beside.iter().any(|b| b.id == named)) => {
+                // A session on another bundle of the account's than the one in hand: one an account for now.
+                let named = body["bundle"].as_str().unwrap().to_string();
+                state.knobs.named = Some(named.clone());
+                let open = state.session.as_ref().is_some_and(|(_, asked)| *asked <= 4);
+                if open && state.session_on().as_deref() != Some(named.as_str()) {
+                    return Ok(refusal(400, "too_many_sessions", "This account has as many sessions open as it may."));
+                }
+                if !open {
+                    let id = state.id("session");
+                    state.session = Some((id, 0));
+                    state.session_release = state.in_service(&state.model_name()).unwrap().0;
+                    state.session_bundle = Some(named);
+                }
+                answer(if open { 200 } else { 201 }, state.session_json())
             }
             (Method::Post, ["sessions"]) => {
                 state.knobs.named = body["bundle"].as_str().map(str::to_string);
@@ -1284,10 +1463,14 @@ impl Fake {
                 if open && state.session_release != release {
                     return Ok(refusal(400, "session_open", "A session with another model is open; end it first."));
                 }
+                if open && state.session_bundle.as_ref().is_some_and(|on| state.beside.iter().any(|b| b.id == *on)) {
+                    return Ok(refusal(400, "too_many_sessions", "This account has as many sessions open as it may."));
+                }
                 if !open {
                     let id = state.id("session");
                     state.session = Some((id, 0));
                     state.session_release = release;
+                    state.session_bundle = None;
                 }
                 answer(if open { 200 } else { 201 }, state.session_json())
             }

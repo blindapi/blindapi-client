@@ -17,7 +17,7 @@ states = ["starting", "starting", "ready"]
 def service(method, url, headers, body, timeout_seconds):
     time.sleep(0.5)
     said = {"id": "a-made-up-session", "state": states.pop(0) if len(states) > 1 else states[0],
-            "revision": 3 - len(states), "created_at": "2026-01-01T00:00:00Z"}
+            "revision": 3 - len(states), "created_at": "2026-01-01T00:00:00Z", "bundle": "a-made-up-bundle"}
     return (201 if method == "POST" else 200), [("Content-Type", "application/json")], json.dumps(said).encode()
 
 if sys.argv[1] == "logged":
@@ -25,6 +25,8 @@ if sys.argv[1] == "logged":
 display = Display({"off": False, "asked": True}.get(sys.argv[1]))
 native = _native.Device("http://127.0.0.1:9", tempfile.mkdtemp(), "tacet", service, False, display.native)
 native.sign("a-made-up-token-for-this-test")
+# (A session is this device's only where it names the device's own bundle, and this test makes none.)
+native._hold_bundle_for_tests("a-made-up-bundle")
 print(Tacet(native, display=display).session().state)
 """
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from test_wrappers import TOKEN, Canned
+from test_wrappers import TOKEN, Canned, holding
 
 from blindapi import ApiKeyError, AsyncBlindAPI, BlindAPI, NotSignedInError, _native
 
@@ -134,7 +134,7 @@ def test_signing_out_goes_on_when_the_session_cannot_be_ended(tmp_path):
     def unreachable(method, url, headers, body, timeout_seconds):
         raise OSError("the service is out of reach")
 
-    client = BlindAPI("http://127.0.0.1:9", api_key=KEY, home=tmp_path, transport=unreachable)
+    client = holding(BlindAPI("http://127.0.0.1:9", api_key=KEY, home=tmp_path, transport=unreachable))
     # As if a request had opened a session, which the service now can't be asked about.
     client.sessions._opened, client.sessions._opened_by = SimpleNamespace(id="a-made-up-session-id"), client._native
     with pytest.raises(Exception):
@@ -148,7 +148,7 @@ def test_signing_out_unsigns_the_client_whatever_fails_on_the_way(tmp_path):
     def unreachable(method, url, headers, body, timeout_seconds):
         raise OSError("the session's lookup failed" if "sessions" in url else "the sign-out failed")
 
-    client = BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path, transport=unreachable)
+    client = holding(BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path, transport=unreachable))
     client._native.keep_account()
     # Neither the session's end nor the service's sign-out can be asked for.
     client.sessions._opened, client.sessions._opened_by = SimpleNamespace(id="a-made-up-session-id"), client._native
@@ -157,3 +157,21 @@ def test_signing_out_unsigns_the_client_whatever_fails_on_the_way(tmp_path):
     assert not client.signed_in and not (tmp_path / "account.json").exists()
     # The first failure is the one raised: the session's, before the service's sign-out.
     assert "session's lookup" in str(raised.value)
+
+
+def test_ctrl_c_while_signing_out_still_unsigns_the_client_and_stops_it(tmp_path):
+    def interrupted(method, url, headers, body, timeout_seconds):
+        if "sessions" in url:
+            raise KeyboardInterrupt
+        raise OSError("the sign-out failed")
+
+    client = holding(BlindAPI("http://127.0.0.1:9", token=TOKEN, home=tmp_path, transport=interrupted))
+    client._native.keep_account()
+    client.sessions._opened, client.sessions._opened_by = SimpleNamespace(id="a-made-up-session-id"), client._native
+    # Ctrl-C while the session is ended, then an error from the service's sign-out: every step
+    # is still taken, and the interrupt is what is raised, so the program stops.
+    with pytest.raises(KeyboardInterrupt):
+        client.sign_out()
+    assert not client.signed_in and not (tmp_path / "account.json").exists()
+    # The made-up session is forgotten, so that the end at exit doesn't try it again here.
+    client.sessions._opened = None

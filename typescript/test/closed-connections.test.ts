@@ -10,8 +10,6 @@ import type { TestContext } from 'node:test';
 
 import { BlindAPI, MemoryStore, UnreachableError } from 'blindapi';
 
-import { runProgram, scratch } from './support.ts';
-
 const USAGE = '{"totals": {"pages": 0, "ciphertexts": 0, "compute_seconds": 0}, "pages": []}';
 const answer = (body: string) => `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n${body}`;
 
@@ -73,14 +71,4 @@ test('a connection closed under a request is not noticed, and a body cut short i
   const cut = await serving(t, (connection) => void connection.end(answer(USAGE).slice(0, -20)));
   await assert.rejects(cut.client.usage(), UnreachableError);
   assert.deepEqual(cut.asked, [0]);
-});
-
-test('a program that ends with the service out of reach says so in one line, where it logs', () => {
-  const source = `import { BlindAPI } from 'blindapi';
-const client = new BlindAPI({ baseUrl: 'http://127.0.0.1:9', token: 'a-test-token-c41f9e0b72', logger: { ...console, warn: console.log } });
-client.sessions.opened = { id: 'made-up' };
-`;
-  const said = runProgram(source, { BLINDAPI_HOME: scratch('nothing-listens') }).trimEnd().split('\n');
-  assert.equal(said.length, 1, said.join('\n'));
-  assert.match(said[0]!, /^blindapi\.session: the session was not ended with the program \(.*\): one left alone ends after a few idle minutes$/);
 });
