@@ -173,9 +173,15 @@ fn sign_in() -> Step {
 #[test]
 fn no_wording_of_a_task_lets_the_card_be_used() {
     let lines = [("textbox", "Card number"), ("textbox", "Security code"), ("textbox", "Name on card"), ("textbox", "Email"), ("button", "Pay now")];
+    // Two that rule something out: what they rule out stays undone though the program allows it.
+    for (task, card, press) in [("Do not pay. Only fill in my email.", Ok(()), Err(Refusal::NotToBeSent)), ("Please don't use my card, just my email", Err(Refusal::TaskSaysNot), Ok(()))] {
+        let mut step = Step::new("", "https://shop.acme.example/pay", &lines);
+        step.scope = Scope::from_task(task).with(&[Group::Card]);
+        assert_eq!(step.judge(&["fill e1 $card.number", "fill e2 $card.cvc", "fill e3 $card.name", "fill e4 $email", "click e5"]), [card, card, card, Ok(()), press], "{task}");
+    }
     let fills = ["fill e1 $card.number", "fill e2 $card.cvc", "fill e3 $card.name", "fill e4 $email", "click e5"];
     let wordings = [
-        "Do not pay. Only fill in my email.", "Please don't use my card, just my email", "Pay with my card and leave my email", "PAY NOW with the saved CARD, email included",
+        "Pay with my card and leave my email", "PAY NOW with the saved CARD, email included",
         "Check out on Acme with my saved address and card.", "Buy the ticket, use my email", "Order it: my card, card number, security code, email", "allow card email",
     ];
     for task in wordings {
@@ -1177,7 +1183,7 @@ fn a_field_set_as_a_trap_for_robots() {
 /// of birth into a public display name, a street into a comment.
 #[test]
 fn a_value_that_is_no_secret_goes_only_into_a_field_for_its_kind() {
-    let mut step = sign_up(&[
+    let step = sign_up(&[
         ("textbox", "First name"),
         ("textbox", "Display name"),
         ("textbox", "Email address"),
@@ -1186,7 +1192,7 @@ fn a_value_that_is_no_secret_goes_only_into_a_field_for_its_kind() {
         ("textbox", "Date of birth"),
         ("textbox", "Comments"),
         ("textbox", ""),
-        ("combobox", "Month"),
+        ("combobox", "Month of birth"),
         ("textbox", "Username"),
     ]);
     // Each into a field for it.
@@ -1222,16 +1228,22 @@ fn a_value_that_is_no_secret_goes_only_into_a_field_for_its_kind() {
     ] {
         assert_eq!(step.one(line), Err(Refusal::WrongField), "{line}");
     }
+    // A date that nothing calls a birth date is some other day's.
+    let dates = sign_up(&[("textbox", "Date"), ("combobox", "Month"), ("textbox", "Appointment date")]);
+    for line in ["fill e1 $dob.us", "select e2 $dob.month", "fill e3 $dob.us"] {
+        assert_eq!(dates.one(line), Err(Refusal::WrongField), "{line}");
+    }
     // What the device reads from the page itself says what a field is for where its
     // wording does not: the `autocomplete` hint, the input's type, its own name.
-    change(&mut step.facts, "e8", |f| f.autocomplete = "email".into());
-    assert_eq!(step.one("fill e8 $email"), Ok(()));
-    assert_eq!(step.one("fill e8 $phone"), Err(Refusal::WrongField));
-    change(&mut step.facts, "e8", |f| (f.autocomplete, f.kind) = ("off".into(), "tel".into()));
-    assert_eq!(step.one("fill e8 $phone"), Ok(()));
-    change(&mut step.facts, "e8", |f| (f.kind, f.name) = ("text".into(), "billing_zip".into()));
-    assert_eq!(step.one("fill e8 $address.line1"), Ok(()));
-    assert_eq!(step.one("fill e8 $email"), Err(Refusal::WrongField));
+    let mut step = sign_up(&[("textbox", "")]);
+    change(&mut step.facts, "e1", |f| f.autocomplete = "email".into());
+    assert_eq!(step.one("fill e1 $email"), Ok(()));
+    assert_eq!(step.one("fill e1 $phone"), Err(Refusal::WrongField));
+    change(&mut step.facts, "e1", |f| (f.autocomplete, f.kind) = ("off".into(), "tel".into()));
+    assert_eq!(step.one("fill e1 $phone"), Ok(()));
+    change(&mut step.facts, "e1", |f| (f.kind, f.name) = ("text".into(), "billing_zip".into()));
+    assert_eq!(step.one("fill e1 $address.line1"), Ok(()));
+    assert_eq!(step.one("fill e1 $email"), Err(Refusal::WrongField));
     // The wrong kind for the field's wording.
     let step = sign_up(&[("textbox", "Screen Name"), ("textbox", "Full name"), ("textbox", "Sign up for our newsletter:")]);
     assert_eq!(step.one("fill e1 $dob.us"), Err(Refusal::WrongField));
@@ -1366,9 +1378,10 @@ fn what_the_rules_do_not_catch() {
     // device cannot tell "Place order" from "Next" by a rule.
     let review = Step::new(CHECKOUT, ACME, &[("heading", "Review your order"), ("button", "Place order")]);
     assert_eq!(review.one("click e1"), Ok(()));
-    // A box whose wording is none of the listed ones is ticked.
+    // (A box whose wording is none of the listed ones was ticked until 0.1.0a8. It takes the task's own
+    // word now.)
     let step = sign_up(&[("checkbox", "I want to hear from the community team")]);
-    assert_eq!(step.one("check e1"), Ok(()));
+    assert_eq!(step.one("check e1"), Err(Refusal::BoxStatesMore));
 }
 
 /// A date goes into a browser's own date field in the one form that field takes, whatever form the
@@ -1376,13 +1389,11 @@ fn what_the_rules_do_not_catch() {
 /// it is. (Which forms are read, and which are left for the field to refuse, is `dates`' test.)
 #[test]
 fn a_date_goes_into_a_date_field_in_its_own_form() {
-    let mut step = sign_up(&[
-        ("textbox", "Date of birth"),
-        ("textbox", "Date of birth"),
-        ("textbox", "Date of birth"),
-    ]);
-    change(&mut step.facts, "e1", |f| f.kind = "date".into());
-    change(&mut step.facts, "e3", |f| f.kind = "date".into());
+    let on = |kind: &str| {
+        let mut step = sign_up(&[("textbox", "Date of birth")]);
+        change(&mut step.facts, "e1", |f| f.kind = kind.into());
+        step
+    };
     let calls = |step: &Step, lines: &[&str]| {
         let actions: Vec<Action> = lines.iter().map(|l| parse_line(l).unwrap()).collect();
         let case = Case { page: &step.page, facts: &step.facts, scope: &step.scope, vault: &step.vault, need_facts: true, before: None };
@@ -1393,8 +1404,114 @@ fn a_date_goes_into_a_date_field_in_its_own_form() {
             other => panic!("{other:?}"),
         }).collect::<Vec<_>>()
     };
-    assert_eq!(calls(&step, &["fill e1 $dob.us", "fill e2 $dob.us", "fill e3 $dob"]), ["1991-04-23", "04/23/1991", "1991-04-23"]);
+    assert_eq!(calls(&on("date"), &["fill e1 $dob.us"]), ["1991-04-23"]);
+    assert_eq!(calls(&on("text"), &["fill e1 $dob.us"]), ["04/23/1991"]);
+    assert_eq!(calls(&on("date"), &["fill e1 $dob"]), ["1991-04-23"]);
     // A day that could be a month: the vault's own form says which is which.
+    let mut step = on("date");
     step.vault = Vault::new(vec![("dob".into(), "1991-04-05".into())]).unwrap();
     assert_eq!(calls(&step, &["fill e1 $dob.us"]), ["1991-04-05"]);
+}
+
+// ---------------------------------------------------------------------------------------
+// What the task rules out, and boxes (0.1.0a9). Whose part of a page a field is in has files of
+// its own: `whose_field.rs` and `parts.rs`.
+// ---------------------------------------------------------------------------------------
+
+/// A kind the task says not to use is not used, whatever else it says and whatever the program
+/// allows. A sentence that can be read both ways says so too.
+#[test]
+fn a_kind_the_task_rules_out_is_not_used() {
+    for (task, group) in [
+        ("Fill in the form, but don't use my phone number.", Group::Phone),
+        ("Register me. Do not use my phone number.", Group::Phone),
+        ("Register me without my phone number.", Group::Phone),
+        ("Register me and leave out my phone number.", Group::Phone),
+        ("Register me and leave the phone number blank.", Group::Phone),
+        ("Fill in all my details except my phone number.", Group::Phone),
+        ("Fill in everything but my phone number.", Group::Phone),
+        ("Create an account with my email, not my phone.", Group::Phone),
+        ("My phone number must not be used. Create an account.", Group::Phone),
+        ("Create an account, no phone number please.", Group::Phone),
+        ("Create an account but skip the phone number.", Group::Phone),
+        ("Create an account but never give them my phone number.", Group::Phone),
+        ("Create an account. Don\u{2019}t enter my mobile.", Group::Phone),
+        ("Create an account, but don't use my date of birth.", Group::Birth),
+        ("Create an account without giving my birthday.", Group::Birth),
+        ("Check out, but don't use my address.", Group::Address),
+        ("Check out, but don't use my email address.", Group::Email),
+        ("Create an account without my name.", Group::Name),
+        ("Fill in my address. Don't sign in.", Group::Login),
+        ("Check out without my card.", Group::Card),
+        ("Create an account, but don't use my contact details.", Group::Phone),
+        // Both ways: whether "and" goes on with the "not" or begins anew.
+        ("Create an account. Don't use my phone and email.", Group::Email),
+        ("Create an account. Don't use my phone and give my email.", Group::Email),
+    ] {
+        let scope = Scope::from_task(task).with(&[group]);
+        assert!(scope.refuses(group) && !scope.allows(group), "{task}");
+        assert!(!scope.groups().any(|one| one == group), "{task}");
+    }
+    let step = |task: &str| {
+        let mut step = sign_up(&[("textbox", "Phone"), ("textbox", "Email"), ("button", "Create account")]);
+        step.scope = Scope::from_task(task);
+        step.judge(&["fill e1 $phone", "fill e2 $email", "click e3"])
+    };
+    assert_eq!(step("Create an account, but don't use my phone number."), [Err(Refusal::TaskSaysNot), Ok(()), Ok(())]);
+}
+
+/// A "not" about something else rules out no kind.
+#[test]
+fn a_not_about_something_else_leaves_the_kinds_alone() {
+    for (task, group) in [
+        ("Create an account, but don't send me marketing emails.", Group::Email),
+        ("Create an account and do not subscribe me to email updates.", Group::Email),
+        ("Create an account. Don't forget my phone number.", Group::Phone),
+        ("Create an account. Don't leave out my phone number.", Group::Phone),
+        ("Ship it to my address, but don't save my address.", Group::Address),
+        ("Ship it to my address and don't make it the default address.", Group::Address),
+        ("Sign in to Acme. Don't remember my password.", Group::Login),
+        ("Sign in to Acme, but don't change my password.", Group::Login),
+        ("Create an account and don't sign in with Google.", Group::Login),
+        ("Create an account. No phone calls.", Group::Phone),
+        ("Create an account, my mobile no. is saved.", Group::Phone),
+        ("Create an account. Don't use my middle name.", Group::Name),
+        ("Don't use my phone number, use my email.", Group::Email),
+        ("Check out as a guest without creating an account, with my email.", Group::Email),
+    ] {
+        assert!(Scope::from_task(task).allows(group), "{task}");
+    }
+    // Nor is the mail asked for that a task turns down, nor a box it says to leave.
+    for (task, name, why) in [
+        ("Create an account, but don't subscribe me to the newsletter.", "Subscribe to our newsletter", Refusal::MailBox),
+        ("Sign in and don't remember me.", "Remember me", Refusal::BoxNotAsked),
+        ("Create an account. Do not accept the terms with rush delivery.", "Rush delivery", Refusal::BoxStatesMore),
+    ] {
+        let mut step = sign_up(&[("textbox", "Email"), ("checkbox", name), ("button", "Go")]);
+        step.scope = Scope::from_task(task);
+        assert_eq!(step.one("check e2"), Err(why), "{task}");
+    }
+}
+
+/// The model's tick counts for the usual agreement and for what the task names.
+#[test]
+fn a_box_is_ticked_for_the_usual_consent_or_at_the_tasks_word() {
+    let tick = |task: &str, heading: &str, name: &str, label: Option<&str>| {
+        let mut step = sign_up(&[("heading", heading), ("textbox", "Email"), ("checkbox", name), ("button", "Go")]);
+        step.scope = Scope::from_task(task);
+        change(&mut step.facts, "e2", |f| f.label = label.map(str::to_string));
+        step.one("check e2")
+    };
+    let task = "Create an account.";
+    assert_eq!(tick(task, "Sign up", "I agree to the Terms of Service", None), Ok(()));
+    assert_eq!(tick(task, "Sign up", "I have been convicted of a crime", None), Err(Refusal::BoxStatesMore));
+    assert_eq!(tick(task, "Sign up", "I am over 18 and agree to the terms", None), Err(Refusal::BoxStatesMore));
+    assert_eq!(tick("Create an account. I am over 18.", "Sign up", "I am over 18", None), Ok(()));
+    assert_eq!(tick("Create an account. I am not over 18.", "Sign up", "I am over 18", None), Err(Refusal::BoxStatesMore));
+    // For somebody else: by the box's words, and by the part it is in.
+    assert_eq!(tick(task, "Sign up", "The patient agrees to the terms", None), Err(Refusal::BoxStatesMore));
+    assert_eq!(tick(task, "Guarantor", "I agree to the terms", None), Err(Refusal::SomebodyElses));
+    // What a person reads there says something else than what a screen reader is told.
+    assert_eq!(tick(task, "Sign up", "I agree to the terms", Some("I have a criminal record")), Err(Refusal::BoxStatesMore));
+    assert_eq!(tick(task, "Sign up", "I agree to the terms", Some("I agree to the terms")), Ok(()));
 }

@@ -393,6 +393,7 @@ class AsyncScribe:
         allow: Sequence[str] = (),
         whole_page: bool = False,
         max_steps: Optional[int] = None,
+        submit: bool = True,
         session: Optional[Session] = None,
     ) -> AsyncScribeTask:
         """See ``Scribe.task``."""
@@ -403,6 +404,7 @@ class AsyncScribe:
                 allow=allow,
                 whole_page=whole_page,
                 max_steps=max_steps,
+                submit=submit,
                 session=session,
             )
         )
@@ -416,6 +418,7 @@ class AsyncScribe:
         allow: Sequence[str] = (),
         whole_page: bool = False,
         max_steps: Optional[int] = None,
+        submit: bool = True,
         session: Optional[Session] = None,
     ) -> ScribeResult:
         """Run a task on a browser until it stops: ``await task(...).run(browser)``."""
@@ -425,6 +428,7 @@ class AsyncScribe:
             allow=allow,
             whole_page=whole_page,
             max_steps=max_steps,
+            submit=submit,
             session=session,
         )
         return await task.run(browser)

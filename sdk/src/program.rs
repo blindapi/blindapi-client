@@ -88,8 +88,9 @@ const BY_HAND: &str = "--again-by-hand";
 /// tells the one from the other.
 const NO_ANSWER: &str = "no answer for this text. Asking again gives the same and sends nothing; it goes again by itself once this device's key has been changed (`--again-by-hand`, for a person and not for a script, sends it once more now)";
 
-const FLAGS: [&str; 8] = [
+const FLAGS: [&str; 9] = [
     "--whole-page",
+    "--no-submit",
     "--no-browser",
     "--first-only",
     "--at-once",
@@ -545,6 +546,9 @@ fn step(args: &Args) -> Result<(), Failure> {
     if args.options.contains_key("--whole-page") {
         task = task.whole_page();
     }
+    if args.options.contains_key("--no-submit") {
+        task = task.submit(false);
+    }
     if let Some(names) = args.options.get("--allow") {
         let known = || Group::all().map(|group| group.name()).join(", ");
         let groups: Result<Vec<Group>, String> = names.split(',').map(|name| Group::named(name.trim()).ok_or_else(|| format!("--allow takes kinds of vault value ({}), and {name:?} is none", known()))).collect();
@@ -591,6 +595,10 @@ fn step(args: &Args) -> Result<(), Failure> {
         Step::Stop(Stop::Dropped) => println!("no answer for this page"),
         Step::Stop(Stop::Stuck { refused }) => {
             println!("nothing to carry out");
+            held_back(&refused);
+        }
+        Step::Stop(Stop::NotSent { refused }) => {
+            println!("filled, not sent");
             held_back(&refused);
         }
         Step::Stop(Stop::StepLimit) => println!("the task has sent as many pages as it may"),

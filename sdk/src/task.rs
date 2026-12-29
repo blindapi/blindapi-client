@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use blindapi_page::actions::{Action, BrowserCall};
 use blindapi_page::facts::Facts;
 use blindapi_page::model::ClientModel;
-use blindapi_page::rules::{scheme_and_host, Case, Filled, Group, Refusal, Scope};
+use blindapi_page::rules::{self, scheme_and_host, Case, Filled, Group, Refusal, Scope};
 use blindapi_page::snapshot::{self, Element};
 use blindapi_page::vault::{self, Vault};
 use blindapi_page::banner::{self, Way};
@@ -233,7 +233,11 @@ pub enum Stop {
     /// The page is longer than the pages of the shape this task was given
     /// ([`Task::in_shape`]), and was not sent.
     PageTooLong,
+    /// The program ([`Task::submit`]) or the task's own words say not to send the form. It was filled, and no
+    /// button was pressed. `refused` is what the last step held back.
+    NotSent { refused: Vec<(Action, Refusal)> },
 }
+
 fn held_back(refused: &[(Action, Refusal)]) -> serde_json::Value {
     refused
         .iter()
@@ -243,7 +247,8 @@ fn held_back(refused: &[(Action, Refusal)]) -> serde_json::Value {
 
 impl Stop {
     /// The same as plain data, for a caller in another language: `{"stop": "done"}`,
-    /// `gave_up`, `dropped`, `step_limit`, `page_too_long`, or `stuck` with `refused` beside it.
+    /// `gave_up`, `dropped`, `step_limit`, `page_too_long`, or `stuck` and `not_sent` with `refused`
+    /// beside them.
     pub fn json(&self) -> serde_json::Value {
         match self {
             Stop::Done => serde_json::json!({"stop": "done"}),
@@ -254,6 +259,7 @@ impl Stop {
             }
             Stop::StepLimit => serde_json::json!({"stop": "step_limit"}),
             Stop::PageTooLong => serde_json::json!({"stop": "page_too_long"}),
+            Stop::NotSent { refused } => serde_json::json!({"stop": "not_sent", "refused": held_back(refused)}),
         }
     }
 }
@@ -463,6 +469,17 @@ impl Task {
     /// Leave notices about cookies alone ([`Task::notice`]).
     pub fn leave_notices(mut self) -> Task {
         self.clears = false;
+        self
+    }
+
+    /// Whether the form is sent (it is unless said). With `false` no button is pressed, whatever the
+    /// task says: the form is filled, and the run ends as [`Stop::NotSent`]. A task's own words are read
+    /// for "don't submit it" too, but this is the sure way to say it. `true` takes nothing back that the
+    /// task says.
+    pub fn submit(mut self, submit: bool) -> Task {
+        if !submit {
+            self.scope = std::mem::take(&mut self.scope).unsent();
+        }
         self
     }
 
@@ -747,7 +764,8 @@ impl Task {
                 before.page_text == reading.prompt.page_text && before.url == reading.page.url;
             if same && !before.refused.is_empty() {
                 let refused = before.refused.clone();
-                return Ok(Next::Stop(self.stop(Stop::Stuck { refused })));
+                let filled = self.scope.holds_back() && !before.filled.is_empty();
+                return Ok(Next::Stop(self.stop(if filled { Stop::NotSent { refused } } else { Stop::Stuck { refused } })));
             }
         }
         if self.sent >= self.max_steps {
@@ -755,6 +773,26 @@ impl Task {
         }
         self.sent += 1;
         Ok(Next::Send(Seen { reading, vault }))
+    }
+
+    /// Whether a call would leave the page as it is: the field holds the value, however the page writes
+    /// it, or the step before gave it the same one and the browser had no trouble with it.
+    fn is_there(&self, page: &snapshot::Page, action: &Action, call: &BrowserCall) -> bool {
+        let Some(control) = page.control(&action.control) else { return false };
+        let digits = |text: &str| text.chars().filter(char::is_ascii_digit).collect::<String>();
+        let same = |held: &str, given: &str| {
+            let (one, two) = (digits(held), digits(given));
+            held.trim().eq_ignore_ascii_case(given.trim()) || two.len() > 6 && !given.chars().any(char::is_alphabetic) && one.len() > 6 && (one.ends_with(&two) || two.ends_with(&one))
+        };
+        let again = |held: &str| {
+            let before = self.before.as_ref().filter(|before| before.url == page.url && self.browser_errors.is_empty());
+            !held.trim().is_empty() && before.is_some_and(|before| before.answer.actions.contains(action))
+        };
+        match call {
+            BrowserCall::Type { text, .. } => same(&control.value, text) || again(&control.value),
+            BrowserCall::Select { value, .. } => same(&control.selected, value) || again(&control.selected),
+            BrowserCall::Click { .. } | BrowserCall::Ask { .. } => false,
+        }
     }
 
     /// The last, local half of a step: `answer` is the opened reply
@@ -768,6 +806,7 @@ impl Task {
     pub async fn finish_looking(&mut self, seen: Seen, answer: Option<Answer>, look: &mut (impl AsyncLook + ?Sized)) -> Step {
         let Seen { reading, vault } = seen;
         self.again = false;
+        let whole = reading.whole;
         // Look at the page's controls now, just before acting, not when the snapshot was
         // taken: the reply took its time. Every control is looked at whatever the reply
         // turned out to be, and only then is it asked whether there was one: the site sees
@@ -784,6 +823,7 @@ impl Task {
         let Some(answer) = answer else {
             return Step::Stop(self.stop(Stop::Dropped));
         };
+        facts.beside(whole);
         let case = Case {
             page: &reading.page,
             facts: &facts,
@@ -793,9 +833,18 @@ impl Task {
             before: self.before.as_ref().map(|before| &before.filled),
         };
         let outcome = carry_out(&case, &answer.actions);
-        let ending = if outcome.done {
+        // What the task said not to send is filled, by this step or by one before it.
+        let filled = !outcome.filled.is_empty() || self.before.as_ref().is_some_and(|before| !before.filled.is_empty());
+        // Nor is there anything left to do where the step would only put in what is there already.
+        let idle = outcome.calls.iter().all(|(action, call)| self.is_there(&reading.page, action, call));
+        let gave_up = answer.actions.iter().any(|a| a.verb == "fail");
+        // The model presses in the same breath as it fills, and may have left a field for the next page.
+        let full = outcome.held_back && !rules::has_room(&case, &outcome.filled);
+        let ending = if self.scope.holds_back() && filled && !gave_up && (full || outcome.done || idle) {
+            Some(Stop::NotSent { refused: outcome.refused.clone() })
+        } else if outcome.done {
             Some(Stop::Done)
-        } else if answer.actions.iter().any(|a| a.verb == "fail") {
+        } else if gave_up {
             Some(Stop::GaveUp)
         } else if outcome.calls.is_empty() {
             Some(Stop::Stuck {
@@ -807,9 +856,9 @@ impl Task {
         self.said = Some(answer.clone());
         self.browser_errors.clear();
         self.in_the_way = self.in_the_way.filter(|why| *why == NOTICE || outcome.calls.is_empty());
-        if outcome.calls.is_empty() {
-            let stop = ending.expect("a step with no calls ends the task");
-            return Step::Stop(self.stop(stop));
+        match ending {
+            Some(stop) if outcome.calls.is_empty() || idle && matches!(stop, Stop::NotSent { .. }) => return Step::Stop(self.stop(stop)),
+            _ => {}
         }
         let mut goes = Vec::new();
         for (action, call) in &outcome.calls {

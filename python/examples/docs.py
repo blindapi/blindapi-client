@@ -137,7 +137,7 @@ def describe(step: Step) -> None:
         for refused in step.held_back:
             print("held back:", refused.action, "-", refused.why)
     else:
-        # The task is over: "done" when it is complete.
+        # The task is over: "done" when the model says it is complete.
         print(step.reason)
 
 

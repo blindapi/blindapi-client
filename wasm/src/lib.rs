@@ -99,8 +99,8 @@ fn vault(text: &str) -> Result<Vault, JsError> {
 
 /// A task in the user's words with the vault it may type from, and what else was said of it
 /// as JSON, every entry optional: `{"whole_page": bool, "allow": ["card", ...], "max_steps":
-/// n}`. `allow` names kinds of vault value the task may use beyond what its wording asks
-/// for; `max_steps` is the most pages it sends.
+/// n, "submit": bool}`. `allow` names kinds of vault value the task may use beyond what its wording asks
+/// for; `max_steps` is the most pages it sends; with `submit` false no button is pressed.
 pub(crate) fn task_with(text: &str, vault_json: &str, options_json: &str) -> Result<blindapi::Task, JsError> {
     let options: Value = serde_json::from_str(options_json).map_err(told)?;
     let mut groups = Vec::new();
@@ -113,6 +113,9 @@ pub(crate) fn task_with(text: &str, vault_json: &str, options_json: &str) -> Res
     let mut task = blindapi::Task::new(text, vault(vault_json)?).allow(&groups);
     if options["whole_page"].as_bool() == Some(true) {
         task = task.whole_page();
+    }
+    if options["submit"].as_bool() == Some(false) {
+        task = task.submit(false);
     }
     if let Some(steps) = options["max_steps"].as_u64() {
         task = task.max_steps(steps as usize);

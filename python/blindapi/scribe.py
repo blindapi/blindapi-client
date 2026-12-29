@@ -171,11 +171,14 @@ class Act:
 class Stop:
     """The task is over, and nothing more is sent for it.
 
-    ``reason`` is ``done`` (the task is complete), ``gave_up`` (the model cannot do it),
+    ``reason`` is ``done`` (the model says the task is complete), ``gave_up`` (it says it
+    cannot do the task), ``not_sent`` (the form was not to be sent, by ``submit=False`` or by
+    the task: it is filled as far as Scribe could, and no button was pressed),
     ``stuck`` (nothing can be carried out that would change the page; ``held_back`` says
     what was refused), ``step_limit`` (the task has sent as many pages as it may) or
     ``dropped`` (the reply could not be used). After ``dropped`` do not run the task again
-    by itself: tell the user it did not work.
+    by itself: tell the user it did not work. In a loop of your own, ``held_back`` here has
+    the last step's refusals; the ones before it came with each ``Act``.
     """
 
     reason: str
@@ -465,6 +468,7 @@ class Scribe(Model):
         allow: Sequence[str] = (),
         whole_page: bool = False,
         max_steps: Optional[int] = None,
+        submit: bool = True,
         session: Optional[Session] = None,
     ) -> ScribeTask:
         """A task in the user's words, with the vault it may type from.
@@ -474,7 +478,12 @@ class Scribe(Model):
         names kinds of value it may use as well (``login``, ``card``, ``address``,
         ``name``, ``email``, ``phone``, ``birth``); a wording that is not understood
         allows nothing until ``allow`` says what. No wording gives leave to use a payment
-        card: that takes ``allow=["card"]``.
+        card: that takes ``allow=["card"]``. A kind the task rules out ("don't use my phone
+        number") is not used, whatever ``allow`` names. 
+
+        With ``submit=False`` no button is pressed, whatever the task says: the form is
+        filled, and the run ends with ``not_sent``. That is the sure way to say it. "Don't
+        submit it" in the task is read too, but not every wording is understood.
 
         ``whole_page`` gives the model the whole page instead of the form cut out of it.
         ``max_steps`` is the most pages the task sends (8 unless said). ``session`` is the
@@ -482,7 +491,7 @@ class Scribe(Model):
         """
         vault = vault or Vault({})
         native = _native.Task(
-            text, vault._values, vault._sites, list(allow), whole_page, max_steps
+            text, vault._values, vault._sites, list(allow), whole_page, max_steps, submit
         )
         return ScribeTask(self, native, session)
 
@@ -495,6 +504,7 @@ class Scribe(Model):
         allow: Sequence[str] = (),
         whole_page: bool = False,
         max_steps: Optional[int] = None,
+        submit: bool = True,
         session: Optional[Session] = None,
     ) -> ScribeResult:
         """Run a task on a browser until it stops: ``task(...).run(browser)``."""
@@ -504,6 +514,7 @@ class Scribe(Model):
             allow=allow,
             whole_page=whole_page,
             max_steps=max_steps,
+            submit=submit,
             session=session,
         )
         return task.run(browser)

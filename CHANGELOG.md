@@ -1,5 +1,32 @@
 # Changes
 
+## 0.1.0a9 (Python), 0.1.0-alpha.7 (npm)
+
+This version is about Scribe. In our own tests on made-up pages, 0.1.0a8 (npm 0.1.0-alpha.6) often typed the person's own details into the parts of a form that ask for somebody else's, and pressed the button though the task said not to submit. Earlier versions have the same gap. Please update if you use Scribe.
+
+**What a program has to change**
+
+- **A run can end with a new reason, `not_sent`:** the form was filled as far as Scribe could, and not sent because the program or the task says so. `done` is false for it. A program that lists every reason has to know this one.
+
+**New**
+
+- **`submit=False`** (`submit: false` in npm, `--no-submit` for the `blindapi step` command): the form is filled and no button is pressed, whatever the task says. This is the sure way to say it.
+
+**Changed**
+
+- **A task that says not to submit, send, press, click or continue gets no button pressed,** and neither does one that says you'll send it yourself. Words in a task such as "don't send it" aren't always understood, so `submit=False` is the sure way.
+- **A saved detail is typed only into a part of the page that is for the person in the vault.** Where two parts of a page ask for the same kind of detail, or one says that it is the person's, a detail goes only into a part whose title is plainly that person's ("Your details", "Patient", "Shipping address"). Every other part stays empty, and so does one that names somebody else or a company (an emergency contact, a spouse, an employer, a second applicant) and a field whose label or hint says that it is theirs. A page with one part is filled as before, under almost any title. So on a form in several parts, a part whose title doesn't clearly say that it's the person's can stay empty.
+- **Details of another time or place stay empty:** an address, a name, an email or a phone number under a title or label such as "Previous address", "New address", "Temporary address", "Property address", "Name at birth" or "Backup phone", also on a page about one person. Only you know which one the vault has.
+- **A box is ticked only for the usual agreement to a site's terms, for the sentence that what stands in the form is true, or where the task names it.** A box that states anything else ("I have been convicted of a crime"), or speaks for somebody else, is left to you.
+- **A kind of detail that the task rules out isn't used:** "don't use my phone number", "without my address", "everything except my date of birth". Before, naming it was enough to allow it. It isn't used either where `allow` names it.
+- `held_back` (`heldBack`) has the reasons for all of this. It lists what Scribe wanted to do and the checks refused, not every field that was left empty.
+- A box that is ticked already is left ticked. Before, Scribe could click it again at every step, which took the tick out and put it back until the task ran to its limit of pages.
+- A date of birth goes only into a field that speaks of birth, or that stands under a title that does. Before, it also went into "Appointment date" and into a field that is only called "Date".
+- Where a part of a form has several fields for one kind of detail ("Phone" and "Work phone", "Player 1 name" and "Player 2 name"), yours goes into one of them, the plain one or the first. "Work email" alone is filled as before. A field whose label names a condition ("Email to use if you lose access") stays empty.
+- Where a part, a field or a box was left empty, the form is still sent without it, as before, unless `submit=False` is set or the site refuses. Look at `held_back` after a run, or set the option and look the form over.
+
+How the checks decide is in the README, under "What the checks hold, and what they don't". They change nothing about what is sent to the service.
+
 ## 0.1.0a8 (Python), 0.1.0-alpha.6 (npm)
 
 **What a program has to change**

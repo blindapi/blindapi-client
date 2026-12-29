@@ -10,6 +10,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::snapshot::Page;
+
 /// The function the browser runs on one control. It returns the object [`DomFacts`] reads.
 pub const PROBE: &str = include_str!("probe.js");
 
@@ -52,6 +54,63 @@ pub struct DomFacts {
     pub visible: bool,
     /// Why a person could not see it, when they could not.
     pub why: String,
+    /// What a person can read as the control's label: its label's text, or a text beside it that is
+    /// its name, or the hint in it. Empty where only a screen reader is told what it is for, `None`
+    /// for facts recorded before this was read.
+    pub label: Option<String>,
+    /// The text right before it, with no other control in between.
+    pub beside: String,
+    /// The titles before it on its document's page, the nearest first: headings, the legends of groups
+    /// of fields, and lines that are drawn as a title ([`crate::whose`]). `None` for facts recorded
+    /// before this was read.
+    pub titles: Option<Vec<Title>>,
+    /// Those are all the headings there are: the look got to the page's beginning, and into every part
+    /// of it.
+    pub all_titles: bool,
+}
+
+/// A title over a control, as the browser draws it.
+#[derive(Clone, Default, PartialEq)]
+pub struct Title {
+    /// Its number among the document's elements. Only ever compared.
+    pub at: usize,
+    pub text: String,
+    /// Lower is higher up: a heading's level, 6.5 for a legend, from 7 for a line by the size it is
+    /// drawn in.
+    pub rank: f64,
+    /// For the name of a group: whether the control is in the group.
+    pub holds: Option<bool>,
+    /// It does not belong to a group or a form that the control is outside of.
+    pub open: bool,
+    /// A heading in the page's own markup.
+    pub heading: bool,
+    /// A person can see it.
+    pub seen: bool,
+    /// A screen reader is told of it, and so is the page's text ([`crate::snapshot`]).
+    pub told: bool,
+}
+
+/// Without its words: they are the page's, and no log is to have them.
+impl std::fmt::Debug for Title {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Title({}, {})", self.at, self.rank)
+    }
+}
+
+impl Title {
+    fn from_json(value: &Value) -> Option<Title> {
+        let flag = |field: &str| value.get(field)?.as_bool();
+        Some(Title {
+            at: value.get("at")?.as_u64()? as usize,
+            text: value.get("text")?.as_str()?.to_string(),
+            rank: value.get("rank")?.as_f64()?,
+            holds: flag("holds"),
+            open: flag("open")?,
+            heading: flag("heading")?,
+            seen: flag("seen")?,
+            told: flag("told")?,
+        })
+    }
 }
 
 impl DomFacts {
@@ -76,6 +135,10 @@ impl DomFacts {
             frames: None,
             visible: flag("visible")?,
             why: text("why")?,
+            label: text("label"),
+            beside: text("beside").unwrap_or_default(),
+            titles: value.get("titles").and_then(Value::as_array).map(|titles| titles.iter().filter_map(Title::from_json).collect()),
+            all_titles: flag("all_titles").unwrap_or(false),
         })
     }
 }
@@ -84,12 +147,24 @@ impl DomFacts {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facts {
     by_id: HashMap<String, DomFacts>,
+    whole: Option<Page>,
 }
 
 impl Facts {
     /// No facts at all: what a snapshot alone gives.
     pub fn none() -> Facts {
         Facts::default()
+    }
+
+    /// The page as it was read whole, where the model is given only its form: for the headings that
+    /// were left out ([`crate::whose`]). It is the device's own and goes nowhere.
+    pub fn beside(&mut self, whole: Page) {
+        self.whole = Some(whole);
+    }
+
+    /// The whole page, where it was given.
+    pub fn whole(&self) -> Option<&Page> {
+        self.whole.as_ref()
     }
 
     pub fn set(&mut self, id: &str, facts: DomFacts) {

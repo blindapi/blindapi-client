@@ -29,7 +29,7 @@ impl Form {
 impl Form {
     /// `vault` is JSON: `{"values": [[key, value], ...], "sites": {site: [domain, ...]}}`.
     /// `options` is JSON, every entry optional: `{"whole_page": bool, "allow": ["card", ...],
-    /// "max_steps": n}`.
+    /// "max_steps": n, "submit": bool}`.
     #[wasm_bindgen(constructor)]
     pub fn new(text: &str, vault_json: &str, options_json: &str) -> Result<Form, JsError> {
         let task = crate::task_with(text, vault_json, options_json)?;

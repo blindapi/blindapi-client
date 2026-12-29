@@ -45,5 +45,5 @@ with sync_playwright() as playwright:
             task.browser_errors(failed)
     chromium.close()
 
-# "done" when the task is complete.
+# "done" when the model says the task is complete.
 print(step.reason)

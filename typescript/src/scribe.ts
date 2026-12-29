@@ -187,14 +187,18 @@ export interface Act {
 /**
  * The task is over, and nothing more is sent for it.
  *
- * `reason` is `done` (the task is complete), `gave_up` (the model cannot do it), `stuck`
+ * `reason` is `done` (the model says the task is complete), `gave_up` (it says it cannot do the
+ * task), `not_sent` (the form was not to be sent, by `submit: false` or by the task: it is filled as
+ * far as Scribe could, and no button was pressed), `stuck`
  * (nothing can be carried out that would change the page; `heldBack` says what was refused),
  * `step_limit` (the task has sent as many pages as it may) or `dropped` (the reply could not
- * be used). After `dropped` do not run the task again by itself: tell the user it did not work.
+ * be used). After `dropped` do not run the task again by itself: tell the user it did not work. In a
+ * loop of your own, `heldBack` here has the last step's refusals; the ones before it came with each
+ * `Act`.
  */
 export interface Stop {
   kind: 'stop';
-  reason: 'done' | 'gave_up' | 'stuck' | 'step_limit' | 'dropped';
+  reason: 'done' | 'gave_up' | 'not_sent' | 'stuck' | 'step_limit' | 'dropped';
   heldBack: HeldBack[];
 }
 
@@ -203,7 +207,7 @@ export type Step = Act | Stop;
 /** How a task on a browser ended. */
 export interface ScribeResult {
   stop: Stop;
-  /** Whether the task is complete. */
+  /** Whether the model says the task is complete. */
   done: boolean;
   /** Pages sent to the service. */
   pages: number;
@@ -230,6 +234,10 @@ export interface TaskOptions {
   wholePage?: boolean;
   /** The most pages the task sends (8 unless said). */
   maxSteps?: number;
+  /** With `false` no button is pressed, whatever the task says: the form is filled, and the run ends
+   * with `not_sent`. This is the sure way to say it; "don't submit it" in the task is read too, but
+   * not every wording is understood. */
+  submit?: boolean;
   /** The session to use; without it this device's open one is, and is waited for. */
   session?: Session;
 }
@@ -275,6 +283,7 @@ export class ScribeTask {
       whole_page: this.#options.wholePage ?? false,
       allow: this.#options.allow ?? [],
       max_steps: this.#options.maxSteps,
+      submit: this.#options.submit ?? true,
     });
     this.#native = module(() => new wasm.Form(this.#text, this.#vault.json(), options));
     return this.#native;
@@ -488,7 +497,10 @@ export class Scribe extends Model {
    * What the task may use is read off its wording, in English: "Sign in to my Acme account."
    * may use the login saved for the page's site and nothing else. `allow` names kinds of
    * value it may use as well; a wording that is not understood allows nothing until `allow`
-   * says what. No wording gives leave to use a payment card: that takes `allow: ['card']`.
+   * says what. No wording gives leave to use a payment card: that takes `allow: ['card']`. A
+   * kind the task rules out ("don't use my phone number") is not used, whatever `allow` names. With
+   * `submit: false` the form is filled and never sent, and the run ends with `not_sent`; a task that
+   * says so in words Scribe understands does the same.
    */
   task(text: string, vault: Vault = new Vault({}), options: TaskOptions = {}): ScribeTask {
     return new ScribeTask(this.around, this, text, vault, options);

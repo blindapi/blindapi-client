@@ -4,7 +4,7 @@
     blindapi setup [--first-only | --at-once] fetch the release, make the secret key and the keys, send them
     blindapi rest [--again]                  send what is still to send: a renewed key's keys, and the rest where they go in two uploads
     blindapi status
-    blindapi step SNAPSHOT --task TEXT --vault FILE [--facts FILE] [--whole-page] [--allow KINDS]
+    blindapi step SNAPSHOT --task TEXT --vault FILE [--facts FILE] [--whole-page] [--no-submit] [--allow KINDS]
     blindapi find [TEXT] [--file FILE] [--json] [--again-by-hand]   what a text model finds in a text (Tacet; `--model heron` for entities)
     blindapi teach NAME LABELS.json                  teach a set of labels and keep it as NAME (Cascade)
     blindapi classify NAME [TEXT] [--file FILE] [--most N] [--again-by-hand]   the label of a text, of the labels taught as NAME

@@ -79,9 +79,9 @@ impl Task {
 impl Task {
     /// `values` are the vault's entries in its own order and `sites` the domains each saved
     /// login belongs to. `allow` names kinds of value the task may use beyond what its
-    /// wording asks for.
+    /// wording asks for. With `submit` false no button is pressed.
     #[new]
-    #[pyo3(signature = (text, values, sites, allow, whole_page, max_steps=None))]
+    #[pyo3(signature = (text, values, sites, allow, whole_page, max_steps=None, submit=true))]
     fn new(
         text: &str,
         values: Vec<(String, String)>,
@@ -89,6 +89,7 @@ impl Task {
         allow: Vec<String>,
         whole_page: bool,
         max_steps: Option<usize>,
+        submit: bool,
     ) -> PyResult<Task> {
         let mut groups = Vec::new();
         for name in &allow {
@@ -97,7 +98,7 @@ impl Task {
                 PyValueError::new_err(format!("{name:?} is not one of {}", names.join(", ")))
             })?);
         }
-        let mut task = blindapi::Task::new(text, vault(values, sites)?).allow(&groups);
+        let mut task = blindapi::Task::new(text, vault(values, sites)?).allow(&groups).submit(submit);
         if whole_page {
             task = task.whole_page();
         }

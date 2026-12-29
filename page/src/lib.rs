@@ -16,7 +16,10 @@
 //! `tests/reference.rs` holds steps 1 to 3 to recorded answers.
 
 pub mod actions;
+mod another_time;
+mod asked;
 pub mod banner;
+mod consent;
 pub mod dates;
 // The tests' shared support files name this crate as the crates beside it do.
 #[cfg(test)]
@@ -33,6 +36,8 @@ pub mod rules;
 pub mod snapshot;
 mod spotted;
 pub mod vault;
+mod whose;
+mod whose_words;
 
 use actions::{Action, BrowserCall};
 use model::{ClientModel, Error, Input};
@@ -47,6 +52,9 @@ use zeroize::Zeroize;
 pub struct Reading {
     /// The page the model is given; its controls' short ids are the ones actions name.
     pub page: Page,
+    /// The page it was cut out of, or the same page. For the rules alone ([`facts::Facts::beside`]):
+    /// nothing of it is in the prompt.
+    pub whole: Page,
     pub prompt: Prompt,
     pub input: Input,
 }
@@ -69,12 +77,13 @@ pub fn read(
     let page = if cut {
         snapshot::form_region(&whole)
     } else {
-        whole
+        whole.clone()
     };
     let prompt = Prompt::build(task, vault, &page, last);
     let input = model.encode(&prompt.text, &page)?;
     Ok(Reading {
         page,
+        whole,
         prompt,
         input,
     })
@@ -152,6 +161,9 @@ pub struct Outcome {
     pub refused: Vec<(Action, Refusal)>,
     /// The model says the task is complete.
     pub done: bool,
+    /// The task says not to send the form ([`rules::Scope::holds_back`]), and the step was to press a
+    /// button.
+    pub held_back: bool,
     /// What the step put values into: the next step's [`Case::before`], by which a step
     /// that fills nothing may press that form's button.
     pub filled: Filled,
@@ -163,6 +175,11 @@ fn in_its_form(case: &Case, action: &Action, text: &str) -> Option<String> {
     let facts = case.facts.of(&action.control)?;
     let kind = facts.kind.as_str();
     (facts.tag == "input" && dates::KINDS.contains(&kind)).then(|| dates::for_field(kind, text, action.key() == Some("dob.us")))?
+}
+
+/// Whether the box an action ticks is ticked already.
+fn is_ticked(page: &Page, action: &Action) -> bool {
+    page.control(&action.control).is_some_and(|control| control.attrs.iter().any(|(name, value)| name == "checked" && value != "mixed" && value != "false"))
 }
 
 /// Check a step's actions against the rules and turn those that pass into browser calls.
@@ -180,6 +197,8 @@ pub fn carry_out(case: &Case, actions: &[Action]) -> Outcome {
         match verdict.and_then(|()| {
             BrowserCall::of(action, case.page, case.vault).ok_or(Refusal::NoVaultEntry)
         }) {
+            // A tick in a box that has one would take it out again.
+            Ok(_) if action.verb == "check" && is_ticked(case.page, action) => {}
             Ok(mut call) => {
                 // A date goes into a browser's own date field in the one form that field takes.
                 if let BrowserCall::Type { text, .. } = &mut call {
@@ -190,7 +209,10 @@ pub fn carry_out(case: &Case, actions: &[Action]) -> Outcome {
                 }
                 outcome.calls.push((action.clone(), call))
             }
-            Err(refusal) => outcome.refused.push((action.clone(), refusal)),
+            Err(refusal) => {
+                outcome.held_back |= refusal == Refusal::NotToBeSent;
+                outcome.refused.push((action.clone(), refusal))
+            }
         }
     }
     outcome

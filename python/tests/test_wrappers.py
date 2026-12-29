@@ -180,6 +180,9 @@ def test_a_step_reads_as_calls_or_a_stop_and_shows_no_value():
     assert "hunter2" not in repr(act) and "browser_type" in repr(act)
     assert act.calls[0] == Call("fill e2 $login.acme.password", "browser_type", act.calls[0].arguments)
     assert _step('{"stop": "done"}') == Stop("done") and Stop("done").done
+    # A task that says not to send the form: what was left is said, and it is not done.
+    unsent = _step('{"stop": "not_sent", "refused": [{"action": "click e2", "why": "the form is not to be sent"}]}')
+    assert unsent == Stop("not_sent", (HeldBack("click e2", "the form is not to be sent"),)) and not unsent.done
     stuck = _step('{"stop": "stuck", "refused": [{"action": "fill e1 $email", "why": "w"}]}')
     assert stuck == Stop("stuck", (HeldBack("fill e1 $email", "w"),)) and not stuck.done
 

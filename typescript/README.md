@@ -2,7 +2,7 @@
 
 The TypeScript client for [BlindAPI](https://blindapi.ai): models that run in the cloud on data only your device can read. Your device makes the keys, encrypts every page and text before it is sent, and opens every reply. The service computes on what it cannot see.
 
-- **Scribe** is a browser agent that fills in forms. The cloud never sees the page or the details it types.
+- **Scribe** is a browser agent that fills in forms and sends them. The cloud never sees the page or the details it types.
 - **Tacet** finds personal and health information in a text. The cloud never sees the text.
 - **Heron** finds the named entities in a text: people, organizations, places and more. The cloud never sees the text.
 - **Cascade** sorts a text into labels of your own. The cloud never sees the text, and your labels stay on your device.
@@ -214,6 +214,14 @@ Scribe checks where a form goes before it presses a button, once with the rest o
 
 A page's own script can do what it likes with a value as soon as it is typed. In a loop of your own that leaves out `task.guard`, or with a browser driver that has no `guard`, only the check before the press holds; a form that names no method and has no script to send it can then put what is in it, a password too, into the address of its own site. So give a task details only for sites you trust with them.
 
+To fill a form and not send it, pass `submit: false`. No button is pressed then, whatever the task says, and the run ends with `not_sent`. A task can say it too ("fill it in, but don't submit it"), but Scribe doesn't understand every way to put it. The option is the sure one.
+
+The checks look at whose details a field asks for, too. The vault is one person's. Where two parts of a page ask for the same kind of detail, or one part says that it is the person's, a detail goes only into a part whose title is plainly that person's, such as "Your details", "Patient" or "Shipping address". A part with any other title stays empty, and so does one that names somebody else or a company. A page with one part is filled under almost any title, with one exception: a field or a part for an address, a name or a number of another time or place ("Previous address", "New address", "Name at birth", "Backup phone") stays empty everywhere, because only you know which one the vault has. Each detail goes into one field only where a part of a form has several for it ("Phone" and "Work phone", "Player 1 name" and "Player 2 name"), the plain one or the first. A birth date goes in only where the field or its title speaks of birth. A field whose label names a condition ("Email to use if you lose access") stays empty. The titles are the headings, legends and bold lines of the page, and the words are read in English, from fixed lists. Look the form over before it's sent, above all a part for a second address, such as a mailing or billing address: with `submit: false`, Scribe leaves it filled in and unsent for that.
+
+A kind of detail that the task rules out ("don't use my phone number") isn't typed, even where `allow` names it, and a sentence that can be read both ways counts as a no. A box is ticked for the usual agreement to a site's terms, for the sentence that what stands in the form is true, or where the task names it. Other boxes are left to you.
+
+On a form in several parts, a part whose title doesn't clearly say that it's the person's can stay empty. The form is still sent without it, unless you pass `submit: false` or the site refuses. `result.heldBack` lists what Scribe wanted to do and the checks refused, with the reason. It doesn't list a field or a box that Scribe passed over by itself.
+
 `result.notes` says why Scribe stopped a form or link. Where something lies over what Scribe was to press, `result.inTheWay` says so.
 
 ### Step by step
@@ -259,7 +267,7 @@ if (step.kind === 'act') {
   // What the device refused to do, and why.
   for (const refused of step.heldBack) console.log('held back:', refused.action, '-', refused.why);
 } else {
-  // The task is over: "done" when it is complete.
+  // The task is over: "done" when the model says it is complete.
   console.log(step.reason);
 }
 ```
@@ -399,8 +407,8 @@ Every error of the service or of a request is a `BlindAPIError`; a wrong argumen
 
 ## The source
 
-Everything this package does on your device can be read. The package holds its TypeScript source in `src`, beside the compiled files with their source maps. The WebAssembly module is compiled from Rust; `wasm/SOURCE.md` names the commit and says how to build it. All of it is at [github.com/blindapi/blindapi-client/tree/v0.1.0a8](https://github.com/blindapi/blindapi-client/tree/v0.1.0a8). What you may do with the source is in `LICENSE`.
+Everything this package does on your device can be read. The package holds its TypeScript source in `src`, beside the compiled files with their source maps. The WebAssembly module is compiled from Rust; `wasm/SOURCE.md` names the commit and says how to build it. All of it is at [github.com/blindapi/blindapi-client/tree/v0.1.0a9](https://github.com/blindapi/blindapi-client/tree/v0.1.0a9). What you may do with the source is in `LICENSE`.
 
 ## Changes
 
-What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a8/CHANGELOG.md).
+What changed in each version, and what a program has to change with it, is in [CHANGELOG.md](https://github.com/blindapi/blindapi-client/blob/v0.1.0a9/CHANGELOG.md).

@@ -86,23 +86,14 @@ These builds are made with the feature `test-only`, which lets in small made-up 
 **What you have to build.** The compiled Rust in the wheels, and the WebAssembly and JavaScript in the npm package:
 
 ```sh
-git clone --branch v0.1.0a8 https://github.com/blindapi/blindapi-client && cd blindapi-client
+git clone --branch v0.1.0a9 https://github.com/blindapi/blindapi-client && cd blindapi-client
 ci/build-release.sh ../built            # everything; needs a Mac, rustup, uv and Node
 shasum -a 256 ../built/*.whl ../built/*.tar.gz ../built/*.tgz
 ```
 
 `ci/build-release.sh ../built npm` builds the npm package alone. The versions of the compiler and the packaging tools are fixed in the repository, and every date is the commit's, so that the same commit gives the same files.
 
-**What we compared.** We built all six files of 0.1.0a8 and 0.1.0-alpha.6 twice from the commit that the tag `v0.1.0a8` names, in two clones in different folders on one Intel Mac (macOS 15.8.4, Xcode 16.2, Node 24.18.0, npm 11.16.0). The two builds are the same, byte for byte. Nobody has built them on a second machine yet. If yours differ, please tell us, with the versions you used. These are the SHA-256 of our builds:
-
-| File | SHA-256 |
-|---|---|
-| `blindapi-0.1.0a8-…-macosx_11_0_arm64.whl` | `ddc9b76bcf93f7e50ffb63cb4ceac384b8cc1a81c8a52bdd7503fa4c0fae9f6a` |
-| `blindapi-0.1.0a8-…-macosx_10_12_x86_64.whl` | `cd41291a1970adbc7f9c0b101368875c4d319eba4cc2610ad851065085f9ede1` |
-| `blindapi-0.1.0a8-…-manylinux_2_17_aarch64.whl` | `587d8a5001dc6fa3cf318189258949f2d9cdb6d37da67fb8b138a4ce4fd4d943` |
-| `blindapi-0.1.0a8-…-manylinux_2_17_x86_64.whl` | `fb832441160b96191a2ad7b934ec91aa0ee14628d02a12d95d8f28bd6edfbb3f` |
-| `blindapi-0.1.0a8.tar.gz` | `3151c5e8901caae2118188992a2ddbfa89a701657ce48de7ffd8e20c25e1c958` |
-| `blindapi-0.1.0-alpha.6.tgz` | `f00044dba63b1b3955d759a30956b3378dd6ac95b9c90e18c141004799783745` |
+What we compared for this release is written here once its packages are built from the tag.
 
 ## Check it with your coding agent
 

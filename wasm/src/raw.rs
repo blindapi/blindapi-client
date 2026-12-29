@@ -316,8 +316,9 @@ impl Task {
     }
 
     /// The same with more said, as JSON, every entry optional: `{"whole_page": bool, "allow":
-    /// ["card", ...], "max_steps": n}`. `allow` names kinds of vault value the task may use
-    /// beyond what its wording asks for; `max_steps` is the most pages it sends.
+    /// ["card", ...], "max_steps": n, "submit": bool}`. `allow` names kinds of vault value the task may use
+    /// beyond what its wording asks for; `max_steps` is the most pages it sends; with `submit` false
+    /// no button is pressed.
     pub fn with(keys: &Keys, text: &str, vault_json: &str, options_json: &str) -> Result<Task, JsError> {
         Ok(Task { keys: keys.0.clone(), task: task_with(text, vault_json, options_json)?, seen: None, failed: 0 })
     }

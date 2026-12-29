@@ -127,7 +127,7 @@ export function describe(step: Step): void {
     // What the device refused to do, and why.
     for (const refused of step.heldBack) console.log('held back:', refused.action, '-', refused.why);
   } else {
-    // The task is over: "done" when it is complete.
+    // The task is over: "done" when the model says it is complete.
     console.log(step.reason);
   }
 }

@@ -146,6 +146,117 @@
     names = true;
     sends = address(attribute(el, 'href'));
   }
+  // What a person can read as this control's label: the drawn text of its labels or of what
+  // names it, or its own name or hint where that text is drawn beside it or in it.
+  const flat = (text) => text.replace(/\s+/g, ' ').trim();
+  const htmlOnly = (n) => n instanceof HTMLElement;
+  const label = (() => {
+    const textOf = (n) => (unseen(n) ? '' : getter(HTMLElement, 'innerText')(n));
+    const drawn = flat(labels.filter(htmlOnly).map(textOf).join(' '));
+    if (drawn) return drawn.slice(0, 300);
+    const byId = caller(Document, 'getElementById');
+    const names = (attribute(el, 'aria-labelledby') || '').split(/\s+/).filter(Boolean);
+    const named = flat(names.map((id) => byId(document, id)).filter((n) => n && htmlOnly(n)).map(textOf).join(' '));
+    if (named) return named.slice(0, 300);
+    const told = flat(attribute(el, 'aria-label') || attribute(el, 'title') || '');
+    for (let a = parentOf(el), up = 0; told && a && up < 3 && htmlOnly(a); a = parentOf(a), up++) {
+      const beside = flat(textOf(a));
+      if (beside.length > 400) break;
+      if (beside.toLowerCase().includes(told.toLowerCase())) return told.slice(0, 300);
+    }
+    return flat(attribute(el, 'placeholder') || '').slice(0, 300);
+  })();
+  // The titles before this control, the nearest first, and the text right before it: headings, the
+  // names of the groups of fields it is in, and lines that are drawn as a title. A line is no title
+  // where it is the label of one control: where just one stands between it and the next text (this one, at first, unless another follows it at once).
+  const { titles, beside, all_titles } = (() => {
+    const textIn = getter(Node, 'textContent');
+    const typeOf = getter(Node, 'nodeType');
+    const closest = caller(Element, 'closest');
+    const HEADING = 'h1, h2, h3, h4, h5, h6, [role=heading]';
+    const HOLDS = 'fieldset, form, article, dialog, details, [role=group], [role=region], [role=form], [role=dialog], [role=article], [role=tabpanel]';
+    const NO_LINE = `${HEADING}, legend, label, button, a, select, option, script, style, noscript, template, textarea, [role=button], [aria-hidden=true]`;
+    const FIELD = 'input, select, textarea, [role=textbox], [role=combobox], [contenteditable=true]';
+    const isHeading = (n) => matches(n, HEADING) && ['', 'heading'].includes((attribute(n, 'role') || '').toLowerCase());
+    // (Another part of a page: what is in it is no title of what stands outside.)
+    const open = (n) => {
+      for (let a = parentOf(n); a; a = parentOf(a)) if (matches(a, HOLDS)) return contains(a, el);
+      return true;
+    };
+    const told = (n) => !closest(n, '[aria-hidden=true]') && rectsOf(n).length > 0 && styleOf(n).visibility === 'visible';
+    // (Of a control in a tree of its own, or in a frame, the page around it is not looked at.)
+    const root = caller(Node, 'getRootNode')(el);
+    const every = Array.from(caller(root === document ? Document : DocumentFragment, 'querySelectorAll')(root, '*'));
+    const found = [];
+    const add = (n, text, rank, more) => {
+      const words = flat(text).slice(0, 200);
+      if (words) found.push({ at: every.indexOf(n), text: words, rank, holds: null, open: true, heading: false, seen: !unseen(n), told: told(n), ...more });
+    };
+    const groups = [];
+    for (let a = parentOf(el); a; a = parentOf(a)) {
+      const name = matches(a, HOLDS + ', section') ? attribute(a, 'aria-label') : null;
+      if (name) groups.push([a, name]);
+    }
+    const walker = caller(Document, 'createTreeWalker')(document, rootOf(document), 5);
+    walker.currentNode = el;
+    const body = getter(Document, 'body')(document);
+    const usual = (body && parseFloat(styleOf(body).fontSize)) || 16;
+    // Whether another field follows this one with no text in between: then the line over this one is no
+    // label of its own.
+    const followed = (() => {
+      walker.currentNode = el;
+      for (let next = walker.nextNode(), steps = 0; next && steps < 50; next = walker.nextNode(), steps++) {
+        if (contains(el, next)) continue;
+        if (typeOf(next) !== 3) { if (matches(next, FIELD)) return true; } else if (/[\p{L}\p{N}]/u.test(textIn(next))) return false;
+      }
+      return false;
+    })();
+    walker.currentNode = el;
+    let near = '';
+    let first = true;
+    let fields = 1;
+    let whole = window === window.top;
+    let left = 5000;
+    let n = walker.previousNode();
+    for (; n && left > 0 && found.length < 40; n = walker.previousNode(), left--) {
+      if (typeOf(n) === 3) {
+        const line = flat(textIn(n));
+        const own = parentOf(n);
+        if (!own || !/[\p{L}\p{N}]/u.test(line) || closest(own, 'script, style, noscript, template, option')) continue;
+        const between = fields;
+        fields = 0;
+        let block = own;
+        while (parentOf(block) && styleOf(block).display.startsWith('inline')) block = parentOf(block);
+        const text = flat(textIn(block));
+        const beside = flat(textIn(own));
+        if (first && between === 1 && beside.length <= 60) near = beside;
+        const label_alone = between === 1 && !(first && followed);
+        first = false;
+        if (label_alone || text.length > 90 || closest(own, NO_LINE)) continue;
+        // (A line of its own, but for a mark.)
+        if (text.replace(line, '').replace(/[\s:*.()\d-]/g, '') !== '') continue;
+        const style = styleOf(own);
+        const size = parseFloat(style.fontSize) || 16;
+        if ((parseInt(style.fontWeight, 10) || 400) < 600 && size < usual * 1.2) continue;
+        add(own, line, 7 + Math.max(0, 60 - size) / 100, { open: open(own) });
+        continue;
+      }
+      if (n.shadowRoot) whole = false;
+      if (matches(n, FIELD) && !(nameOf(n) === 'input' && n.type === 'hidden')) fields++;
+      if (isHeading(n)) {
+        const level = parseInt(attribute(n, 'aria-level') || nameOf(n).slice(1), 10) || 2;
+        add(n, attribute(n, 'aria-label') || textIn(n), level, { heading: true, open: open(n) });
+      } else if (nameOf(n) === 'legend') {
+        const group = parentOf(n);
+        const holds = !!group && contains(group, el);
+        add(n, textIn(n), 6.5, { holds, open: holds });
+      } else if ((nameOf(n) === 'button' && attribute(n, 'aria-expanded') === 'true') || nameOf(n) === 'summary') {
+        if (!closest(n, HEADING)) add(n, textIn(n), 7, { open: nameOf(n) === 'summary' ? contains(parentOf(n) || n, el) : open(n) });
+      }
+    }
+    for (const [group, name] of groups) add(group, name, 6.5, { holds: true, told: true });
+    return { titles: found, beside: near, all_titles: whole && !n && root === document };
+  })();
   return {
     tag,
     type,
@@ -166,5 +277,9 @@
     origin: location.origin,
     visible: why === '',
     why,
+    label,
+    beside,
+    titles,
+    all_titles,
   };
 }

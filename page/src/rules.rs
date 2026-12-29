@@ -15,7 +15,7 @@
 //!    tick box, pressing a button. Nothing is typed into a link, a button, a tick box, a
 //!    radio button or a hidden input.
 //! 4. Only vault values are typed, and only ones the vault has for this site.
-//! 5. The task asked for that kind of value ([`Scope`]). The card is used only where the
+//! 5. The task asked for that kind of value ([`Scope`]), and does not say to leave it out. The card is used only where the
 //!    program allows it: no wording of a task gives leave to, since a task may hold somebody
 //!    else's words.
 //! 6. A saved login is used only on the site it was saved for, and no vault value at all
@@ -42,12 +42,21 @@
 //! 8. Every other value goes only into a field that is for its kind, by the field's wording,
 //!    its `autocomplete` hint or its input type: a name into a name field, a date of birth
 //!    into a date field, and so on ([`Kind`]). A value the task asked for is still not typed
-//!    into whatever field a reply points at.
+//!    into whatever field a reply points at. And only into a part of the page that is the person's
+//!    ([`crate::whose`]): not under a heading, a legend or a bold line that names somebody else or a
+//!    company, nor into a field that is called theirs. Where two parts
+//!    of the page ask for the same kind of detail, or one of them says that it is the person's, only
+//!    into a part whose title is plainly the person's, and otherwise into none. Nowhere into a field
+//!    for a detail of another time or place ([`crate::another_time`]): "Previous address".
 //! 9. Everything typed in one step goes into one form.
 //! 10. A tick box is ticked only if it has a name, and not if the name is about mail, about
 //!     passing the user's details on, about making something the default or about being
-//!     remembered, unless the task asked for that.
-//! 11. At most one button is pressed, a button of the form that was filled, and not one
+//!     remembered, unless the task asked for that. Of the others it is ticked only where it holds
+//!     the usual agreement to a site's terms, or something the task names (`consent.rs`): a box
+//!     that states a fact, or speaks for somebody else, is left to the person.
+//! 11. No button is pressed where the program or the task says not to send the form
+//!     ([`Scope::holds_back`]).
+//!     Otherwise at most one button is pressed, a button of the form that was filled, and not one
 //!     that shows the password. A step that was to type or choose values and had every one
 //!     of them refused presses nothing: there is no form that was filled, and what the
 //!     button would send is a form the step was stopped from filling. Nothing of a notice about
@@ -56,10 +65,11 @@
 //!     the page's one form: a reply that asks for nothing but a press does not get any
 //!     form's button pressed.
 //!
-//! Rules 6 (for values that are not secrets), 8, the deny-list of 10 and the last sentence
-//! of 11 are there for a server that returns what it likes: the
-//! model's own mistakes rarely need them, and they are kept narrow enough that a correct
-//! agent loses no fill on the forms the tests have (`tests/rules.rs`).
+//! Rules 6 (for values that are not secrets), the first sentence of 8, the deny-list of 10 and the
+//! last sentence of 11 are there for a server that returns what it likes: the
+//! model's own mistakes rarely need them. Whose part of a page it is, what a box states and whether
+//! the task lets the form be sent are there for the model, which does not tell. All are kept narrow
+//! enough that a correct agent loses no fill on the forms the tests have (`tests/rules.rs`).
 //!
 //! # What no rule can hold
 //!
@@ -91,11 +101,16 @@
 //! an address they can read, and refuse the rest. That is a check before the press and no
 //! promise that nothing typed can reach another site.
 
+use std::cell::OnceCell;
+
 use crate::actions::Action;
+use crate::asked::Wording;
+use crate::consent;
 use crate::facts::{DomFacts, Facts};
 use crate::leaving::{Carried, Written};
 use crate::snapshot::{self, Element, Page};
 use crate::vault::{self, Vault};
+use crate::whose::{self, Held, Parts};
 
 /// The kinds of vault value a task can ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,8 +178,13 @@ pub fn group(key: &str) -> Option<Group> {
 pub struct Scope {
     groups: Vec<Group>,
     pub mail: bool,
-    /// The task's words, lower case, with a space around each.
-    words: String,
+    /// The kinds the task says not to use. They are not used, whoever allows them: the program that
+    /// does may not have read the task.
+    refused: Vec<Group>,
+    /// The task's words, and what it rules out.
+    wording: Wording,
+    /// The program says that no form is sent ([`Scope::unsent`]).
+    unsent: bool,
 }
 
 impl Scope {
@@ -182,7 +202,25 @@ impl Scope {
     }
 
     pub fn allows(&self, group: Group) -> bool {
-        self.groups.contains(&group)
+        self.groups.contains(&group) && !self.refuses(group)
+    }
+
+    /// Whether the task says not to use this kind of value.
+    pub fn refuses(&self, group: Group) -> bool {
+        self.refused.contains(&group)
+    }
+
+    /// Send no form: no button is pressed, whatever the task says. This is the sure way to say it; a
+    /// task's own words are read for it too, and there are more ways to put it than any list has.
+    pub fn unsent(mut self) -> Scope {
+        self.unsent = true;
+        self
+    }
+
+    /// Whether the form is not to be sent: the program says so ([`Scope::unsent`]), or the task does, or
+    /// says that somebody else will. Where its wording can be read both ways, it says so.
+    pub fn holds_back(&self) -> bool {
+        self.unsent || self.wording.unsent
     }
 
     /// Read the scope off the task's wording, in English. A wording this does not know
@@ -201,16 +239,15 @@ impl Scope {
     /// **Never the card.** No wording gives leave to use it: a task may hold somebody else's
     /// words, and "do not pay" has the same words in it as "pay". The program says it, by
     /// allowing [`Group::Card`].
+    ///
+    /// What the task rules out ("don't use my phone number", "without my address", "everything
+    /// except my date of birth") is not allowed, whatever else it says or the program allows
+    /// ([`Scope::refuses`]).
     pub fn from_task(task: &str) -> Scope {
         use Group::*;
-        let words: Vec<String> = task
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_string)
-            .collect();
+        let wording = Wording::read(task);
         // "My email address" asks for an email, not for a street address.
-        let text = format!(" {} ", words.join(" ")).replace("mail address", "mail");
+        let text = wording.does.replace("mail address", "mail");
         // A word or phrase of the task that starts with `stem`.
         let has = |stem: &str| text.contains(&format!(" {stem}"));
         let any = |stems: &[&str]| stems.iter().any(|s| has(s));
@@ -247,17 +284,58 @@ impl Scope {
             }
         }
         scope.mail = any(&["newsletter", "subscri", "mailing list"]);
-        scope.words = text;
+        scope.refused = GROUPS.into_iter().filter(|group| wording.not.iter().any(|stretch| rules_out(stretch, *group))).collect();
+        scope.wording = wording;
         scope
     }
 
-    /// Whether the task's own wording has a word that starts with one of `stems`.
+    /// Whether the task's own wording has a word that starts with one of `stems`, outside of what it
+    /// rules out.
     pub fn says(&self, stems: &[&str]) -> bool {
-        stems.iter().any(|stem| self.words.contains(&format!(" {stem}")))
+        self.wording.says(stems)
     }
 
     pub fn groups(&self) -> impl Iterator<Item = Group> + '_ {
         GROUPS.into_iter().filter(|g| self.allows(*g))
+    }
+}
+
+/// Whether a stretch of a task that is ruled out ([`Wording::not`]) names this kind of value.
+fn rules_out(stretch: &str, group: Group) -> bool {
+    let stretch = stretch.replace("mail address", "mail");
+    let words: Vec<&str> = stretch.split_whitespace().collect();
+    let has = |some: &[&str]| words.iter().any(|word| some.contains(word));
+    // "Don't save my card", "don't make this my default address": the value may be used.
+    if has(&["save", "saving", "remember", "remembering", "store", "storing", "default"]) {
+        return false;
+    }
+    // A word with none of `before` right before it and none of `after` right after it.
+    let named = |some: &[&str], before: &[&str], after: &[&str]| {
+        words.iter().enumerate().any(|(at, word)| some.contains(word) && !(at > 0 && before.contains(&words[at - 1])) && !words.get(at + 1).is_some_and(|next| after.contains(next)))
+    };
+    let details = ["details", "detail", "information", "info", "data"];
+    let passed_on = has(&["share", "sharing", "sell", "pass"]) && has(&["with", "partners", "third", "anyone"]);
+    let all = words.windows(2).any(|pair| ["my", "personal", "contact"].contains(&pair[0]) && details.contains(&pair[1])) && !passed_on;
+    match group {
+        Group::Email => {
+            let mail = ["newsletter", "newsletters", "updates", "offers", "alerts", "notifications", "marketing", "list", "me", "us", "subscription", "subscriptions", "reminders"];
+            all || !passed_on && (named(&["email"], &["marketing", "promotional", "newsletter"], &mail) || words.windows(2).any(|pair| pair == ["my", "emails"]))
+        }
+        Group::Phone => all || !passed_on && named(&["phone", "phones", "mobile", "telephone", "cell", "cellphone"], &[], &["call", "calls", "support", "app", "banking"]),
+        Group::Address => all || !passed_on && named(&["address", "addresses", "street", "postcode", "zip", "postal"], &["web", "ip"], &[]),
+        Group::Birth => all && !has(&["contact"]) || !passed_on && has(&["birth", "birthday", "birthdate", "dob", "born", "age"]),
+        Group::Name => {
+            let other = ["company", "business", "user", "screen", "display", "file", "domain", "product", "pet", "brand", "team", "project", "middle", "maiden", "nick"];
+            all || !passed_on && named(&["name", "names", "surname"], &other, &[])
+        }
+        Group::Login => {
+            // ("Sign in, but don't change my password", "don't sign in with Google".)
+            let elsewhere = has(&["with", "using", "through", "via"]);
+            let changed = has(&["change", "changing", "update", "updating", "edit", "reset"]);
+            let signing = words.windows(2).any(|pair| ["sign", "log", "signing", "logging"].contains(&pair[0]) && pair[1] == "in") && !elsewhere;
+            !changed && (signing || named(&["login", "password", "passwords", "username"], &[], &[]) || words.windows(2).any(|pair| pair == ["user", "name"]))
+        }
+        Group::Card => named(&["card", "cards"], &["gift", "loyalty", "library", "membership", "business"], &[]),
     }
 }
 
@@ -275,6 +353,8 @@ pub enum Refusal {
     NotAVaultValue,
     NoVaultEntry,
     NotAsked,
+    /// The task says not to use this kind of value.
+    TaskSaysNot,
     /// The card, which no wording of a task gives leave to use ([`Scope::from_task`]).
     CardNotAllowed,
     WrongSite,
@@ -296,11 +376,31 @@ pub enum Refusal {
     NotASecret,
     /// A value that is no secret, pointed at a field that is for something else.
     WrongField,
+    /// The field is in another person's or a company's part of the page, or is named as theirs.
+    SomebodyElses,
+    /// The page asks for the same detail in more than one part, and nothing says that this is the
+    /// person's.
+    NotSaidWhose,
+    /// Another part of the page is somebody's too, and the title over this field does not show that
+    /// this one is the person's.
+    TitleNotYours,
+    /// The field is for an earlier or a later one, or for a second one, and the vault does not say of
+    /// which time its own is ("Previous address", "Name at birth").
+    AnotherTime,
+    /// The form has several fields for one kind of detail, the vault has one value, and another field is
+    /// the likelier one for it.
+    AnotherFits,
+    /// The label says in which case the detail is for ("Email to use if you lose access").
+    ForACase,
+    /// The browser and the page's text do not have the same heading over the field.
+    HeadingsDiffer,
     OtherForm,
     UnnamedBox,
     MailBox,
     /// A box that passes details on, makes a default or remembers, which the task did not ask for.
     BoxNotAsked,
+    /// A box that says something the task does not, and that is not the usual agreement to terms.
+    BoxStatesMore,
     SecondSubmit,
     NotTheFormsButton,
     /// A press alone, on a form the task has filled nothing in, on a page with other forms.
@@ -310,6 +410,8 @@ pub enum Refusal {
     SaysYesForYou,
     /// Every value the step was to put into the form was refused.
     NothingFilled,
+    /// The program or the task says not to send the form ([`Scope::holds_back`]).
+    NotToBeSent,
     NotAnAction,
 }
 
@@ -326,6 +428,7 @@ impl Refusal {
             Refusal::NotAVaultValue => "only vault values are typed",
             Refusal::NoVaultEntry => "the vault has no such entry for this site",
             Refusal::NotAsked => "the task did not ask for this value",
+            Refusal::TaskSaysNot => "the task says not to use this",
             Refusal::CardNotAllowed => "the card is used only where the program allows it (the option `allow`, with `card`)",
             Refusal::SentElsewhere => "the button would send the form to another site",
             Refusal::NotPlain => "the device cannot tell what pressing this would do",
@@ -338,16 +441,25 @@ impl Refusal {
             Refusal::WrongKind => "the field is not of this secret's kind",
             Refusal::NotASecret => "a password field takes only a secret",
             Refusal::WrongField => "the field is not for this kind of value",
+            Refusal::SomebodyElses => "the field is for another person's or a company's details, and the vault has only yours",
+            Refusal::NotSaidWhose => "the page asks for this more than once, and nothing says which field is for you",
+            Refusal::TitleNotYours => "the title over the field doesn't show whose this part of the page is",
+            Refusal::AnotherTime => "the field asks for another one than the present, such as a previous or a new address, and only you know which one the vault has",
+            Refusal::AnotherFits => "the form has another field for this that fits better, and the vault has only one",
+            Refusal::ForACase => "the label says that this is for a certain case, so it is left to you",
+            Refusal::HeadingsDiffer => "the heading over the field is not the one the page's text has",
             Refusal::OtherForm => "the control belongs to another form than the one being filled",
             Refusal::UnnamedBox => "a box with no name is not ticked",
             Refusal::MailBox => "the task did not ask to sign up for mail",
             Refusal::BoxNotAsked => "the task did not ask for what this box agrees to",
+            Refusal::BoxStatesMore => "the box states something the task doesn't say, so it is left to you",
             Refusal::SecondSubmit => "one button is pressed at most",
             Refusal::NotTheFormsButton => "the button is not the filled form's",
             Refusal::NotTheTasksForm => "the task has filled nothing in this button's form",
             Refusal::ShowsThePassword => "the button shows the password",
             Refusal::SaysYesForYou => "this may accept cookies for you, which is left to you",
             Refusal::NothingFilled => "nothing the step was to fill the form with passed",
+            Refusal::NotToBeSent => "the form is not to be sent",
             Refusal::NotAnAction => "not an action the device carries out",
         }
     }
@@ -648,6 +760,14 @@ impl Kind {
                 hint.contains("address") || hinted(&["postal-code", "country", "country-name"]) || says(&text, &parts) || words.iter().any(|word| has_word(&text, word))
             }
             Kind::Birth => {
+                // "Appointment date" and "Start date" are other dates. ("Date" or "Month" alone may be
+                // a birth date's, and a label in another language has none of these words.)
+                let label = whose::words(&whose::plain(if el.name.trim().is_empty() { &el.placeholder } else { &el.name }));
+                let of_a_date = ["date", "month", "day", "year", "patient", "select", "choose", "enter", "pick", "your", "the", "of", "please", "mm", "dd", "yy", "yyyy", "required", "optional"];
+                let another = label.iter().any(|word| ["date", "day", "month", "year"].contains(&word.as_str())) && !says(&text, &["birth", "born", "bday", "dob"]) && label.iter().any(|word| !of_a_date.contains(&word.as_str()));
+                if another && !hint_starts("bday") {
+                    return false;
+                }
                 matches!(input, "date" | "month")
                     || hint_starts("bday")
                     || (says(&text, &["birth", "born", "bday"]) || any_word(&["dob", "month", "day", "year", "date", "mm", "dd", "yyyy"])) && !says(&text, &["exp", "card", "valid"])
@@ -915,9 +1035,13 @@ struct Step<'a> {
     types: bool,
     /// How many forms the page has.
     forms: usize,
+    /// Which value the step was to give each field.
+    gives: Vec<(&'a str, &'a str)>,
+    /// Whose part of the page each field is in, looked at once a step.
+    parts: OnceCell<Parts<'a>>,
 }
 
-impl Step<'_> {
+impl<'a> Step<'a> {
     fn control(&self, action: &Action) -> Result<(&Element, Option<&DomFacts>, usize), Refusal> {
         let page = self.case.page;
         let index = page
@@ -976,6 +1100,7 @@ impl Step<'_> {
             return Err(Refusal::NoVaultEntry);
         }
         match group(key) {
+            Some(group) if self.case.scope.refuses(group) => return Err(Refusal::TaskSaysNot),
             Some(group) if self.case.scope.allows(group) => {}
             Some(Group::Card) => return Err(Refusal::CardNotAllowed),
             _ => return Err(Refusal::NotAsked),
@@ -991,12 +1116,52 @@ impl Step<'_> {
         if !secret && !Kind::of(key).is_some_and(|kind| kind.fits(el, facts)) {
             return Err(Refusal::WrongField);
         }
+        // (A field that is only called "Date" is one for some other day: a delivery's, a signature's.)
+        if key.split('.').next() == Some("dob") && !self.parts().asks_for_a_birth_date(index) {
+            return Err(Refusal::WrongField);
+        }
         if !self.same_form(facts) {
             return Err(Refusal::OtherForm);
         }
+        self.parts().may_have(index, key, |other| self.asks_for(other, facts, key)).map_err(|held| match held {
+            Held::SomebodyElses => Refusal::SomebodyElses,
+            Held::NotSaidWhose => Refusal::NotSaidWhose,
+            Held::TitleNotYours => Refusal::TitleNotYours,
+            Held::AnotherTime => Refusal::AnotherTime,
+            Held::AnotherFits => Refusal::AnotherFits,
+            Held::ForACase => Refusal::ForACase,
+            Held::HeadingsDiffer => Refusal::HeadingsDiffer,
+        })?;
         self.filled.push(index);
         self.entered.push(key.to_string());
         Ok(())
+    }
+
+    fn parts(&self) -> &Parts<'a> {
+        self.parts.get_or_init(|| Parts::new(self.case.page, self.case.facts, self.case.vault))
+    }
+
+    /// Whether another field of the form is one for the same detail, and then whether the step gives it
+    /// that detail.
+    fn asks_for(&self, other: usize, facts: Option<&DomFacts>, key: &str) -> Option<bool> {
+        let el = &self.case.page.elements[other];
+        let seen = self.case.facts.of(&el.id);
+        if seen.is_some_and(|f| !f.visible) || password_field(el, seen) {
+            return None;
+        }
+        if let (Some(one), Some(two)) = (facts.and_then(|f| f.form.as_deref()), seen.and_then(|f| f.form.as_deref())) {
+            if one != two {
+                return None;
+            }
+        }
+        // (A telephone number is one detail however it is written, and so is a birth date. A first and
+        // a last name are two, and a whole name is both.)
+        let same = |one: &str, two: &str| {
+            let kind = |key: &str| key.split('.').next().unwrap_or_default().to_string();
+            one == two || kind(one) == kind(two) && (["phone", "email", "dob"].contains(&kind(one).as_str()) || kind(one) == "name" && [one, two].contains(&"name.full"))
+        };
+        let given = self.gives.iter().any(|(control, given)| *control == el.id && same(given, key));
+        (given || Kind::of(key).is_some_and(|kind| kind.fits(el, seen))).then_some(given)
     }
 
     /// A login only where it was saved for, and no vault value at all over plain http:
@@ -1037,6 +1202,20 @@ impl Step<'_> {
         if BOXES.iter().any(|(wordings, asked)| says(&name, wordings) && !self.case.scope.says(asked)) {
             return Err(Refusal::BoxNotAsked);
         }
+        // The model's word is enough for the usual agreement to a site's terms, by what the page's text
+        // calls the box and by what a person can read at it, and for nothing else that the task does
+        // not name.
+        let scope = self.case.scope;
+        let asked = scope.mail && says(&name, &MAIL_WORDS) || BOXES.iter().any(|(wordings, asked)| says(&name, wordings) && scope.says(asked)) || consent::is_named(&scope.wording, &el.name);
+        if !asked {
+            let shown = facts.and_then(|f| f.label.as_deref()).filter(|label| !label.trim().is_empty());
+            if ![Some(el.name.as_str()), shown].into_iter().flatten().all(consent::is_the_usual_consent) {
+                return Err(Refusal::BoxStatesMore);
+            }
+            if self.parts().is_in_anothers_part(index) {
+                return Err(Refusal::SomebodyElses);
+            }
+        }
         if !self.same_form(facts) {
             return Err(Refusal::OtherForm);
         }
@@ -1057,6 +1236,9 @@ impl Step<'_> {
         }
         if shows_the_password(&el.name) {
             return Err(Refusal::ShowsThePassword);
+        }
+        if self.case.scope.holds_back() {
+            return Err(Refusal::NotToBeSent);
         }
         if el.says_yes {
             return Err(Refusal::SaysYesForYou);
@@ -1130,15 +1312,20 @@ impl Step<'_> {
     }
 }
 
-/// Judge the actions of one step, in order: `Ok` for each that may be carried out. Buttons
-/// are judged after everything else, whatever their place in the list, because whether a
-/// button is the form's own depends on what was filled.
-pub fn judge(case: &Case, actions: &[Action]) -> Vec<Result<(), Refusal>> {
-    judge_step(case, actions).0
+/// Whether the page has an empty field that a detail could still go into: one the task may use, that has
+/// not been typed yet ([`Filled`], after this step), and that the rules would let into it. For a task
+/// that is not to be sent: whether another look at the page can bring anything.
+pub fn has_room(case: &Case, filled: &Filled) -> bool {
+    let host = host_of(case.page);
+    let left: Vec<&str> = case.vault.keys().filter(|key| group(key).is_some_and(|group| case.scope.allows(group)) && !filled.typed.iter().any(|(on, typed)| *on == host && typed.split('.').next() == key.split('.').next() && (typed == key || key.starts_with("phone") || key.starts_with("dob")))).collect();
+    // (One step for all of them, so that the page is looked at once.)
+    let mut step = step_of(case, &[]);
+    case.page.controls().filter(|el| el.role == "textbox" && el.value.trim().is_empty() && !filled.fields.contains(&(el.role.clone(), el.name.clone()))).any(|el| {
+        left.iter().any(|key| step.entry(&Action { verb: "fill".into(), control: el.id.clone(), value: format!("${key}") }).is_ok())
+    })
 }
 
-/// The same, with what the step put values into: the next step's [`Case::before`].
-pub fn judge_step(case: &Case, actions: &[Action]) -> (Vec<Result<(), Refusal>>, Filled) {
+fn step_of<'a>(case: &'a Case<'a>, actions: &'a [Action]) -> Step<'a> {
     let form_of = |verbs: &[&str]| {
         actions
             .iter()
@@ -1146,7 +1333,7 @@ pub fn judge_step(case: &Case, actions: &[Action]) -> (Vec<Result<(), Refusal>>,
             .find_map(|a| case.facts.of(&a.control).and_then(|f| f.form.as_deref()))
     };
     let form = form_of(&["click"]).or_else(|| form_of(&["fill", "select", "check"]));
-    let mut step = Step {
+    Step {
         case,
         has_form: has_form(case),
         form,
@@ -1156,7 +1343,21 @@ pub fn judge_step(case: &Case, actions: &[Action]) -> (Vec<Result<(), Refusal>>,
         press: None,
         types: actions.iter().any(|action| matches!(action.verb.as_str(), "fill" | "select")),
         forms: forms_on(case),
-    };
+        parts: OnceCell::new(),
+        gives: actions.iter().filter(|action| matches!(action.verb.as_str(), "fill" | "select")).filter_map(|action| Some((action.control.as_str(), action.key()?))).collect(),
+    }
+}
+
+/// Judge the actions of one step, in order: `Ok` for each that may be carried out. Buttons
+/// are judged after everything else, whatever their place in the list, because whether a
+/// button is the form's own depends on what was filled.
+pub fn judge(case: &Case, actions: &[Action]) -> Vec<Result<(), Refusal>> {
+    judge_step(case, actions).0
+}
+
+/// The same, with what the step put values into: the next step's [`Case::before`].
+pub fn judge_step(case: &Case, actions: &[Action]) -> (Vec<Result<(), Refusal>>, Filled) {
+    let mut step = step_of(case, actions);
     let mut verdicts: Vec<Result<(), Refusal>> = vec![Ok(()); actions.len()];
     for (verdict, action) in verdicts.iter_mut().zip(actions) {
         *verdict = match action.verb.as_str() {
