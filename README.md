@@ -93,7 +93,16 @@ shasum -a 256 ../built/*.whl ../built/*.tar.gz ../built/*.tgz
 
 `ci/build-release.sh ../built npm` builds the npm package alone. The versions of the compiler and the packaging tools are fixed in the repository, and every date is the commit's, so that the same commit gives the same files.
 
-What we compared for this release is written here once its packages are built from the tag.
+**What we compared.** We built all six files of 0.1.0a9 and 0.1.0-alpha.7 twice from the commit that the tag `v0.1.0a9` names, in two clones in different folders on one Intel Mac (macOS 15.8.4, Xcode 16.2, Node 24.18.0, npm 11.16.0). Five of the six are the same in both builds, byte for byte. The wheel for Apple silicon isn't: 23 of its 2,058,459 machine instructions differ. We compared them one by one. They are in four loops of the same shape, where the compiler did the same additions in another order, and the sums are the same. The library's own id, its signature and the wheel's list of hashes differ with them. We publish the first build. So if your wheel for Apple silicon has another hash, that alone doesn't mean that anything is wrong. Nobody has built the files on a second machine yet. If yours differ otherwise, please tell us, with the versions you used. These are the SHA-256 of the files we publish:
+
+| File | SHA-256 |
+|---|---|
+| `blindapi-0.1.0a9-…-macosx_11_0_arm64.whl` | `8dff7b1f2d4c2ebb21097869d7e68c2063e47eee670d372ac47f7b0bfb2b44a7` |
+| `blindapi-0.1.0a9-…-macosx_10_12_x86_64.whl` | `9cedcd9e9dc53b3d39c8e0dd293088be312b544f92ee32e6014362673f4343d4` |
+| `blindapi-0.1.0a9-…-manylinux_2_17_aarch64.whl` | `1bbc57b7d67811aaa471240c83bf2aa8f0ac7098fd6ec684805ee294340d355b` |
+| `blindapi-0.1.0a9-…-manylinux_2_17_x86_64.whl` | `d1e7d865983aba9758ede76b5851ba9a6c50443e060329c248356ee4b0020bc5` |
+| `blindapi-0.1.0a9.tar.gz` | `500a269d1991b68e7361d0c526d93cc3df849c6ba602dc994517ab231d3c837c` |
+| `blindapi-0.1.0-alpha.7.tgz` | `cb994c7e25a5ce1ebb338d4a92b93170fdcb52d9b1fb34c63820947fac3acfb6` |
 
 ## Check it with your coding agent
 
